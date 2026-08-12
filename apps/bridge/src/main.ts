@@ -193,9 +193,14 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       handlers: {
         message: (message) => inboundRunner.onMessage(message).then(() => undefined),
         cardAction: async (action) => {
-          const value = action.action as { action?: unknown; turnId?: unknown };
+          const value = action.action as { action?: unknown; turnId?: unknown; threadId?: unknown };
           // Stop and approval cards have disjoint verbs. Never reinterpret an
           // approval payload as a stop control (or vice versa).
+          if (value?.action === "project-mode-open") {
+            if (typeof value.threadId !== "string") return;
+            await approvalManager!.sendProjectModeCard({ operatorOpenId: action.operatorOpenId, chatId: action.chatId, threadId: value.threadId });
+            return;
+          }
           if (value?.action === "approval" || value?.action === "project-mode-request" || value?.action === "project-mode-confirm") {
             await approvalManager!.onCardAction({ operatorOpenId: action.operatorOpenId, chatId: action.chatId, action: action.action });
             return;

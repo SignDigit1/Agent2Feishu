@@ -87,7 +87,7 @@ export interface ProjectModeConfirmationCardInput {
   challengeId: string;
   nonce: string;
   threadId: string;
-  projectKey: string;
+  projectRef: string;
   targetMode: "full-access";
   expiresAt: number;
 }
@@ -108,7 +108,7 @@ export function renderProjectModeConfirmationCard(input: ProjectModeConfirmation
           challengeId: input.challengeId,
           nonce: input.nonce,
           threadId: input.threadId,
-          projectKey: input.projectKey,
+          projectRef: input.projectRef,
           targetMode: input.targetMode,
           expiresAt: input.expiresAt,
         },
@@ -117,7 +117,7 @@ export function renderProjectModeConfirmationCard(input: ProjectModeConfirmation
   };
 }
 
-export function renderProjectModeCard(input: { threadId: string; projectKey: string; currentMode: string }): ApprovalCard {
+export function renderProjectModeCard(input: { threadId: string; projectRef: string; currentMode: string }): ApprovalCard {
   const modes = ["read-only", "workspace-write", "full-access"] as const;
   return {
     schema: "2.0",
@@ -128,7 +128,7 @@ export function renderProjectModeCard(input: { threadId: string; projectKey: str
       { tag: "action", actions: modes.map((targetMode) => ({
         tag: "button", type: targetMode === "full-access" ? "danger" : "default",
         text: { tag: "plain_text", content: targetMode },
-        value: { action: "project-mode-request", threadId: input.threadId, projectKey: input.projectKey, targetMode },
+        value: { action: "project-mode-request", threadId: input.threadId, projectRef: input.projectRef, targetMode },
       })) },
     ] },
   };

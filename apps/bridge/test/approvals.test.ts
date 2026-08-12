@@ -1,7 +1,7 @@
 import { SyncStore } from "@codex-feishu/core/store";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApprovalManager, requireSecondConfirmation, toTurnPolicy } from "../src/approvals.js";
+import { ApprovalManager, normalizedOperationFingerprint, requireSecondConfirmation, toTurnPolicy } from "../src/approvals.js";
 
 const stores: SyncStore[] = [];
 
@@ -28,7 +28,110 @@ describe("project permission modes", () => {
   });
 });
 
+describe("fallback approval-rule fingerprints", () => {
+  it("hashes an exact canonical operation and never returns its path or secret", () => {
+    // Break caught: a fallback rule matching changed parameters or storing sensitive operation text.
+    const original = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/a.ts"] });
+    const same = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/a.ts"] });
+    const changed = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/b.ts"] });
+    expect(original).toMatch(/^[a-f0-9]{64}$/);
+    expect(original).toBe(same);
+    expect(original).not.toBe(changed);
+    expect(original).not.toContain("top-secret");
+    expect(original).not.toContain("/Users/alice");
+  });
+});
+
 describe("ApprovalManager", () => {
+  it("derives safe v2 capabilities from generated-shaped requests without availableDecisions", async () => {
+    // Break caught: real generated protocol payloads producing a non-actionable pending approval.
+    const value = store();
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() }, sendCard, now: () => 100 });
+    await manager.onNotification({ id: "req-generated", method: "item/commandExecution/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
+      command: "secret=abc pnpm test /private/repo", cwd: "/private/repo", reason: "run secret=abc", commandActions: null,
+      proposedExecpolicyAmendment: ["pnpm", "test"], proposedNetworkPolicyAmendments: null, environmentId: null, networkApprovalContext: null,
+    } });
+    const actions = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? []).map((button) => button.value.decision);
+    expect(actions).toEqual(["allow-once", "always-allow", "deny", "cancel"]);
+    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).not.toContain("/private/repo");
+    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).not.toContain("secret=abc");
+  });
+
+  it("derives generated file and permissions capability matrices without wire extras", async () => {
+    // Break caught: a generated v2 file/permissions request leaving the App Server request unresolved.
+    const value = store();
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() }, sendCard, now: () => 100 });
+    await manager.onNotification({ id: "file-generated", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1, reason: null, grantRoot: null } });
+    await manager.onNotification({ id: "perm-generated", method: "item/permissions/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-2", environmentId: null, startedAtMs: 1, cwd: "/repo", reason: null, permissions: { network: null, fileSystem: null } } });
+    const buttons = (call: number) => sendCard.mock.calls[call]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? []).map((button) => button.value.decision);
+    expect(buttons(0)).toEqual(["allow-once", "allow-session", "deny", "cancel"]);
+    expect(buttons(1)).toEqual(["allow-once", "allow-session", "deny", "cancel"]);
+  });
+
+  it("supports legacy exec and patch approvals using conversation and call context", async () => {
+    // Break caught: an admitted legacy generated approval hanging without a card or returning a v2-shaped response.
+    const value = store();
+    const respondToApproval = vi.fn();
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
+    await manager.onNotification({ id: 7, method: "execCommandApproval", params: {
+      conversationId: "thr-1", callId: "call-1", approvalId: null, command: ["pnpm", "test"], cwd: "/repo", reason: null, parsedCmd: [],
+    } });
+    const allow = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: allow })).resolves.toEqual({ accepted: true });
+    expect(respondToApproval).toHaveBeenCalledWith(7, { decision: "approved" });
+
+    await manager.onNotification({ id: "patch", method: "applyPatchApproval", params: {
+      conversationId: "thr-1", callId: "call-2", fileChanges: {}, reason: null, grantRoot: null,
+    } });
+    const cancel = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "cancel")?.value;
+    await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: cancel });
+    expect(respondToApproval).toHaveBeenLastCalledWith("patch", { decision: "abort" });
+  });
+
+  it("restores a deterministic response-write failure to pending for the same callback retry", async () => {
+    // Break caught: a synchronous JSON-RPC write error permanently consuming an approval button.
+    const value = store();
+    const respondToApproval = vi.fn().mockImplementationOnce(() => { throw Object.assign(new Error("invalid response"), { code: -32602 }); });
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
+    await manager.onNotification({ id: "retry", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1 } });
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).rejects.toThrow("invalid response");
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
+    expect(respondToApproval).toHaveBeenCalledTimes(2);
+  });
+
+  it("makes an ambiguous response-write failure require confirmation and refuses concurrent replay", async () => {
+    // Break caught: a broken transport allowing an unknown approval outcome to be retried or sent twice.
+    const value = store();
+    const respondToApproval = vi.fn(() => { throw Object.assign(new Error("broken pipe"), { code: "EPIPE" }); });
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
+    await manager.onNotification({ id: "ambiguous", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1 } });
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).rejects.toThrow("broken pipe");
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: false, reason: "unresolved" });
+    expect(respondToApproval).toHaveBeenCalledOnce();
+  });
+
+  it("keeps typed numeric and string request IDs distinct", async () => {
+    // Break caught: JSON-RPC request ID `7` and `"7"` sharing an approval callback identity.
+    const value = store();
+    const respondToApproval = vi.fn();
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
+    for (const id of [7, "7"] as const) await manager.onNotification({ id, method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: `item-${id}`, startedAtMs: 1 } });
+    const firstAction = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    const secondAction = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: firstAction });
+    await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: secondAction });
+    expect(respondToApproval).toHaveBeenNthCalledWith(1, 7, { decision: "accept" });
+    expect(respondToApproval).toHaveBeenNthCalledWith(2, "7", { decision: "accept" });
+  });
   it("consumes an approval callback once and returns the exact one-time JSON-RPC response", async () => {
     // Break caught: replayed Feishu buttons causing two App Server approvals, or allow-once becoming a session grant.
     const value = store();
@@ -92,7 +195,7 @@ describe("ApprovalManager", () => {
       .find((button: { value: { decision?: string } }) => button.value.decision === "allow-session")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
     expect(respondToApproval).toHaveBeenCalledWith("req-session", {
-      permissions: { network: { enabled: true }, fileSystem: null }, scope: "session",
+      permissions: { network: { enabled: true } }, scope: "session",
     });
   });
 
@@ -124,11 +227,35 @@ describe("ApprovalManager", () => {
     const prompt = await manager.requestProjectModeChange({ operatorOpenId: "ou-owner", chatId: "oc-1", threadId: "thr-1", targetMode: "full-access" });
     expect(prompt).toEqual({ accepted: true, needsConfirmation: true, challengeId: "challenge-1" });
     expect(value.findProjectPolicy("project-1")?.accessMode).toBe("workspace-write");
-    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: { action: "project-mode-confirm", challengeId: "different", nonce: "challenge-1", threadId: "thr-1", projectKey: "project-1", targetMode: "full-access" } })).resolves.toMatchObject({ accepted: false });
-    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: { action: "project-mode-confirm", challengeId: "challenge-1", nonce: "challenge-1", threadId: "thr-1", projectKey: "project-1", targetMode: "full-access" } })).resolves.toEqual({ accepted: true });
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: { action: "project-mode-confirm", challengeId: "different", nonce: "challenge-1", threadId: "thr-1", projectRef: "project:a33e35d302125bbd8e647043a4025b29f659aad51c4a80d6244a45fabcdcd235", targetMode: "full-access" } })).resolves.toMatchObject({ accepted: false });
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: { action: "project-mode-confirm", challengeId: "challenge-1", nonce: "challenge-1", threadId: "thr-1", projectRef: "project:a33e35d302125bbd8e647043a4025b29f659aad51c4a80d6244a45fabcdcd235", targetMode: "full-access" } })).resolves.toEqual({ accepted: true });
     expect(value.findProjectPolicy("project-1")?.accessMode).toBe("full-access");
     await expect(manager.requestProjectModeChange({ operatorOpenId: "ou-owner", chatId: "oc-1", threadId: "thr-1", targetMode: "read-only" })).resolves.toEqual({ accepted: true, needsConfirmation: false });
     expect(value.findProjectPolicy("project-1")?.accessMode).toBe("read-only");
     now = 200;
+  });
+
+  it("revokes an outstanding full-access challenge on a later downgrade", async () => {
+    // Break caught: an old full-access card elevating a project after its user selected a lower mode.
+    const value = store();
+    const ids = ["challenge-old", "nonce-old"];
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() }, sendCard: vi.fn(async () => undefined), now: () => 100, randomId: () => ids.shift() ?? "extra" });
+    await manager.requestProjectModeChange({ operatorOpenId: "ou-owner", chatId: "oc-1", threadId: "thr-1", targetMode: "full-access" });
+    await manager.requestProjectModeChange({ operatorOpenId: "ou-owner", chatId: "oc-1", threadId: "thr-1", targetMode: "read-only" });
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: { action: "project-mode-confirm", challengeId: "challenge-old", nonce: "nonce-old", threadId: "thr-1", projectRef: "project:a33e35d302125bbd8e647043a4025b29f659aad51c4a80d6244a45fabcdcd235", targetMode: "full-access" } })).resolves.toMatchObject({ accepted: false });
+    expect(value.findProjectPolicy("project-1")?.accessMode).toBe("read-only");
+  });
+
+  it("accepts only the latest challenge once and rechecks its base policy", async () => {
+    // Break caught: challenge generations being interchangeable or concurrent confirmation writing full access twice.
+    const value = store();
+    const ids = ["challenge-1", "nonce-1", "challenge-2", "nonce-2"];
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() }, sendCard: vi.fn(async () => undefined), now: () => 100, randomId: () => ids.shift() ?? "extra" });
+    await manager.requestProjectModeChange({ operatorOpenId: "ou-owner", chatId: "oc-1", threadId: "thr-1", targetMode: "full-access" });
+    await manager.requestProjectModeChange({ operatorOpenId: "ou-owner", chatId: "oc-1", threadId: "thr-1", targetMode: "full-access" });
+    const old = { action: "project-mode-confirm", challengeId: "challenge-1", nonce: "nonce-1", threadId: "thr-1", projectRef: "project:a33e35d302125bbd8e647043a4025b29f659aad51c4a80d6244a45fabcdcd235", targetMode: "full-access" };
+    const latest = { action: "project-mode-confirm", challengeId: "challenge-2", nonce: "nonce-2", threadId: "thr-1", projectRef: "project:a33e35d302125bbd8e647043a4025b29f659aad51c4a80d6244a45fabcdcd235", targetMode: "full-access" };
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: old })).resolves.toMatchObject({ accepted: false });
+    await expect(Promise.all([manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: latest }), manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: latest })])).resolves.toEqual([{ accepted: true }, { accepted: false, reason: "unresolved" }]);
   });
 });

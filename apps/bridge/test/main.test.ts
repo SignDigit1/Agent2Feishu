@@ -67,6 +67,8 @@ describe("startProductionBridge", () => {
     expect(messageCreate).toHaveBeenCalledOnce();
     expect(appServer.respondToApproval).toHaveBeenCalledTimes(1);
     expect(appServer.respondToApproval).toHaveBeenCalledWith("approval-7", { decision: "accept" });
+    await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action: { action: "project-mode-open", threadId: "thr-1" } });
+    await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledTimes(2));
     await bridge.close();
   });
 

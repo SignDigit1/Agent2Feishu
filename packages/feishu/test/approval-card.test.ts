@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { decisionButtons, renderApprovalCard } from "../src/cards/approval-card.js";
+import { decisionButtons, renderApprovalCard, renderProjectModeConfirmationCard, renderProjectModeCard } from "../src/cards/approval-card.js";
 
 describe("approval cards", () => {
   it("only renders protocol decisions that this request supports", () => {
@@ -37,5 +37,15 @@ describe("approval cards", () => {
       expect.objectContaining({ value: expect.objectContaining({ action: "approval", decision: "deny" }) }),
       expect.objectContaining({ value: expect.objectContaining({ action: "approval", decision: "cancel" }) }),
     ]));
+  });
+
+  it("keeps project identity opaque in mode callbacks", () => {
+    // Break caught: a card callback exposing a workspace path/project key to Feishu.
+    const picker = renderProjectModeCard({ threadId: "thr-1", projectRef: "project:9f1c", currentMode: "workspace-write" });
+    const confirm = renderProjectModeConfirmationCard({ challengeId: "challenge-1", nonce: "nonce-1", threadId: "thr-1", projectRef: "project:9f1c", targetMode: "full-access", expiresAt: 1_000 });
+    const serialized = JSON.stringify([picker, confirm]);
+    expect(serialized).toContain("project:9f1c");
+    expect(serialized).not.toContain("/Users/alice/private/repo");
+    expect(serialized).not.toContain("projectKey");
   });
 });

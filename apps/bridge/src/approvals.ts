@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import type { AccessMode } from "@codex-feishu/core/contracts";
 import type { SyncStore } from "@codex-feishu/core/store";
@@ -41,7 +41,7 @@ export function requireSecondConfirmation(current: AccessMode, target: AccessMod
   return current !== "full-access" && target === "full-access";
 }
 
-type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent">;
+type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordOutboundIntent" | "completeOutboundIntent" | "findPendingOutboundIntents" | "markOutboundIntentNeedsConfirmation">;
 type RequestId = string | number;
 type ApprovalResponse = Record<string, unknown>;
 
@@ -80,7 +80,22 @@ interface PendingApproval {
   proposedExecpolicyAmendment: unknown;
   requestedPermissions: Record<string, unknown> | null;
   expiresAt: number;
-  state: "pending" | "resolving" | "resolved" | "expired";
+  state: "pending" | "resolving" | "resolved" | "expired" | "needs_confirmation";
+}
+
+interface PersistedPendingApproval {
+  requestId: RequestId;
+  requestIdKey: string;
+  nonce: string;
+  ownerOpenId: string;
+  chatId: string;
+  projectRef: string;
+  threadId: string;
+  turnId: string;
+  kind: Exclude<ApprovalCardKind, "permissions">;
+  method: string;
+  availableDecisions: string[];
+  expiresAt: number;
 }
 
 interface PendingChallenge {
@@ -89,14 +104,22 @@ interface PendingChallenge {
   ownerOpenId: string;
   chatId: string;
   projectKey: string;
+  projectRef: string;
   threadId: string;
   targetMode: "full-access";
+  baseMode: AccessMode;
   expiresAt: number;
   state: "pending" | "resolved" | "expired";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function ambiguousResponseWrite(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  const code = error.code;
+  return code === "EPIPE" || code === "ECONNRESET" || code === "ECONNABORTED" || code === "ETIMEDOUT" || code === "EOF";
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -107,6 +130,31 @@ function requestIdKey(value: RequestId): string {
   return `${typeof value}:${value}`;
 }
 
+function projectRef(projectKey: string): string {
+  return `project:${createHash("sha256").update(projectKey).digest("hex")}`;
+}
+
+function tokenFingerprint(value: string): string {
+  // The canonical preimage remains process-local. Its persistent form below
+  // is always SHA-256, including absolute paths and assignment values.
+  if (/^(?:[A-Za-z_][A-Za-z0-9_]*)(?:token|secret|password|key)?=/iu.test(value)) {
+    const [key] = value.split("=", 1);
+    return `assignment:${key?.toLowerCase()}:${createHash("sha256").update(value).digest("hex")}`;
+  }
+  if (/^(?:\/|[A-Za-z]:\\)/u.test(value)) return `path:${createHash("sha256").update(value).digest("hex")}`;
+  return `literal:${value}`;
+}
+
+/** Exact, scope-bound fallback-rule key; never use it as an App Server decision. */
+export function normalizedOperationFingerprint(input: { projectKey: string; scope: "project" | "session"; command: readonly string[] }): string {
+  const canonical = JSON.stringify({ project: projectRef(input.projectKey), scope: input.scope, command: input.command.map(tokenFingerprint) });
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+export function matchesOperationFingerprint(stored: string, input: { projectKey: string; scope: "project" | "session"; command: readonly string[] }): boolean {
+  return stored === normalizedOperationFingerprint(input);
+}
+
 function kindForMethod(method: string): ApprovalCardKind | null {
   if (method === "item/commandExecution/requestApproval" || method === "execCommandApproval") return "command";
   if (method === "item/fileChange/requestApproval" || method === "applyPatchApproval") return "file";
@@ -114,30 +162,45 @@ function kindForMethod(method: string): ApprovalCardKind | null {
   return null;
 }
 
-function availableDecisions(params: Record<string, unknown>): string[] {
+function inferredDecisions(method: string, kind: ApprovalCardKind, proposedExecpolicyAmendment: unknown): string[] {
+  if (method === "item/commandExecution/requestApproval") {
+    return ["accept", "acceptForSession", ...(proposedExecpolicyAmendment == null ? [] : ["acceptWithExecpolicyAmendment"]), "decline", "cancel"];
+  }
+  if (method === "item/fileChange/requestApproval" || method === "execCommandApproval" || method === "applyPatchApproval") {
+    return ["accept", "acceptForSession", "decline", "cancel"];
+  }
+  // Permissions has no decision union, but an empty GrantedPermissionProfile
+  // is a typed, non-granting response for deny/cancel.
+  if (kind === "permissions") return ["accept", "acceptForSession", "decline", "cancel"];
+  return [];
+}
+
+function availableDecisions(params: Record<string, unknown>, method: string, kind: ApprovalCardKind, proposedExecpolicyAmendment: unknown): string[] {
   const candidate = params.availableDecisions;
   return Array.isArray(candidate) && candidate.every((entry) => typeof entry === "string")
     ? [...new Set(candidate)] as string[]
-    : [];
+    : inferredDecisions(method, kind, proposedExecpolicyAmendment);
 }
 
 function summaryFor(kind: ApprovalCardKind, params: Record<string, unknown>): string {
-  const reason = nonEmptyString(params.reason);
-  if (kind === "command") return reason ?? "Codex 请求执行命令。";
-  if (kind === "file") return reason ?? "Codex 请求修改文件。";
-  return reason ?? "Codex 请求额外权限。";
+  // Approval reasons can contain commands, paths, prompts, tool output, and
+  // secrets. The mobile card intentionally exposes only a fixed category.
+  if (kind === "command") return "Codex 请求执行本机操作。";
+  if (kind === "file") return "Codex 请求修改项目文件。";
+  return "Codex 请求额外权限。";
 }
 
 function responseFor(pending: PendingApproval, decision: ApprovalCardButton): ApprovalResponse | null {
+  const legacy = pending.method === "execCommandApproval" || pending.method === "applyPatchApproval";
   if (decision === "allow-once" && pending.availableDecisions.includes("accept")) {
     return pending.kind === "permissions"
-      ? { permissions: pending.requestedPermissions ?? {}, scope: "turn" }
-      : { decision: "accept" };
+      ? { permissions: grantedPermissions(pending.requestedPermissions), scope: "turn" }
+      : { decision: legacy ? "approved" : "accept" };
   }
   if (decision === "allow-session" && pending.availableDecisions.includes("acceptForSession")) {
     return pending.kind === "permissions"
-      ? { permissions: pending.requestedPermissions ?? {}, scope: "session" }
-      : { decision: "acceptForSession" };
+      ? { permissions: grantedPermissions(pending.requestedPermissions), scope: "session" }
+      : { decision: legacy ? "approved_for_session" : "acceptForSession" };
   }
   if (
     decision === "always-allow" && pending.kind === "command" &&
@@ -145,8 +208,12 @@ function responseFor(pending: PendingApproval, decision: ApprovalCardButton): Ap
   ) {
     return { decision: { acceptWithExecpolicyAmendment: { execpolicy_amendment: pending.proposedExecpolicyAmendment } } };
   }
-  if (decision === "deny" && pending.kind !== "permissions" && pending.availableDecisions.includes("decline")) return { decision: "decline" };
-  if (decision === "cancel" && pending.kind !== "permissions" && pending.availableDecisions.includes("cancel")) return { decision: "cancel" };
+  if (decision === "deny" && pending.availableDecisions.includes("decline")) {
+    return pending.kind === "permissions" ? { permissions: {}, scope: "turn" } : { decision: legacy ? { denied: { rejection: "Denied by authorized Feishu owner" } } : "decline" };
+  }
+  if (decision === "cancel" && pending.availableDecisions.includes("cancel")) {
+    return pending.kind === "permissions" ? { permissions: {}, scope: "turn" } : { decision: legacy ? "abort" : "cancel" };
+  }
   return null;
 }
 
@@ -163,6 +230,10 @@ function requestedPermissionSubset(candidate: unknown, requested: unknown): bool
   return Object.entries(candidate).every(([key, value]) => key in requested && requestedPermissionSubset(value, requested[key]));
 }
 
+function grantedPermissions(requested: Record<string, unknown> | null): Record<string, unknown> {
+  return requested === null ? {} : Object.fromEntries(Object.entries(requested).filter(([, value]) => value !== null));
+}
+
 /**
  * Holds only short-lived callback state. Restart therefore turns every
  * unresolved request into a safe no-op instead of reconstructing an allow.
@@ -177,6 +248,7 @@ export class ApprovalManager {
   readonly #approvalTtlMs: number;
   readonly #pending = new Map<string, PendingApproval>();
   readonly #challenges = new Map<string, PendingChallenge>();
+  readonly #latestChallengeByProject = new Map<string, string>();
 
   constructor(options: ApprovalManagerOptions) {
     this.#store = options.store;
@@ -186,6 +258,7 @@ export class ApprovalManager {
     this.#now = options.now ?? Date.now;
     this.#randomId = options.randomId ?? randomUUID;
     this.#approvalTtlMs = options.approvalTtlMs ?? 60_000;
+    this.#recoverPending();
   }
 
   async onNotification(notification: unknown): Promise<void> {
@@ -203,26 +276,28 @@ export class ApprovalManager {
     if (kind === null) return;
     const params = notification.params;
     const threadId = nonEmptyString(params.threadId) ?? nonEmptyString(params.conversationId);
-    const turnId = nonEmptyString(params.turnId);
+    const turnId = nonEmptyString(params.turnId) ?? nonEmptyString(params.callId);
     if (threadId === null || turnId === null) return;
     const bound = this.#mappingForThread(threadId);
     if (bound === null) return;
     const key = requestIdKey(notification.id);
     if (this.#pending.has(key)) return;
     const expiresAt = this.#now() + this.#approvalTtlMs;
+    const proposedExecpolicyAmendment = params.proposedExecpolicyAmendment ?? null;
     const pending: PendingApproval = {
       requestId: notification.id, requestIdKey: key, nonce: this.#randomId(), ownerOpenId: this.#ownerOpenId,
       chatId: bound.chatId, projectKey: bound.projectKey, threadId, turnId, kind, method: notification.method,
-      availableDecisions: availableDecisions(params), proposedExecpolicyAmendment: params.proposedExecpolicyAmendment ?? null,
+      availableDecisions: availableDecisions(params, notification.method, kind, proposedExecpolicyAmendment), proposedExecpolicyAmendment,
       requestedPermissions: kind === "permissions" && isRecord(params.permissions) ? params.permissions : null,
       expiresAt, state: "pending",
     };
     this.#pending.set(key, pending);
+    this.#persistPending(pending);
     try {
       await this.#sendCard({
         chatId: pending.chatId,
         idempotencyKey: `approval:${key}:${pending.nonce}`,
-        card: renderApprovalCard({ requestId: String(notification.id), nonce: pending.nonce, threadId, turnId, kind,
+        card: renderApprovalCard({ requestId: pending.requestIdKey, nonce: pending.nonce, threadId, turnId, kind,
           availableDecisions: pending.availableDecisions, proposedExecpolicyAmendment: pending.proposedExecpolicyAmendment,
           expiresAt, summary: summaryFor(kind, params) }),
       });
@@ -237,8 +312,10 @@ export class ApprovalManager {
     if (input.action.action === "project-mode-confirm") return this.#confirmProjectMode(input, input.action);
     if (input.action.action === "project-mode-request") {
       const threadId = nonEmptyString(input.action.threadId);
+      const ref = nonEmptyString(input.action.projectRef);
       const targetMode = input.action.targetMode;
-      if (threadId === null || (targetMode !== "read-only" && targetMode !== "workspace-write" && targetMode !== "full-access")) return { accepted: false, reason: "malformed" };
+      const mapping = threadId === null ? null : this.#mappingForThread(threadId);
+      if (threadId === null || ref === null || mapping === null || ref !== projectRef(mapping.projectKey) || (targetMode !== "read-only" && targetMode !== "workspace-write" && targetMode !== "full-access")) return { accepted: false, reason: "malformed" };
       const result = await this.requestProjectModeChange({ operatorOpenId: input.operatorOpenId, chatId: input.chatId, threadId, targetMode });
       return result.accepted ? { accepted: true } : { accepted: false, reason: "unmapped_chat" };
     }
@@ -249,14 +326,14 @@ export class ApprovalManager {
     const turnId = nonEmptyString(input.action.turnId);
     const decision = input.action.decision;
     if (requestId === null || nonce === null || threadId === null || turnId === null || !isApprovalButton(decision)) return { accepted: false, reason: "malformed" };
-    const pending = [...this.#pending.values()].find((entry) => String(entry.requestId) === requestId);
+    const pending = this.#pending.get(requestId);
     if (pending === undefined || pending.nonce !== nonce || pending.threadId !== threadId || pending.turnId !== turnId) return { accepted: false, reason: "mismatch" };
     if (input.operatorOpenId !== pending.ownerOpenId) return { accepted: false, reason: "not_owner" };
     if (input.chatId !== pending.chatId || this.#mappingForThread(threadId)?.chatId !== input.chatId) return { accepted: false, reason: "unmapped_chat" };
     if (pending.state !== "pending") return { accepted: false, reason: "unresolved" };
     if (this.#now() >= pending.expiresAt) {
       pending.state = "expired";
-      this.#store.appendAuditEvent({ kind: "approval_expired", projectKey: pending.projectKey, threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey } });
+      this.#store.appendAuditEvent({ kind: "approval_expired", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey } });
       return { accepted: false, reason: "expired" };
     }
     if (pending.kind === "permissions" && input.action.permissions !== undefined && !requestedPermissionSubset(input.action.permissions, pending.requestedPermissions)) {
@@ -267,10 +344,25 @@ export class ApprovalManager {
     // The state transition occurs before responding; JavaScript callbacks in
     // the same process cannot race this one into a second response.
     pending.state = "resolving";
-    this.#codex.respondToApproval(pending.requestId, response);
-    pending.state = "resolved";
-    this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: pending.projectKey, threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey, decision } });
-    return { accepted: true };
+    try {
+      this.#codex.respondToApproval(pending.requestId, response);
+      pending.state = "resolved";
+      this.#completePending(pending, { decision });
+      this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey, decision } });
+      return { accepted: true };
+    } catch (error) {
+      if (ambiguousResponseWrite(error)) {
+        pending.state = "needs_confirmation";
+        this.#store.markOutboundIntentNeedsConfirmation(this.#intentKey(pending));
+        this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey, phase: "response_write" } });
+      } else if (this.#now() < pending.expiresAt) {
+        pending.state = "pending";
+        this.#store.appendAuditEvent({ kind: "approval_response_retryable", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey } });
+      } else {
+        pending.state = "expired";
+      }
+      throw error;
+    }
   }
 
   async requestProjectModeChange(input: { operatorOpenId: string; chatId: string; threadId: string; targetMode: AccessMode }): Promise<{ accepted: boolean; needsConfirmation: boolean; challengeId?: string }> {
@@ -278,13 +370,15 @@ export class ApprovalManager {
     if (input.operatorOpenId !== this.#ownerOpenId || mapping === null || mapping.chatId !== input.chatId) return { accepted: false, needsConfirmation: false };
     const current = this.#store.findProjectPolicy(mapping.projectKey);
     if (current === null) return { accepted: false, needsConfirmation: false };
+    this.#revokeProjectChallenge(mapping.projectKey);
     if (!requireSecondConfirmation(current.accessMode, input.targetMode)) {
       this.#store.saveProjectPolicy({ projectKey: mapping.projectKey, accessMode: input.targetMode, updatedAt: this.#now() });
-      this.#store.appendAuditEvent({ kind: "project_mode_changed", projectKey: mapping.projectKey, threadId: input.threadId, chatId: input.chatId, details: { targetMode: input.targetMode } });
+      this.#store.appendAuditEvent({ kind: "project_mode_changed", projectKey: projectRef(mapping.projectKey), threadId: input.threadId, chatId: input.chatId, details: { targetMode: input.targetMode } });
       return { accepted: true, needsConfirmation: false };
     }
-    const challenge: PendingChallenge = { challengeId: this.#randomId(), nonce: this.#randomId(), ownerOpenId: this.#ownerOpenId, chatId: input.chatId, projectKey: mapping.projectKey, threadId: input.threadId, targetMode: "full-access", expiresAt: this.#now() + 60_000, state: "pending" };
+    const challenge: PendingChallenge = { challengeId: this.#randomId(), nonce: this.#randomId(), ownerOpenId: this.#ownerOpenId, chatId: input.chatId, projectKey: mapping.projectKey, projectRef: projectRef(mapping.projectKey), threadId: input.threadId, targetMode: "full-access", baseMode: current.accessMode, expiresAt: this.#now() + 60_000, state: "pending" };
     this.#challenges.set(challenge.challengeId, challenge);
+    this.#latestChallengeByProject.set(challenge.projectKey, challenge.challengeId);
     await this.#sendCard({ chatId: input.chatId, idempotencyKey: `project-mode:${challenge.challengeId}`, card: renderProjectModeConfirmationCard(challenge) });
     return { accepted: true, needsConfirmation: true, challengeId: challenge.challengeId };
   }
@@ -293,7 +387,8 @@ export class ApprovalManager {
     for (const pending of this.#pending.values()) {
       if (pending.state === "pending") {
         pending.state = "expired";
-        this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: pending.projectKey, threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey } });
+        if (pending.kind !== "permissions") this.#store.markOutboundIntentNeedsConfirmation(this.#intentKey(pending));
+        this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey } });
       }
     }
     for (const challenge of this.#challenges.values()) if (challenge.state === "pending") challenge.state = "expired";
@@ -306,7 +401,7 @@ export class ApprovalManager {
     if (mapping === null || mapping.chatId !== input.chatId) return { accepted: false, reason: "unmapped_chat" };
     const policy = this.#store.findProjectPolicy(mapping.projectKey);
     if (policy === null) return { accepted: false, reason: "unmapped_chat" };
-    await this.#sendCard({ chatId: input.chatId, idempotencyKey: `project-mode-picker:${input.threadId}`, card: renderProjectModeCard({ threadId: input.threadId, projectKey: mapping.projectKey, currentMode: policy.accessMode }) });
+    await this.#sendCard({ chatId: input.chatId, idempotencyKey: `project-mode-picker:${input.threadId}`, card: renderProjectModeCard({ threadId: input.threadId, projectRef: projectRef(mapping.projectKey), currentMode: policy.accessMode }) });
     return { accepted: true };
   }
 
@@ -315,24 +410,67 @@ export class ApprovalManager {
     return mapping?.state === "active" ? { chatId: mapping.chatId, projectKey: mapping.projectKey } : null;
   }
 
+  #intentKey(pending: Pick<PendingApproval, "requestIdKey">): string {
+    return `feishu-approval:${pending.requestIdKey}`;
+  }
+
+  #persistPending(pending: PendingApproval): void {
+    // Permission profiles may carry filesystem roots. They are intentionally
+    // not persisted; a restart treats them as confirmation-required instead
+    // of retaining raw paths solely to retry a grant.
+    if (pending.kind === "permissions") return;
+    const payload: PersistedPendingApproval = {
+      requestId: pending.requestId, requestIdKey: pending.requestIdKey, nonce: pending.nonce, ownerOpenId: pending.ownerOpenId,
+      chatId: pending.chatId, projectRef: projectRef(pending.projectKey), threadId: pending.threadId, turnId: pending.turnId,
+      kind: pending.kind, method: pending.method, availableDecisions: pending.availableDecisions, expiresAt: pending.expiresAt,
+    };
+    this.#store.recordOutboundIntent({ idempotencyKey: this.#intentKey(pending), kind: "feishu-approval", payload });
+  }
+
+  #completePending(pending: PendingApproval, result: unknown): void {
+    if (pending.kind !== "permissions") this.#store.completeOutboundIntent(this.#intentKey(pending), result, this.#now());
+  }
+
+  #recoverPending(): void {
+    for (const intent of this.#store.findPendingOutboundIntents("feishu-approval")) {
+      // A restarted process cannot know whether the App Server still accepts
+      // its old server request. Preserve no authorization across that gap.
+      this.#store.markOutboundIntentNeedsConfirmation(intent.idempotencyKey);
+    }
+  }
+
+  #revokeProjectChallenge(projectKey: string): void {
+    const latest = this.#latestChallengeByProject.get(projectKey);
+    if (latest !== undefined) {
+      const challenge = this.#challenges.get(latest);
+      if (challenge?.state === "pending") challenge.state = "expired";
+    }
+    this.#latestChallengeByProject.delete(projectKey);
+  }
+
   async #confirmProjectMode(input: { operatorOpenId: string; chatId: string }, action: Record<string, unknown>): Promise<ApprovalActionResult> {
     const challengeId = nonEmptyString(action.challengeId);
     const nonce = nonEmptyString(action.nonce);
     const threadId = nonEmptyString(action.threadId);
-    const projectKey = nonEmptyString(action.projectKey);
-    if (challengeId === null || nonce === null || threadId === null || projectKey === null || action.targetMode !== "full-access") return { accepted: false, reason: "malformed" };
+    const ref = nonEmptyString(action.projectRef);
+    if (challengeId === null || nonce === null || threadId === null || ref === null || action.targetMode !== "full-access") return { accepted: false, reason: "malformed" };
     const challenge = this.#challenges.get(challengeId);
-    if (challenge === undefined || challenge.nonce !== nonce || challenge.threadId !== threadId || challenge.projectKey !== projectKey || challenge.targetMode !== "full-access") return { accepted: false, reason: "mismatch" };
+    if (challenge === undefined || challenge.nonce !== nonce || challenge.threadId !== threadId || challenge.projectRef !== ref || challenge.targetMode !== "full-access") return { accepted: false, reason: "mismatch" };
     if (input.operatorOpenId !== challenge.ownerOpenId) return { accepted: false, reason: "not_owner" };
     if (input.chatId !== challenge.chatId || this.#mappingForThread(threadId)?.chatId !== input.chatId) return { accepted: false, reason: "unmapped_chat" };
     if (challenge.state !== "pending") return { accepted: false, reason: "unresolved" };
+    if (this.#latestChallengeByProject.get(challenge.projectKey) !== challengeId) return { accepted: false, reason: "mismatch" };
     if (this.#now() >= challenge.expiresAt) {
       challenge.state = "expired";
       return { accepted: false, reason: "expired" };
     }
+    const mapping = this.#mappingForThread(threadId);
+    const current = this.#store.findProjectPolicy(challenge.projectKey);
+    if (mapping === null || mapping.chatId !== input.chatId || mapping.projectKey !== challenge.projectKey || current?.accessMode !== challenge.baseMode) return { accepted: false, reason: "mismatch" };
     challenge.state = "resolved";
-    this.#store.saveProjectPolicy({ projectKey, accessMode: "full-access", updatedAt: this.#now() });
-    this.#store.appendAuditEvent({ kind: "project_mode_changed", projectKey, threadId, chatId: input.chatId, details: { targetMode: "full-access", challengeId } });
+    this.#latestChallengeByProject.delete(challenge.projectKey);
+    this.#store.saveProjectPolicy({ projectKey: challenge.projectKey, accessMode: "full-access", updatedAt: this.#now() });
+    this.#store.appendAuditEvent({ kind: "project_mode_changed", projectKey: projectRef(challenge.projectKey), threadId, chatId: input.chatId, details: { targetMode: "full-access", challengeId } });
     return { accepted: true };
   }
 }

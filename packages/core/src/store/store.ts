@@ -176,6 +176,21 @@ export interface ProjectPolicy {
   updatedAt: number;
 }
 
+export interface ApprovalRuleInput {
+  projectKey: string;
+  /** SHA-256 canonical operation fingerprint; never raw command/path text. */
+  fingerprint: string;
+  decision: string;
+  createdAt?: number;
+}
+
+export interface ApprovalRule {
+  projectKey: string;
+  fingerprint: string;
+  decision: string;
+  createdAt: number;
+}
+
 export interface AuditEventInput {
   kind: string;
   projectKey?: string | null;
@@ -1483,6 +1498,33 @@ export class SyncStore {
     return row === undefined
       ? null
       : { projectKey: row.project_key, accessMode: row.access_mode, updatedAt: row.updated_at };
+  }
+
+  saveApprovalRule(input: ApprovalRuleInput): ApprovalRule {
+    const createdAt = input.createdAt ?? Date.now();
+    this.#db
+      .prepare<[string, string, string, number]>(`
+        INSERT INTO approval_rules (project_key, fingerprint, decision, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(project_key, fingerprint) DO UPDATE SET
+          decision = excluded.decision,
+          created_at = excluded.created_at
+      `)
+      .run(input.projectKey, input.fingerprint, input.decision, createdAt);
+    return { projectKey: input.projectKey, fingerprint: input.fingerprint, decision: input.decision, createdAt };
+  }
+
+  findApprovalRule(projectKey: string, fingerprint: string): ApprovalRule | null {
+    const row = this.#db
+      .prepare<[string, string], { project_key: string; fingerprint: string; decision: string; created_at: number }>(`
+        SELECT project_key, fingerprint, decision, created_at
+        FROM approval_rules
+        WHERE project_key = ? AND fingerprint = ?
+      `)
+      .get(projectKey, fingerprint);
+    return row === undefined
+      ? null
+      : { projectKey: row.project_key, fingerprint: row.fingerprint, decision: row.decision, createdAt: row.created_at };
   }
 
   appendAuditEvent(input: AuditEventInput): AuditEvent {

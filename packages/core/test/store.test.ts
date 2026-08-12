@@ -579,6 +579,15 @@ describe("SyncStore", () => {
     });
   });
 
+  it("persists only opaque exact approval-rule fingerprints per project", () => {
+    // Break caught: fallback rules being unable to match exactly or retaining a raw command/path.
+    const store = openStore();
+    store.saveProjectPolicy({ projectKey: "p-rule", accessMode: "workspace-write" });
+    store.saveApprovalRule({ projectKey: "p-rule", fingerprint: "a".repeat(64), decision: "allow", createdAt: 10 });
+    expect(store.findApprovalRule("p-rule", "a".repeat(64))).toEqual({ projectKey: "p-rule", fingerprint: "a".repeat(64), decision: "allow", createdAt: 10 });
+    expect(store.findApprovalRule("p-rule", "b".repeat(64))).toBeNull();
+  });
+
   it("persists the trusted desktop cwd with the chat mapping", () => {
     // Break caught: inbound routing trusting a mutable App Server resume cwd instead of the desktop mapping it is authorized for.
     const store = openStore();
