@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, rm, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, unlink } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -80,6 +80,14 @@ function waitForSocketClose(socket: net.Socket): Promise<void> {
   return new Promise((resolve) => socket.once("close", () => resolve()));
 }
 
+function deferred(): { promise: Promise<void>; resolve(): void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
 function requestLine(payload = stopHook, nonce = installationNonce): string {
   return `${JSON.stringify({ nonce, type: "hook", payload })}\n`;
 }
@@ -129,7 +137,8 @@ describe("hook IPC server", () => {
     openServers.push(server);
 
     expect((await lstat(runDirectory)).mode & 0o777).toBe(0o700);
-    expect((await lstat(server.socketPath)).mode & 0o777).toBe(0o600);
+    const actualSocketPath = await realpath(server.socketPath);
+    expect((await lstat(actualSocketPath)).mode & 0o777).toBe(0o600);
   });
 
   it("refuses to unlink and replace a live Unix-socket endpoint", async () => {
@@ -153,26 +162,93 @@ describe("hook IPC server", () => {
     await closeNetServer(liveServer);
   });
 
-  it("does not unlink a replacement socket when an older server closes", async () => {
+  it("prevents a racing instance from replacing an owned endpoint before atomic publication", async () => {
     const runDirectory = await makeRunDirectory();
-    const oldServer = await createHookIpcServer({
+    const databasePath = path.join(path.dirname(runDirectory), "sync.sqlite");
+    const publishReached = deferred();
+    const releasePublish = deferred();
+    const firstPromise = createHookIpcServer({
       runDirectory,
       installationNonce,
-      syncStore: openStore(),
+      syncStore: openStore(databasePath),
+      pathOperations: {
+        async rename(from, to) {
+          if (to === path.join(runDirectory, "bridge.sock")) {
+            publishReached.resolve();
+            await releasePublish.promise;
+          }
+          await rename(from, to);
+        },
+      },
       onHook: async () => ({ continuationPrompt: null }),
     });
-    await unlink(oldServer.socketPath);
+    try {
+      const reachedBeforeStartupCompleted = await Promise.race([
+        publishReached.promise.then(() => true),
+        firstPromise.then(() => false),
+      ]);
+      expect(reachedBeforeStartupCompleted).toBe(true);
+
+      await expect(
+        createHookIpcServer({
+          runDirectory,
+          installationNonce,
+          syncStore: openStore(databasePath),
+          onHook: async () => ({ continuationPrompt: null }),
+        }),
+      ).rejects.toThrow(/already in use|owned|live/i);
+    } finally {
+      releasePublish.resolve();
+    }
+
+    const first = await firstPromise;
+    openServers.push(first);
+    expect(JSON.parse(await exchange(first.socketPath, requestLine()))).toEqual({ continuationPrompt: null });
+  });
+
+  it("prevents a racing instance from publishing while the owner cleans the stable path", async () => {
+    const runDirectory = await makeRunDirectory();
+    const databasePath = path.join(path.dirname(runDirectory), "sync.sqlite");
+    const stableRemoved = deferred();
+    const releaseCleanup = deferred();
+    const first = await createHookIpcServer({
+      runDirectory,
+      installationNonce,
+      syncStore: openStore(databasePath),
+      pathOperations: {
+        async unlink(pathname) {
+          await unlink(pathname);
+          if (pathname === path.join(runDirectory, "bridge.sock")) {
+            stableRemoved.resolve();
+            await releaseCleanup.promise;
+          }
+        },
+      },
+      onHook: async () => ({ continuationPrompt: null }),
+    });
+    const closing = first.close();
+    await stableRemoved.promise;
+    try {
+      await expect(
+        createHookIpcServer({
+          runDirectory,
+          installationNonce,
+          syncStore: openStore(databasePath),
+          onHook: async () => ({ continuationPrompt: null }),
+        }),
+      ).rejects.toThrow(/already in use|owned|live/i);
+    } finally {
+      releaseCleanup.resolve();
+    }
+    await closing;
+
     const replacement = await createHookIpcServer({
       runDirectory,
       installationNonce,
-      syncStore: openStore(),
+      syncStore: openStore(databasePath),
       onHook: async () => ({ continuationPrompt: null }),
     });
     openServers.push(replacement);
-
-    await oldServer.close();
-
-    expect((await lstat(replacement.socketPath)).isSocket()).toBe(true);
     expect(JSON.parse(await exchange(replacement.socketPath, requestLine()))).toEqual({ continuationPrompt: null });
   });
 
@@ -209,6 +285,74 @@ describe("hook IPC server", () => {
     await peerClosed;
 
     expect(performance.now() - startedAt).toBeLessThan(500);
+  });
+
+  it("always closes the listener when public-path cleanup fails and makes repeated close safe", async () => {
+    const runDirectory = await makeRunDirectory();
+    const databasePath = path.join(path.dirname(runDirectory), "sync.sqlite");
+    const server = await createHookIpcServer({
+      runDirectory,
+      installationNonce,
+      syncStore: openStore(databasePath),
+      pathOperations: {
+        async unlink(pathname) {
+          if (pathname === path.join(runDirectory, "bridge.sock")) {
+            const error = new Error("injected public-path cleanup failure") as NodeJS.ErrnoException;
+            error.code = "EACCES";
+            throw error;
+          }
+          await unlink(pathname);
+        },
+      },
+      onHook: async () => ({ continuationPrompt: null }),
+    });
+
+    const closing = server.close();
+    expect(server.close()).toBe(closing);
+    await expect(closing).rejects.toThrow(/injected public-path cleanup failure/);
+    await expect(server.close()).rejects.toThrow(/injected public-path cleanup failure/);
+
+    const replacement = await createHookIpcServer({
+      runDirectory,
+      installationNonce,
+      syncStore: openStore(databasePath),
+      onHook: async () => ({ continuationPrompt: null }),
+    });
+    openServers.push(replacement);
+    expect(JSON.parse(await exchange(replacement.socketPath, requestLine()))).toEqual({ continuationPrompt: null });
+  });
+
+  it("closes a bound listener even when chmod and startup-path cleanup both fail", async () => {
+    const runDirectory = await makeRunDirectory();
+    await expect(
+      createHookIpcServer({
+        runDirectory,
+        installationNonce,
+        syncStore: openStore(),
+        pathOperations: {
+          async chmod(pathname, mode) {
+            if (pathname.endsWith(".sock")) {
+              const error = new Error("injected chmod failure") as NodeJS.ErrnoException;
+              error.code = "EACCES";
+              throw error;
+            }
+            await chmod(pathname, mode);
+          },
+          async unlink(pathname) {
+            if (pathname.includes(".bridge-") && pathname.endsWith(".link")) {
+              const error = new Error("injected startup cleanup failure") as NodeJS.ErrnoException;
+              error.code = "EACCES";
+              throw error;
+            }
+            await unlink(pathname);
+          },
+        },
+        onHook: async () => ({ continuationPrompt: null }),
+      }),
+    ).rejects.toThrow(/injected chmod failure/);
+
+    const leakedSocketNames = (await readdir(runDirectory)).filter((name) => name.startsWith("b-") && name.endsWith(".sock"));
+    expect(leakedSocketNames).toEqual([]);
   });
 
   it("returns the exact first continuation for duplicate Stop delivery across daemon restart", async () => {
@@ -264,6 +408,41 @@ describe("hook IPC server", () => {
     ) as HookIpcResponse;
     expect(duplicateAfterRestart).toEqual(first);
     expect(nextTurn).toEqual({ continuationPrompt: "second requirement" });
+  });
+
+  it("does not replay or consume queued input for legitimate Stop events without a turn ID", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1" });
+    store.enqueueInput({
+      threadId: "thr-1",
+      messageId: "msg-1",
+      createdAt: 1,
+      text: "still queued",
+      attachments: [],
+    });
+    let handled = 0;
+    const server = await createHookIpcServer({
+      runDirectory: await makeRunDirectory(),
+      installationNonce,
+      syncStore: store,
+      onHook: async () => {
+        handled += 1;
+        return { continuationPrompt: "handler must not continue a null-turn Stop" };
+      },
+    });
+    openServers.push(server);
+    const nullTurnStop = { ...stopHook, turnId: null };
+
+    expect(JSON.parse(await exchange(server.socketPath, requestLine(nullTurnStop)))).toEqual({
+      continuationPrompt: null,
+    });
+    expect(JSON.parse(await exchange(server.socketPath, requestLine(nullTurnStop)))).toEqual({
+      continuationPrompt: null,
+    });
+    expect(handled).toBe(2);
+    expect(JSON.parse(await exchange(server.socketPath, requestLine(stopHook)))).toEqual({
+      continuationPrompt: "still queued",
+    });
   });
 
   it("delivers repeated PostToolUse events without applying Stop idempotency", async () => {

@@ -79,6 +79,21 @@ interface StopHookDeliveryRow {
   continuation_prompt: string | null;
 }
 
+export interface IpcEndpointLease {
+  ownerToken: string;
+  socketPath: string;
+}
+
+export interface IpcEndpointLeaseClaim extends IpcEndpointLease {
+  name: string;
+  expectedOwnerToken: string | null;
+}
+
+interface IpcEndpointLeaseRow {
+  owner_token: string;
+  socket_path: string;
+}
+
 interface OutboundIntentRow {
   idempotency_key: string;
   kind: string;
@@ -259,6 +274,50 @@ export class SyncStore {
       return { isNew: true, continuationPrompt };
     });
     return claim.immediate(input);
+  }
+
+  readIpcEndpointLease(name: string): IpcEndpointLease | null {
+    const row = this.#db
+      .prepare<[string], IpcEndpointLeaseRow>(`
+        SELECT owner_token, socket_path
+        FROM ipc_endpoint_leases
+        WHERE name = ?
+      `)
+      .get(name);
+    return row === undefined ? null : { ownerToken: row.owner_token, socketPath: row.socket_path };
+  }
+
+  claimIpcEndpointLease(input: IpcEndpointLeaseClaim): boolean {
+    if (input.expectedOwnerToken === null) {
+      return (
+        this.#db
+          .prepare<[string, string, string]>(`
+            INSERT OR IGNORE INTO ipc_endpoint_leases (name, owner_token, socket_path)
+            VALUES (?, ?, ?)
+          `)
+          .run(input.name, input.ownerToken, input.socketPath).changes === 1
+      );
+    }
+    return (
+      this.#db
+        .prepare<[string, string, string, string]>(`
+          UPDATE ipc_endpoint_leases
+          SET owner_token = ?, socket_path = ?
+          WHERE name = ? AND owner_token = ?
+        `)
+        .run(input.ownerToken, input.socketPath, input.name, input.expectedOwnerToken).changes === 1
+    );
+  }
+
+  releaseIpcEndpointLease(name: string, ownerToken: string): boolean {
+    return (
+      this.#db
+        .prepare<[string, string]>(`
+          DELETE FROM ipc_endpoint_leases
+          WHERE name = ? AND owner_token = ?
+        `)
+        .run(name, ownerToken).changes === 1
+    );
   }
 
   saveProjectPolicy(input: ProjectPolicyInput): ProjectPolicy {

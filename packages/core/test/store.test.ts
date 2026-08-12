@@ -51,7 +51,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(2);
+    expect(raw.pragma("user_version", { simple: true })).toBe(3);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -193,6 +193,46 @@ describe("SyncStore", () => {
         createdAt: 30,
       }),
     ).toEqual({ isNew: true, continuationPrompt: "second" });
+  });
+
+  it("uses compare-and-swap ownership for the stable IPC endpoint", () => {
+    // Break caught: two bridge instances both publishing or an older owner releasing a newer owner's lease.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-ipc-lease-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const first = openStore(path);
+    const second = openStore(path);
+
+    expect(
+      first.claimIpcEndpointLease({
+        name: "hook",
+        ownerToken: "owner-1",
+        socketPath: "/run/bridge-owner-1.sock",
+        expectedOwnerToken: null,
+      }),
+    ).toBe(true);
+    expect(second.readIpcEndpointLease("hook")).toEqual({
+      ownerToken: "owner-1",
+      socketPath: "/run/bridge-owner-1.sock",
+    });
+    expect(
+      second.claimIpcEndpointLease({
+        name: "hook",
+        ownerToken: "owner-2",
+        socketPath: "/run/bridge-owner-2.sock",
+        expectedOwnerToken: "stale-observation",
+      }),
+    ).toBe(false);
+    expect(first.releaseIpcEndpointLease("hook", "owner-2")).toBe(false);
+    expect(first.releaseIpcEndpointLease("hook", "owner-1")).toBe(true);
+    expect(
+      second.claimIpcEndpointLease({
+        name: "hook",
+        ownerToken: "owner-2",
+        socketPath: "/run/bridge-owner-2.sock",
+        expectedOwnerToken: null,
+      }),
+    ).toBe(true);
   });
 
   it("upserts project policy and appends audit events", () => {

@@ -1,5 +1,14 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { chmod, lstat, mkdir, rename, unlink } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import {
+  chmod as fsChmod,
+  lstat as fsLstat,
+  mkdir as fsMkdir,
+  readlink as fsReadlink,
+  rename as fsRename,
+  symlink as fsSymlink,
+  unlink as fsUnlink,
+} from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 
@@ -13,22 +22,43 @@ import {
   type HookIpcResponse,
 } from "./protocol.js";
 
+export interface HookIpcPathOperations {
+  chmod(path: string, mode: number): Promise<void>;
+  lstat(path: string): Promise<Stats>;
+  mkdir(path: string, options: { recursive?: boolean; mode?: number }): Promise<unknown>;
+  readlink(path: string): Promise<string>;
+  rename(from: string, to: string): Promise<void>;
+  symlink(target: string, path: string): Promise<void>;
+  unlink(path: string): Promise<void>;
+}
+
+const defaultPathOperations: HookIpcPathOperations = {
+  chmod: fsChmod,
+  lstat: fsLstat,
+  mkdir: fsMkdir,
+  readlink: fsReadlink,
+  rename: fsRename,
+  symlink: fsSymlink,
+  unlink: fsUnlink,
+};
+
+type IpcLeaseStore = Pick<
+  SyncStore,
+  "claimIpcEndpointLease" | "claimStopHookDelivery" | "readIpcEndpointLease" | "releaseIpcEndpointLease"
+>;
+
 export interface HookIpcServerOptions {
   runDirectory: string;
   installationNonce: string;
-  syncStore: Pick<SyncStore, "claimStopHookDelivery">;
+  syncStore: IpcLeaseStore;
   requestTimeoutMs?: number;
+  pathOperations?: Partial<HookIpcPathOperations>;
   onHook(event: HookEnvelope): Promise<HookIpcResponse> | HookIpcResponse;
 }
 
 export interface HookIpcServer {
   socketPath: string;
   close(): Promise<void>;
-}
-
-interface SocketIdentity {
-  dev: number;
-  ino: number;
 }
 
 function nonceMatches(actual: string, expected: string): boolean {
@@ -41,28 +71,28 @@ function stopDeliveryKey(event: HookEnvelope): string {
   return JSON.stringify([event.event, event.sessionId, event.turnId, event.stopHookActive]);
 }
 
-async function prepareRunDirectory(runDirectory: string): Promise<void> {
-  await mkdir(runDirectory, { recursive: true, mode: 0o700 });
-  const stat = await lstat(runDirectory);
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+async function prepareRunDirectory(runDirectory: string, operations: HookIpcPathOperations): Promise<void> {
+  await operations.mkdir(runDirectory, { recursive: true, mode: 0o700 });
+  const stat = await operations.lstat(runDirectory);
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     throw new Error("IPC run path must be a real directory");
   }
-  await chmod(runDirectory, 0o700);
+  await operations.chmod(runDirectory, 0o700);
 }
 
-function sameSocket(left: SocketIdentity, right: SocketIdentity): boolean {
-  return left.dev === right.dev && left.ino === right.ino;
-}
-
-async function socketIdentity(socketPath: string): Promise<SocketIdentity | null> {
+async function validatePublicEndpoint(pathname: string, operations: HookIpcPathOperations): Promise<boolean> {
   try {
-    const stat = await lstat(socketPath);
-    if (!stat.isSocket()) {
+    const stat = await operations.lstat(pathname);
+    if (!stat.isSocket() && !stat.isSymbolicLink()) {
       throw new Error("IPC socket path is occupied by a non-socket file");
     }
-    return { dev: stat.dev, ino: stat.ino };
+    return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if (isMissing(error)) return false;
     throw error;
   }
 }
@@ -92,61 +122,74 @@ function probeSocket(socketPath: string): Promise<boolean> {
   });
 }
 
-async function removeStaleSocket(socketPath: string): Promise<void> {
-  const observed = await socketIdentity(socketPath);
-  if (observed === null) return;
-  if (await probeSocket(socketPath)) {
-    throw new Error("IPC socket is already in use by a live endpoint");
-  }
-  const current = await socketIdentity(socketPath);
-  if (current === null) return;
-  if (!sameSocket(observed, current)) {
-    throw new Error("IPC socket changed while stale state was being checked");
-  }
-  await unlink(socketPath);
+function listen(server: net.Server, socketPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: Error): void => {
+      server.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = (): void => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(socketPath);
+  });
 }
 
-async function closeWithoutUnlinkingReplacement(
-  server: net.Server,
-  socketPath: string,
-  ownedIdentity: SocketIdentity,
-): Promise<void> {
-  const current = await socketIdentity(socketPath);
-  if (current === null || sameSocket(current, ownedIdentity)) {
-    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-    return;
-  }
+function closeListener(server: net.Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
+}
 
-  const replacementPath = `${socketPath}.replacement-${randomUUID()}`;
-  await rename(socketPath, replacementPath);
+async function unlinkIfPresent(pathname: string, operations: HookIpcPathOperations): Promise<void> {
   try {
-    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-    if ((await socketIdentity(socketPath)) !== null) {
-      throw new Error("IPC socket path was occupied while preserving a replacement endpoint");
-    }
-    await rename(replacementPath, socketPath);
+    await operations.unlink(pathname);
   } catch (error) {
-    if ((await socketIdentity(replacementPath)) !== null && (await socketIdentity(socketPath)) === null) {
-      await rename(replacementPath, socketPath);
-    }
-    throw error;
+    if (!isMissing(error)) throw error;
   }
 }
 
-export async function createHookIpcServer(options: HookIpcServerOptions): Promise<HookIpcServer> {
-  if (options.installationNonce.length === 0) {
-    throw new Error("Installation nonce is required");
+async function acquireLease(
+  store: IpcLeaseStore,
+  ownerToken: string,
+  actualSocketPath: string,
+): Promise<void> {
+  for (;;) {
+    const observed = store.readIpcEndpointLease("hook");
+    if (observed === null) {
+      if (
+        store.claimIpcEndpointLease({
+          name: "hook",
+          ownerToken,
+          socketPath: actualSocketPath,
+          expectedOwnerToken: null,
+        })
+      ) {
+        return;
+      }
+      continue;
+    }
+    if (await probeSocket(observed.socketPath)) {
+      throw new Error("IPC socket is already owned by a live bridge instance");
+    }
+    if (
+      store.claimIpcEndpointLease({
+        name: "hook",
+        ownerToken,
+        socketPath: actualSocketPath,
+        expectedOwnerToken: observed.ownerToken,
+      })
+    ) {
+      return;
+    }
   }
-  const requestTimeoutMs = options.requestTimeoutMs ?? 1_500;
-  if (!Number.isFinite(requestTimeoutMs) || requestTimeoutMs <= 0) {
-    throw new Error("IPC request timeout must be positive");
-  }
-  await prepareRunDirectory(options.runDirectory);
-  const socketPath = path.join(options.runDirectory, "bridge.sock");
-  await removeStaleSocket(socketPath);
+}
 
-  const connections = new Set<net.Socket>();
-  const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+function createServer(options: HookIpcServerOptions, requestTimeoutMs: number, connections: Set<net.Socket>): net.Server {
+  return net.createServer({ allowHalfOpen: true }, (socket) => {
     connections.add(socket);
     const chunks: Buffer[] = [];
     let receivedBytes = 0;
@@ -158,9 +201,7 @@ export async function createHookIpcServer(options: HookIpcServerOptions): Promis
     requestDeadline.unref();
 
     const rejectRequest = (): void => {
-      if (!socket.destroyed) {
-        socket.destroy();
-      }
+      if (!socket.destroyed) socket.destroy();
     };
 
     socket.on("error", () => undefined);
@@ -192,18 +233,20 @@ export async function createHookIpcServer(options: HookIpcServerOptions): Promis
             return;
           }
           let response: HookIpcResponse;
-          if (request.payload.event === "Stop") {
+          if (request.payload.event === "Stop" && request.payload.turnId !== null) {
             const delivery = options.syncStore.claimStopHookDelivery({
               idempotencyKey: stopDeliveryKey(request.payload),
               threadId: request.payload.sessionId,
               allowContinuation: !request.payload.stopHookActive,
             });
-            if (delivery.isNew) {
-              await options.onHook(request.payload);
-            }
+            if (delivery.isNew) await options.onHook(request.payload);
             response = { continuationPrompt: delivery.continuationPrompt };
           } else {
-            response = hookIpcResponseSchema.parse(await options.onHook(request.payload));
+            const handlerResponse = hookIpcResponseSchema.parse(await options.onHook(request.payload));
+            response =
+              request.payload.event === "Stop"
+                ? { continuationPrompt: null }
+                : handlerResponse;
           }
           socket.end(`${JSON.stringify(response)}\n`);
         } catch {
@@ -216,44 +259,101 @@ export async function createHookIpcServer(options: HookIpcServerOptions): Promis
       if (!handled) rejectRequest();
     });
   });
+}
 
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error): void => {
-      server.off("listening", onListening);
-      reject(error);
-    };
-    const onListening = (): void => {
-      server.off("error", onError);
-      resolve();
-    };
-    server.once("error", onError);
-    server.once("listening", onListening);
-    server.listen(socketPath);
-  });
-
-  const ownedIdentity = await socketIdentity(socketPath);
-  if (ownedIdentity === null) {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    throw new Error("IPC socket disappeared during startup");
+export async function createHookIpcServer(options: HookIpcServerOptions): Promise<HookIpcServer> {
+  if (options.installationNonce.length === 0) throw new Error("Installation nonce is required");
+  const requestTimeoutMs = options.requestTimeoutMs ?? 1_500;
+  if (!Number.isFinite(requestTimeoutMs) || requestTimeoutMs <= 0) {
+    throw new Error("IPC request timeout must be positive");
   }
+
+  const operations = { ...defaultPathOperations, ...options.pathOperations };
+  await prepareRunDirectory(options.runDirectory, operations);
+  const socketPath = path.join(options.runDirectory, "bridge.sock");
+  if ((await validatePublicEndpoint(socketPath, operations)) && (await probeSocket(socketPath))) {
+    throw new Error("IPC socket is already in use by a live endpoint");
+  }
+
+  const ownerToken = randomUUID();
+  const shortToken = ownerToken.replaceAll("-", "").slice(0, 12);
+  const actualSocketPath = path.join(options.runDirectory, `b-${shortToken}.sock`);
+  const temporaryLinkPath = path.join(options.runDirectory, `.bridge-${shortToken}.link`);
+  const connections = new Set<net.Socket>();
+  const server = createServer(options, requestTimeoutMs, connections);
+  let leaseOwned = false;
+  let startupComplete = false;
+
+  const cleanupPublicLink = async (): Promise<void> => {
+    if (options.syncStore.readIpcEndpointLease("hook")?.ownerToken !== ownerToken) return;
+    try {
+      if ((await operations.readlink(socketPath)) === actualSocketPath) {
+        await operations.unlink(socketPath);
+      }
+    } catch (error) {
+      if (!isMissing(error) && (error as NodeJS.ErrnoException).code !== "EINVAL") throw error;
+    }
+  };
 
   try {
-    await chmod(socketPath, 0o600);
-  } catch (error) {
-    await closeWithoutUnlinkingReplacement(server, socketPath, ownedIdentity).catch(() => undefined);
-    throw error;
+    await listen(server, actualSocketPath);
+    await operations.chmod(actualSocketPath, 0o600);
+    await acquireLease(options.syncStore, ownerToken, actualSocketPath);
+    leaseOwned = true;
+    await operations.symlink(actualSocketPath, temporaryLinkPath);
+    await operations.rename(temporaryLinkPath, socketPath);
+    startupComplete = true;
+  } catch (startupError) {
+    for (const connection of connections) connection.destroy();
+    let cleanupError: unknown;
+    try {
+      await closeListener(server);
+    } catch (error) {
+      cleanupError = error;
+    }
+    try {
+      await unlinkIfPresent(temporaryLinkPath, operations);
+    } catch (error) {
+      cleanupError ??= error;
+    }
+    try {
+      if (leaseOwned) options.syncStore.releaseIpcEndpointLease("hook", ownerToken);
+    } catch (error) {
+      cleanupError ??= error;
+    }
+    if (cleanupError !== undefined && startupError instanceof Error) {
+      startupError.cause = cleanupError;
+    }
+    throw startupError;
   }
 
-  let closed = false;
+  if (!startupComplete) throw new Error("IPC server startup did not complete");
+
+  let closePromise: Promise<void> | undefined;
   return {
     socketPath,
-    async close() {
-      if (closed) return;
-      closed = true;
-      for (const connection of connections) {
-        connection.destroy();
-      }
-      await closeWithoutUnlinkingReplacement(server, socketPath, ownedIdentity);
+    close() {
+      closePromise ??= (async () => {
+        let firstError: unknown;
+        try {
+          await cleanupPublicLink();
+        } catch (error) {
+          firstError = error;
+        }
+        for (const connection of connections) connection.destroy();
+        try {
+          await closeListener(server);
+        } catch (error) {
+          firstError ??= error;
+        }
+        try {
+          options.syncStore.releaseIpcEndpointLease("hook", ownerToken);
+        } catch (error) {
+          firstError ??= error;
+        }
+        if (firstError !== undefined) throw firstError;
+      })();
+      return closePromise;
     },
   };
 }

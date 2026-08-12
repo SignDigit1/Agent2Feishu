@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -108,6 +108,14 @@ const SCHEMA_V2 = `
   );
 `;
 
+const SCHEMA_V3 = `
+  CREATE TABLE ipc_endpoint_leases (
+    name TEXT PRIMARY KEY,
+    owner_token TEXT NOT NULL,
+    socket_path TEXT NOT NULL
+  );
+`;
+
 export function migrateSchema(db: Database.Database): void {
   const version = db.pragma("user_version", { simple: true }) as number;
   if (version > SCHEMA_VERSION) {
@@ -123,6 +131,12 @@ export function migrateSchema(db: Database.Database): void {
     db.transaction(() => {
       db.exec(SCHEMA_V2);
       db.pragma("user_version = 2");
+    })();
+  }
+  if (version < 3) {
+    db.transaction(() => {
+      db.exec(SCHEMA_V3);
+      db.pragma("user_version = 3");
     })();
   }
 }
