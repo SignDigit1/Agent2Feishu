@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 12;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -71,11 +71,11 @@ const SCHEMA_V1 = `
 
   CREATE TABLE approval_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project_key TEXT NOT NULL REFERENCES project_policies(project_key) ON DELETE CASCADE,
+    project_ref TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     decision TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    UNIQUE (project_key, fingerprint)
+    UNIQUE (project_ref, fingerprint)
   );
 
   CREATE TABLE outbound_intents (
@@ -221,6 +221,28 @@ const SCHEMA_V10 = `
   );
 `;
 
+const SCHEMA_V11 = `
+  ALTER TABLE approval_rules ADD COLUMN protocol_method TEXT NOT NULL DEFAULT '';
+  ALTER TABLE approval_rules ADD COLUMN decision_family TEXT NOT NULL DEFAULT '';
+`;
+
+// Old rules were keyed by raw project_key and lack the protocol-family fence.
+// Deliberately discard them rather than retaining a raw path/key or widening a
+// historic allow during migration.
+const SCHEMA_V12 = `
+  DROP TABLE approval_rules;
+  CREATE TABLE approval_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_ref TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    protocol_method TEXT NOT NULL,
+    decision_family TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (project_ref, fingerprint)
+  );
+`;
+
 function hasTable(db: Database.Database, name: string): boolean {
   return (
     db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
@@ -292,6 +314,18 @@ export function migrateSchema(db: Database.Database): void {
     db.transaction(() => {
       db.exec(SCHEMA_V10);
       db.pragma("user_version = 10");
+    })();
+  }
+  if (version < 11) {
+    db.transaction(() => {
+      if (hasTable(db, "approval_rules")) db.exec(SCHEMA_V11);
+      db.pragma("user_version = 11");
+    })();
+  }
+  if (version < 12) {
+    db.transaction(() => {
+      if (hasTable(db, "approval_rules")) db.exec(SCHEMA_V12);
+      db.pragma("user_version = 12");
     })();
   }
 }

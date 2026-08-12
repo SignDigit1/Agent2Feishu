@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./app-server": "./src/app-server.ts",
+    "./json-rpc-client": "./src/json-rpc-client.ts",
     "./compatibility": "./src/compatibility.ts",
     "./hook-event": "./src/hook-event.ts"
   },

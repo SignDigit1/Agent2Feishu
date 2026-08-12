@@ -177,17 +177,24 @@ export interface ProjectPolicy {
 }
 
 export interface ApprovalRuleInput {
-  projectKey: string;
+  /** Opaque SHA-256 project reference; raw project keys/cwds are never stored here. */
+  projectRef: string;
   /** SHA-256 canonical operation fingerprint; never raw command/path text. */
   fingerprint: string;
   decision: string;
+  /** Generated approval notification method which established this exact rule. */
+  protocolMethod: string;
+  /** Response decision family; currently only the non-amendment once family is persisted. */
+  decisionFamily: string;
   createdAt?: number;
 }
 
 export interface ApprovalRule {
-  projectKey: string;
+  projectRef: string;
   fingerprint: string;
   decision: string;
+  protocolMethod: string;
+  decisionFamily: string;
   createdAt: number;
 }
 
@@ -1520,28 +1527,30 @@ export class SyncStore {
   saveApprovalRule(input: ApprovalRuleInput): ApprovalRule {
     const createdAt = input.createdAt ?? Date.now();
     this.#db
-      .prepare<[string, string, string, number]>(`
-        INSERT INTO approval_rules (project_key, fingerprint, decision, created_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(project_key, fingerprint) DO UPDATE SET
+      .prepare<[string, string, string, string, string, number]>(`
+        INSERT INTO approval_rules (project_ref, fingerprint, decision, protocol_method, decision_family, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_ref, fingerprint) DO UPDATE SET
           decision = excluded.decision,
+          protocol_method = excluded.protocol_method,
+          decision_family = excluded.decision_family,
           created_at = excluded.created_at
       `)
-      .run(input.projectKey, input.fingerprint, input.decision, createdAt);
-    return { projectKey: input.projectKey, fingerprint: input.fingerprint, decision: input.decision, createdAt };
+      .run(input.projectRef, input.fingerprint, input.decision, input.protocolMethod, input.decisionFamily, createdAt);
+    return { projectRef: input.projectRef, fingerprint: input.fingerprint, decision: input.decision, protocolMethod: input.protocolMethod, decisionFamily: input.decisionFamily, createdAt };
   }
 
-  findApprovalRule(projectKey: string, fingerprint: string): ApprovalRule | null {
+  findApprovalRule(projectRef: string, fingerprint: string): ApprovalRule | null {
     const row = this.#db
-      .prepare<[string, string], { project_key: string; fingerprint: string; decision: string; created_at: number }>(`
-        SELECT project_key, fingerprint, decision, created_at
+      .prepare<[string, string], { project_ref: string; fingerprint: string; decision: string; protocol_method: string; decision_family: string; created_at: number }>(`
+        SELECT project_ref, fingerprint, decision, protocol_method, decision_family, created_at
         FROM approval_rules
-        WHERE project_key = ? AND fingerprint = ?
+        WHERE project_ref = ? AND fingerprint = ?
       `)
-      .get(projectKey, fingerprint);
+      .get(projectRef, fingerprint);
     return row === undefined
       ? null
-      : { projectKey: row.project_key, fingerprint: row.fingerprint, decision: row.decision, createdAt: row.created_at };
+      : { projectRef: row.project_ref, fingerprint: row.fingerprint, decision: row.decision, protocolMethod: row.protocol_method, decisionFamily: row.decision_family, createdAt: row.created_at };
   }
 
   /** Replaces any prior generation for a project in one SQLite transaction. */

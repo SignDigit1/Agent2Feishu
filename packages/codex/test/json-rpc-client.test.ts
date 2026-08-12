@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { Writable } from "node:stream";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -6,6 +7,8 @@ import {
   JsonRpcClient,
   JsonRpcError,
   JsonRpcProtocolError,
+  JsonRpcWriteAmbiguousError,
+  JsonRpcWriteDeterministicError,
 } from "../src/json-rpc-client.js";
 import { FakeJsonlProcess } from "./fake-jsonl-process.js";
 
@@ -39,7 +42,44 @@ describe("JsonRpcClient", () => {
     Object.assign(fake, { stdin });
     const client = new JsonRpcClient(fake);
 
-    await expect(client.respondAsync("approval-async", { decision: "accept" }, 100)).rejects.toMatchObject({ code: "EPIPE" });
+    await expect(client.respondAsync("approval-async", { decision: "accept" }, 100)).rejects.toBeInstanceOf(JsonRpcWriteAmbiguousError);
+  });
+
+  it.each(["stdin close", "stdout close", "process exit"])("marks an attempted response write ambiguous after %s", async (event) => {
+    // Break caught: a transport teardown after write() being retried as if no authorization could have reached App Server.
+    const fake = new FakeJsonlProcess();
+    const stdin = new EventEmitter() as EventEmitter & { write(chunk: string, callback: (error?: Error | null) => void): boolean };
+    stdin.write = () => false;
+    Object.assign(fake, { stdin });
+    const client = new JsonRpcClient(fake);
+    const pending = client.respondAsync("approval-close", { decision: "accept" }, 100);
+    if (event === "stdin close") stdin.emit("close");
+    else if (event === "stdout close") fake.stdout.emit("close");
+    else fake.exit(1, null);
+    await expect(pending).rejects.toMatchObject({ code: "json_rpc_write_ambiguous" });
+  });
+
+  it("classifies pre-write validation and synchronous write rejection as deterministic", async () => {
+    // Break caught: an invalid response being unnecessarily terminalized as an unknown authorization outcome.
+    const fake = new FakeJsonlProcess();
+    const client = new JsonRpcClient(fake);
+    await expect(client.respondAsync(null as never, { decision: "accept" }, 100)).rejects.toBeInstanceOf(JsonRpcWriteDeterministicError);
+    fake.stdin.write = () => { throw new Error("not writable"); };
+    await expect(client.respondAsync("approval-sync", { decision: "accept" }, 100)).rejects.toBeInstanceOf(JsonRpcWriteDeterministicError);
+  });
+
+  it("waits for a real Writable callback and treats its asynchronous EPIPE as ambiguous", async () => {
+    // Break caught: Node Writable backpressure/callback failure being treated differently from the production child stdin stream.
+    const fake = new FakeJsonlProcess();
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        queueMicrotask(() => callback(Object.assign(new Error("EPIPE"), { code: "EPIPE" })));
+      },
+    });
+    stdin.on("error", () => {});
+    Object.assign(fake, { stdin });
+    const client = new JsonRpcClient(fake);
+    await expect(client.respondAsync("approval-writable", { decision: "accept" }, 100)).rejects.toBeInstanceOf(JsonRpcWriteAmbiguousError);
   });
 
   it("correlates out-of-order responses by request ID", async () => {

@@ -1,4 +1,5 @@
 import { SyncStore } from "@codex-feishu/core/store";
+import { JsonRpcWriteAmbiguousError } from "@codex-feishu/codex/json-rpc-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApprovalManager, normalizedOperationFingerprint, requireSecondConfirmation, toTurnPolicy } from "../src/approvals.js";
@@ -31,12 +32,16 @@ describe("project permission modes", () => {
 describe("fallback approval-rule fingerprints", () => {
   it("hashes an exact canonical operation and never returns its path or secret", () => {
     // Break caught: a fallback rule matching changed parameters or storing sensitive operation text.
-    const original = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/a.ts"] });
-    const same = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/a.ts"] });
-    const changed = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/b.ts"] });
+    const original = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", cwd: "/Users/alice/repo", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/a.ts"] });
+    const same = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", cwd: "/Users/alice/repo", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/a.ts"] });
+    const changed = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", cwd: "/Users/alice/repo", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/b.ts"] });
+    const differentCwd = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", cwd: "/Users/alice/other", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/a.ts"] });
+    const normalizedCwd = normalizedOperationFingerprint({ projectKey: "/Users/alice/repo", scope: "project", cwd: "/Users/alice/tmp/../repo", command: ["TOKEN=top-secret", "pnpm", "test", "/Users/alice/repo/a.ts"] });
     expect(original).toMatch(/^[a-f0-9]{64}$/);
     expect(original).toBe(same);
     expect(original).not.toBe(changed);
+    expect(original).not.toBe(differentCwd);
+    expect(original).toBe(normalizedCwd);
     expect(original).not.toContain("top-secret");
     expect(original).not.toContain("/Users/alice");
   });
@@ -108,7 +113,7 @@ describe("ApprovalManager", () => {
   it("makes an ambiguous response-write failure require confirmation and refuses concurrent replay", async () => {
     // Break caught: a broken transport allowing an unknown approval outcome to be retried or sent twice.
     const value = store();
-    const respondToApproval = vi.fn(() => { throw Object.assign(new Error("broken pipe"), { code: "EPIPE" }); });
+    const respondToApproval = vi.fn(() => { throw new JsonRpcWriteAmbiguousError("broken pipe"); });
     const sendCard = vi.fn(async () => undefined);
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
     await manager.onNotification({ id: "ambiguous", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1 } });
@@ -256,7 +261,7 @@ describe("ApprovalManager", () => {
     const respondToApproval = vi.fn();
     const sendCard = vi.fn(async () => undefined);
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
-    const notification = (id: string, command = "pnpm test /repo/a.ts") => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command, proposedExecpolicyAmendment: null } });
+    const notification = (id: string, command = "pnpm test /repo/a.ts", cwd = "/repo") => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command, cwd, proposedExecpolicyAmendment: null } });
     await manager.onNotification(notification("exact-1"));
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
@@ -266,10 +271,85 @@ describe("ApprovalManager", () => {
     expect(sendCard).toHaveBeenCalledOnce();
     await manager.onNotification(notification("near-miss", "pnpm test /repo/b.ts"));
     expect(sendCard).toHaveBeenCalledTimes(2);
+    await manager.onNotification(notification("different-cwd", "pnpm test relative.ts", "/other"));
+    expect(sendCard).toHaveBeenCalledTimes(3);
     value.bindThreadChat({ threadId: "thr-2", chatId: "oc-2", projectKey: "project-2", cwd: "/repo2" });
     value.saveProjectPolicy({ projectKey: "project-2", accessMode: "workspace-write" });
     await manager.onNotification({ ...notification("other-project"), params: { ...notification("other-project").params, threadId: "thr-2", turnId: "turn-2" } });
-    expect(sendCard).toHaveBeenCalledTimes(3);
+    expect(sendCard).toHaveBeenCalledTimes(4);
+  });
+
+  it("rechecks an exact rule against the current protocol capabilities before auto-allowing", async () => {
+    // Break caught: a prior local rule emitting `accept` when this request's explicit wire capability no longer allows it.
+    const value = store();
+    const respondToApproval = vi.fn();
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
+    const first = { id: "exact-capability-1", method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "one", startedAtMs: 1, command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null } };
+    await manager.onNotification(first);
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
+    await manager.onNotification({ ...first, id: "exact-capability-no-accept", params: { ...first.params, itemId: "two", availableDecisions: ["decline", "cancel"] } });
+    expect(respondToApproval).toHaveBeenCalledTimes(1);
+    const choices = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? []).map((button) => button.value.decision);
+    expect(choices).toEqual(["deny", "cancel"]);
+  });
+
+  it("does not reuse an exact rule when only cwd differs for a relative command", async () => {
+    // Break caught: a relative path command approved in one cwd being replayed from another project context.
+    const value = store();
+    const respondToApproval = vi.fn();
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
+    const notification = (id: string, cwd: string) => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command: "pnpm test relative.ts", cwd, proposedExecpolicyAmendment: null } });
+    await manager.onNotification(notification("cwd-one", "/repo"));
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
+    await manager.onNotification(notification("cwd-two", "/other"));
+    expect(respondToApproval).toHaveBeenCalledOnce();
+    expect(sendCard).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps an auto exact-rule request interactive after a deterministic write failure", async () => {
+    // Break caught: an exact-rule auto response failing before write and leaving no card for a safe retry.
+    const value = store();
+    const respondToApprovalAsync = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("serialization rejected"))
+      .mockResolvedValueOnce(undefined);
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, now: () => 100 });
+    const notification = (id: string) => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null } });
+    await manager.onNotification(notification("auto-rule-one"));
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
+    await manager.onNotification(notification("auto-rule-two"));
+    expect(sendCard).toHaveBeenCalledTimes(2);
+    const allowOnce = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: allowOnce })).resolves.toEqual({ accepted: true });
+    expect(respondToApprovalAsync).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not re-authorize an auto exact rule after response success but bookkeeping failure", async () => {
+    // Break caught: an auto-approved response being sent again when post-write completion needs repair or after restart.
+    const value = store();
+    const respondToApprovalAsync = vi.fn(async () => undefined);
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, now: () => 100 });
+    const notification = (id: string) => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null } });
+    await manager.onNotification(notification("repair-rule"));
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
+    const complete = vi.spyOn(value, "completeOutboundIntent").mockImplementation(() => { throw new Error("disk full after write"); });
+    const auto = notification("repair-auto");
+    await manager.onNotification(auto);
+    await manager.onNotification(auto);
+    expect(respondToApprovalAsync).toHaveBeenCalledTimes(2);
+    complete.mockRestore();
+    const restarted = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, now: () => 101 });
+    await restarted.onNotification(auto);
+    expect(respondToApprovalAsync).toHaveBeenCalledTimes(2);
+    expect(value.findOutboundIntent("feishu-approval:string:repair-auto")?.state).toBe("needs_confirmation");
   });
 
   it("requires a matching 60-second challenge before escalating a project to full access but lowers immediately", async () => {

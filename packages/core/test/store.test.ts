@@ -51,7 +51,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(10);
+    expect(raw.pragma("user_version", { simple: true })).toBe(12);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -584,11 +584,19 @@ describe("SyncStore", () => {
 
   it("persists only opaque exact approval-rule fingerprints per project", () => {
     // Break caught: fallback rules being unable to match exactly or retaining a raw command/path.
-    const store = openStore();
-    store.saveProjectPolicy({ projectKey: "p-rule", accessMode: "workspace-write" });
-    store.saveApprovalRule({ projectKey: "p-rule", fingerprint: "a".repeat(64), decision: "allow", createdAt: 10 });
-    expect(store.findApprovalRule("p-rule", "a".repeat(64))).toEqual({ projectKey: "p-rule", fingerprint: "a".repeat(64), decision: "allow", createdAt: 10 });
-    expect(store.findApprovalRule("p-rule", "b".repeat(64))).toBeNull();
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-rule-"));
+    temporaryDirectories.push(directory);
+    const store = openStore(join(directory, "sync.sqlite"));
+    store.saveApprovalRule({ projectRef: "project:abc", fingerprint: "a".repeat(64), decision: "allow", protocolMethod: "item/commandExecution/requestApproval", decisionFamily: "once", createdAt: 10 });
+    expect(store.findApprovalRule("project:abc", "a".repeat(64))).toEqual({ projectRef: "project:abc", fingerprint: "a".repeat(64), decision: "allow", protocolMethod: "item/commandExecution/requestApproval", decisionFamily: "once", createdAt: 10 });
+    expect(store.findApprovalRule("project:abc", "b".repeat(64))).toBeNull();
+    const raw = new Database(join(directory, "sync.sqlite"), { readonly: true });
+    expect(raw.prepare("SELECT name FROM pragma_table_info('approval_rules') ORDER BY cid").all().map((row) => (row as { name: string }).name)).toEqual(expect.arrayContaining([
+      "project_ref", "fingerprint", "protocol_method", "decision_family",
+    ]));
+    expect(raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'approval_rules'").get()).not.toMatchObject({ sql: expect.stringContaining("project_key") });
+    expect(raw.prepare("SELECT project_ref, fingerprint, protocol_method, decision_family FROM approval_rules").get()).toEqual({ project_ref: "project:abc", fingerprint: "a".repeat(64), protocol_method: "item/commandExecution/requestApproval", decision_family: "once" });
+    raw.close();
   });
 
   it("atomically consumes only the latest unexpired full-access challenge across store connections", () => {

@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
+import { posix, win32 } from "node:path";
 
+import { JsonRpcWriteAmbiguousError } from "@codex-feishu/codex/json-rpc-client";
 import type { AccessMode } from "@codex-feishu/core/contracts";
 import type { SyncStore } from "@codex-feishu/core/store";
 import {
@@ -41,7 +43,7 @@ export function requireSecondConfirmation(current: AccessMode, target: AccessMod
   return current !== "full-access" && target === "full-access";
 }
 
-type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordOutboundIntent" | "completeOutboundIntent" | "findPendingOutboundIntents" | "markOutboundIntentNeedsConfirmation" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "saveApprovalRule" | "findApprovalRule">;
+type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordOutboundIntent" | "findOutboundIntent" | "completeOutboundIntent" | "findPendingOutboundIntents" | "markOutboundIntentNeedsConfirmation" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "saveApprovalRule" | "findApprovalRule">;
 type RequestId = string | number;
 type ApprovalResponse = Record<string, unknown>;
 
@@ -80,10 +82,20 @@ interface PendingApproval {
   availableDecisions: string[];
   proposedExecpolicyAmendment: unknown;
   requestedPermissions: Record<string, unknown> | null;
-  operation: string[] | null;
+  operation: ExactOperation | null;
   expiresAt: number;
   state: "pending" | "resolving" | "resolved" | "responded_needs_repair" | "expired" | "needs_confirmation";
 }
+
+interface ExactOperation {
+  command: string[];
+  /** Only held in short-lived memory; persistence receives its SHA-256 digest. */
+  cwd: string | null;
+}
+
+type ResponseFinalization =
+  | { state: "responded" }
+  | { state: "retryable" | "ambiguous"; error: unknown };
 
 interface PersistedPendingApproval {
   requestId: RequestId;
@@ -119,9 +131,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function ambiguousResponseWrite(error: unknown): boolean {
-  if (!isRecord(error)) return false;
-  const code = error.code;
-  return code === "EPIPE" || code === "ECONNRESET" || code === "ECONNABORTED" || code === "ETIMEDOUT" || code === "EOF";
+  return error instanceof JsonRpcWriteAmbiguousError || (isRecord(error) && error.code === "json_rpc_write_ambiguous");
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -147,13 +157,25 @@ function tokenFingerprint(value: string): string {
   return `literal:${value}`;
 }
 
+function normalizedCwdFingerprint(cwd: string | null): string {
+  // Do not resolve relative paths against the bridge process.  The App Server
+  // supplied cwd is the only operation context that is safe to canonicalize.
+  const normalized = cwd === null ? "<unknown-cwd>" : (() => {
+    const portable = cwd.replace(/\\/gu, "/");
+    return /^[A-Za-z]:\//u.test(portable)
+      ? win32.normalize(portable).replace(/\\/gu, "/").toLowerCase()
+      : posix.normalize(portable);
+  })();
+  return createHash("sha256").update(normalized).digest("hex");
+}
+
 /** Exact, scope-bound fallback-rule key; never use it as an App Server decision. */
-export function normalizedOperationFingerprint(input: { projectKey: string; scope: "project" | "session"; command: readonly string[]; method?: string }): string {
-  const canonical = JSON.stringify({ project: projectRef(input.projectKey), scope: input.scope, method: input.method ?? "command", command: input.command.map(tokenFingerprint) });
+export function normalizedOperationFingerprint(input: { projectKey: string; scope: "project" | "session"; cwd: string | null; command: readonly string[]; method?: string }): string {
+  const canonical = JSON.stringify({ project: projectRef(input.projectKey), scope: input.scope, method: input.method ?? "command", cwd: `cwd:${normalizedCwdFingerprint(input.cwd)}`, command: input.command.map(tokenFingerprint) });
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-export function matchesOperationFingerprint(stored: string, input: { projectKey: string; scope: "project" | "session"; command: readonly string[]; method?: string }): boolean {
+export function matchesOperationFingerprint(stored: string, input: { projectKey: string; scope: "project" | "session"; cwd: string | null; command: readonly string[]; method?: string }): boolean {
   return stored === normalizedOperationFingerprint(input);
 }
 
@@ -179,9 +201,19 @@ function inferredDecisions(method: string, kind: ApprovalCardKind, proposedExecp
 
 function availableDecisions(params: Record<string, unknown>, method: string, kind: ApprovalCardKind, proposedExecpolicyAmendment: unknown): string[] {
   const candidate = params.availableDecisions;
-  return Array.isArray(candidate) && candidate.every((entry) => typeof entry === "string")
+  const raw = Array.isArray(candidate) && candidate.every((entry) => typeof entry === "string")
     ? [...new Set(candidate)] as string[]
     : inferredDecisions(method, kind, proposedExecpolicyAmendment);
+  // Generated legacy ReviewDecision unions name the protocol values
+  // approved/denied/abort. Cards use canonical capabilities but responseFor
+  // translates back to the exact legacy union member.
+  if (method !== "execCommandApproval" && method !== "applyPatchApproval") return raw;
+  return raw.map((decision) => ({
+    approved: "accept",
+    approved_for_session: "acceptForSession",
+    denied: "decline",
+    abort: "cancel",
+  })[decision] ?? decision);
 }
 
 function summaryFor(kind: ApprovalCardKind, params: Record<string, unknown>): string {
@@ -239,10 +271,20 @@ function grantedPermissions(requested: Record<string, unknown> | null): Record<s
   return requested === null ? {} : Object.fromEntries(Object.entries(requested).filter(([, value]) => value !== null));
 }
 
-function operationFor(method: string, params: Record<string, unknown>): string[] | null {
-  if (method === "item/commandExecution/requestApproval" && typeof params.command === "string" && params.command.length > 0) return [params.command];
-  if (method === "execCommandApproval" && Array.isArray(params.command) && params.command.every((entry) => typeof entry === "string")) return [...params.command] as string[];
+function operationFor(method: string, params: Record<string, unknown>): ExactOperation | null {
+  const cwd = nonEmptyString(params.cwd);
+  if (method === "item/commandExecution/requestApproval" && typeof params.command === "string" && params.command.length > 0) return { command: [params.command], cwd };
+  if (method === "execCommandApproval" && Array.isArray(params.command) && params.command.every((entry) => typeof entry === "string")) return { command: [...params.command] as string[], cwd };
   return null;
+}
+
+function exactRuleFingerprint(pending: PendingApproval): string | null {
+  if (pending.operation === null) return null;
+  return normalizedOperationFingerprint({ projectKey: pending.projectKey, scope: "project", method: pending.method, cwd: pending.operation.cwd, command: pending.operation.command });
+}
+
+function hasOnceCapability(pending: PendingApproval): boolean {
+  return pending.availableDecisions.includes("accept");
 }
 
 /**
@@ -293,6 +335,10 @@ export class ApprovalManager {
     if (bound === null) return;
     const key = requestIdKey(notification.id);
     if (this.#pending.has(key)) return;
+    // A restart converts durable incomplete writes to needs_confirmation. A
+    // repeated App Server notification with the same id must never revive it
+    // into an authorization path or emit a second response.
+    if (kind !== "permissions" && this.#store.findOutboundIntent(`feishu-approval:${key}`) !== null) return;
     const expiresAt = this.#now() + this.#approvalTtlMs;
     const proposedExecpolicyAmendment = params.proposedExecpolicyAmendment ?? null;
     const operation = operationFor(notification.method, params);
@@ -307,29 +353,19 @@ export class ApprovalManager {
     this.#pending.set(key, pending);
     this.#persistPending(pending);
     if (pending.kind === "command" && pending.operation !== null && pending.proposedExecpolicyAmendment == null) {
-      const fingerprint = normalizedOperationFingerprint({ projectKey: pending.projectKey, scope: "project", method: pending.method, command: pending.operation });
-      if (this.#store.findApprovalRule(pending.projectKey, fingerprint)?.decision === "allow") {
-        pending.state = "resolving";
-        try {
-          await this.#respond(pending.requestId, { decision: pending.method === "execCommandApproval" ? "approved" : "accept" });
-          pending.state = "resolved";
-          this.#completePending(pending, { decision: "always-allow-exact-auto" });
-        } catch (error) {
-          pending.state = ambiguousResponseWrite(error) ? "needs_confirmation" : "pending";
-          throw error;
-        }
-        return;
+      const fingerprint = exactRuleFingerprint(pending);
+      const rule = fingerprint === null ? null : this.#store.findApprovalRule(projectRef(pending.projectKey), fingerprint);
+      if (fingerprint !== null && hasOnceCapability(pending) && rule?.decision === "allow" && rule.protocolMethod === pending.method && rule.decisionFamily === "once") {
+        const finalized = await this.#respondAndFinalize(
+          pending,
+          { decision: pending.method === "execCommandApproval" ? "approved" : "accept" },
+          "always-allow-exact-auto",
+        );
+        if (finalized.state === "responded" || finalized.state === "ambiguous") return;
       }
     }
     try {
-      await this.#sendCard({
-        chatId: pending.chatId,
-        idempotencyKey: `approval:${key}:${pending.nonce}`,
-        card: renderApprovalCard({ requestId: pending.requestIdKey, nonce: pending.nonce, threadId, turnId, kind,
-          availableDecisions: pending.availableDecisions, proposedExecpolicyAmendment: pending.proposedExecpolicyAmendment,
-          canPersistExactRule: pending.operation !== null && pending.proposedExecpolicyAmendment == null,
-          expiresAt, summary: summaryFor(kind, params) }),
-      });
+      await this.#sendApprovalCard(pending, params);
     } catch (error) {
       this.#pending.delete(key);
       throw error;
@@ -370,39 +406,9 @@ export class ApprovalManager {
     }
     const response = responseFor(pending, decision);
     if (response === null) return { accepted: false, reason: "unsupported" };
-    // The state transition occurs before responding; JavaScript callbacks in
-    // the same process cannot race this one into a second response.
-    pending.state = "resolving";
-    try {
-      await this.#respond(pending.requestId, response);
-      // Writing the JSON-RPC response is the authorization boundary. Once it
-      // succeeds, no bookkeeping failure may resurrect this button.
-      pending.state = "responded_needs_repair";
-      try {
-        this.#completePending(pending, { decision });
-        if (decision === "always-allow-exact" && pending.operation !== null) {
-          this.#store.saveApprovalRule({ projectKey: pending.projectKey, fingerprint: normalizedOperationFingerprint({ projectKey: pending.projectKey, scope: "project", method: pending.method, command: pending.operation }), decision: "allow", createdAt: this.#now() });
-        }
-        this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey, decision } });
-        pending.state = "resolved";
-      } catch {
-        // A fresh process will mark a persisted, unresolved bookkeeping row
-        // needs_confirmation; it must never answer App Server again.
-      }
-      return { accepted: true };
-    } catch (error) {
-      if (ambiguousResponseWrite(error)) {
-        pending.state = "needs_confirmation";
-        this.#store.markOutboundIntentNeedsConfirmation(this.#intentKey(pending));
-        this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey, phase: "response_write" } });
-      } else if (this.#now() < pending.expiresAt) {
-        pending.state = "pending";
-        this.#store.appendAuditEvent({ kind: "approval_response_retryable", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey } });
-      } else {
-        pending.state = "expired";
-      }
-      throw error;
-    }
+    const finalized = await this.#respondAndFinalize(pending, response, decision);
+    if (finalized.state === "responded") return { accepted: true };
+    throw finalized.error;
   }
 
   async requestProjectModeChange(input: { operatorOpenId: string; chatId: string; threadId: string; targetMode: AccessMode }): Promise<{ accepted: boolean; needsConfirmation: boolean; challengeId?: string }> {
@@ -457,6 +463,63 @@ export class ApprovalManager {
       return;
     }
     this.#codex.respondToApproval(requestId, response);
+  }
+
+  /** One authorization state machine for manual callbacks and exact-rule auto decisions. */
+  async #respondAndFinalize(pending: PendingApproval, response: ApprovalResponse, decision: ApprovalCardButton | "always-allow-exact-auto"): Promise<ResponseFinalization> {
+    // Claim before the async transport boundary: a concurrent callback sees
+    // `resolving` and cannot write a second response.
+    pending.state = "resolving";
+    try {
+      await this.#respond(pending.requestId, response);
+    } catch (error) {
+      if (ambiguousResponseWrite(error)) {
+        pending.state = "needs_confirmation";
+        try {
+          if (pending.kind !== "permissions") this.#store.markOutboundIntentNeedsConfirmation(this.#intentKey(pending));
+          this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey, phase: "response_write" } });
+        } catch {
+          // The in-memory terminal state is still the safety boundary.
+        }
+        return { state: "ambiguous", error };
+      }
+      pending.state = this.#now() < pending.expiresAt ? "pending" : "expired";
+      try {
+        this.#store.appendAuditEvent({ kind: "approval_response_retryable", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey } });
+      } catch {
+        // A deterministic write failure must retain the card/retry path even
+        // when audit persistence is temporarily unavailable.
+      }
+      return { state: "retryable", error };
+    }
+
+    // Callback success is the authorization boundary. Bookkeeping can be
+    // repaired, but can never place this request back into `pending`.
+    pending.state = "responded_needs_repair";
+    try {
+      this.#completePending(pending, { decision });
+      if (decision === "always-allow-exact" && pending.operation !== null) {
+        const fingerprint = exactRuleFingerprint(pending);
+        if (fingerprint !== null) this.#store.saveApprovalRule({ projectRef: projectRef(pending.projectKey), fingerprint, decision: "allow", protocolMethod: pending.method, decisionFamily: "once", createdAt: this.#now() });
+      }
+      this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey, decision } });
+      pending.state = "resolved";
+    } catch {
+      // Restart recovery converts the persisted incomplete intent to
+      // needs_confirmation; do not write to App Server a second time.
+    }
+    return { state: "responded" };
+  }
+
+  async #sendApprovalCard(pending: PendingApproval, params: Record<string, unknown>): Promise<void> {
+    await this.#sendCard({
+      chatId: pending.chatId,
+      idempotencyKey: `approval:${pending.requestIdKey}:${pending.nonce}`,
+      card: renderApprovalCard({ requestId: pending.requestIdKey, nonce: pending.nonce, threadId: pending.threadId, turnId: pending.turnId, kind: pending.kind,
+        availableDecisions: pending.availableDecisions, proposedExecpolicyAmendment: pending.proposedExecpolicyAmendment,
+        canPersistExactRule: pending.operation !== null && pending.proposedExecpolicyAmendment == null,
+        expiresAt: pending.expiresAt, summary: summaryFor(pending.kind, params) }),
+    });
   }
 
   #intentKey(pending: Pick<PendingApproval, "requestIdKey">): string {

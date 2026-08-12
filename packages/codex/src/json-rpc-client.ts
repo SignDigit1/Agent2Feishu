@@ -59,6 +59,31 @@ export class JsonRpcProtocolError extends Error {
   }
 }
 
+/** A response could not be constructed or handed to stdin, so retry is safe. */
+export class JsonRpcWriteDeterministicError extends Error {
+  readonly code = "json_rpc_write_deterministic";
+
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "JsonRpcWriteDeterministicError";
+  }
+}
+
+/** A write was attempted, but stream/process termination makes delivery unknowable. */
+export class JsonRpcWriteAmbiguousError extends Error {
+  readonly code = "json_rpc_write_ambiguous";
+
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "JsonRpcWriteAmbiguousError";
+  }
+}
+
+interface PendingWrite {
+  fail(error: Error): void;
+  attempted: boolean;
+}
+
 export class JsonRpcClient {
   private nextRequestId = 1;
   private readonly pending = new Map<RequestId, PendingRequest>();
@@ -66,7 +91,7 @@ export class JsonRpcClient {
   private partialChunks: Buffer[] = [];
   private partialBytes = 0;
   private terminalError: Error | null = null;
-  private readonly pendingWrites = new Set<(error: Error) => void>();
+  private readonly pendingWrites = new Set<PendingWrite>();
 
   constructor(private readonly process: JsonlProcess) {
     process.stdout.on("data", (chunk) => this.receiveChunk(chunk));
@@ -115,7 +140,8 @@ export class JsonRpcClient {
 
   /** Resolves only when Node's Writable callback confirms the bytes were accepted. */
   respondAsync(id: RequestId, result: unknown, timeoutMs = 10_000): Promise<void> {
-    this.assertOpen();
+    if (!isRequestId(id)) return Promise.reject(new JsonRpcWriteDeterministicError("Invalid JSON-RPC response id"));
+    if (this.terminalError !== null) return Promise.reject(new JsonRpcWriteDeterministicError("Codex App Server is closed", { cause: this.terminalError }));
     return this.writeMessageAsync({ id, result }, timeoutMs);
   }
 
@@ -129,31 +155,46 @@ export class JsonRpcClient {
   }
 
   private writeMessageAsync(message: object, timeoutMs: number): Promise<void> {
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.reject(new Error("Invalid JSON-RPC write timeout"));
-    const payload = `${JSON.stringify(message)}\n`;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.reject(new JsonRpcWriteDeterministicError("Invalid JSON-RPC write timeout"));
+    let payload: string;
+    try {
+      payload = `${JSON.stringify(message)}\n`;
+    } catch (error) {
+      return Promise.reject(new JsonRpcWriteDeterministicError("Could not serialize JSON-RPC response", { cause: error }));
+    }
     return new Promise<void>((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
-      let fail: (error: Error) => void;
+      let entry: PendingWrite;
       const settle = (error?: Error | null) => {
         if (settled) return;
         settled = true;
         if (timer !== undefined) clearTimeout(timer);
-        this.pendingWrites.delete(fail);
+        this.pendingWrites.delete(entry);
         if (error !== undefined && error !== null) reject(error);
         else resolve();
       };
-      fail = (error: Error) => settle(error);
-      this.pendingWrites.add(fail);
+      entry = {
+        attempted: false,
+        fail: (error) => settle(new JsonRpcWriteAmbiguousError("Codex App Server response write outcome is unknown", { cause: error })),
+      };
+      this.pendingWrites.add(entry);
       timer = setTimeout(() => {
-        const error = Object.assign(new Error(`Codex App Server response write timed out after ${timeoutMs} ms`), { code: "ETIMEDOUT" });
-        settle(error);
+        settle(new JsonRpcWriteAmbiguousError(`Codex App Server response write timed out after ${timeoutMs} ms`));
       }, timeoutMs);
       timer.unref();
       try {
-        this.process.stdin.write(payload, (error) => settle(error));
+        entry.attempted = true;
+        this.process.stdin.write(payload, (error) => {
+          if (error !== undefined && error !== null) {
+            settle(new JsonRpcWriteAmbiguousError("Codex App Server stdin callback failed", { cause: error }));
+            return;
+          }
+          settle();
+        });
       } catch (error) {
-        settle(asError(error));
+        entry.attempted = false;
+        settle(new JsonRpcWriteDeterministicError("Codex App Server stdin rejected response before write", { cause: error }));
       }
     });
   }
@@ -288,7 +329,9 @@ export class JsonRpcClient {
       return;
     }
     this.terminalError = error;
-    for (const fail of this.pendingWrites) fail(error);
+    for (const pendingWrite of this.pendingWrites) {
+      pendingWrite.fail(pendingWrite.attempted ? error : new JsonRpcWriteDeterministicError("Codex App Server closed before response write", { cause: error }));
+    }
     this.pendingWrites.clear();
     for (const pending of this.pending.values()) {
       pending.reject(error);
