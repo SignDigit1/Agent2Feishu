@@ -1,0 +1,265 @@
+import Database from "better-sqlite3";
+
+import type { AccessMode } from "../contracts.js";
+import { createSafePointQueue, type PendingInput, type SafePointQueue } from "../queue.js";
+import { migrateSchema } from "./schema.js";
+
+export interface InboundMessageClaim {
+  eventId: string;
+  messageId: string;
+}
+
+export interface ThreadChatBinding {
+  threadId: string;
+  chatId: string;
+  projectKey: string;
+}
+
+export interface OutboundIntentInput {
+  idempotencyKey: string;
+  kind: string;
+  payload: unknown;
+  createdAt?: number;
+}
+
+export interface OutboundIntent {
+  idempotencyKey: string;
+  kind: string;
+  payload: unknown;
+  state: "pending" | "completed";
+  result: unknown | null;
+  createdAt: number;
+  completedAt: number | null;
+}
+
+export interface ProjectPolicyInput {
+  projectKey: string;
+  accessMode: AccessMode;
+  updatedAt?: number;
+}
+
+export interface ProjectPolicy {
+  projectKey: string;
+  accessMode: AccessMode;
+  updatedAt: number;
+}
+
+export interface AuditEventInput {
+  kind: string;
+  projectKey?: string | null;
+  threadId?: string | null;
+  chatId?: string | null;
+  details?: unknown;
+  createdAt?: number;
+}
+
+export interface AuditEvent {
+  id: number;
+  kind: string;
+  projectKey: string | null;
+  threadId: string | null;
+  chatId: string | null;
+  details: unknown;
+  createdAt: number;
+}
+
+interface OutboundIntentRow {
+  idempotency_key: string;
+  kind: string;
+  payload_json: string;
+  state: "pending" | "completed";
+  result_json: string | null;
+  created_at: number;
+  completed_at: number | null;
+}
+
+function outboundIntentFromRow(row: OutboundIntentRow): OutboundIntent {
+  return {
+    idempotencyKey: row.idempotency_key,
+    kind: row.kind,
+    payload: JSON.parse(row.payload_json) as unknown,
+    state: row.state,
+    result: row.result_json === null ? null : (JSON.parse(row.result_json) as unknown),
+    createdAt: row.created_at,
+    completedAt: row.completed_at,
+  };
+}
+
+export class SyncStore {
+  readonly #db: Database.Database;
+  readonly #queue: SafePointQueue;
+  #closed = false;
+
+  private constructor(db: Database.Database) {
+    this.#db = db;
+    this.#queue = createSafePointQueue(db);
+  }
+
+  static open(path: string): SyncStore {
+    const db = new Database(path);
+    try {
+      db.pragma("foreign_keys = ON");
+      if (path !== ":memory:") {
+        db.pragma("journal_mode = WAL");
+      }
+      migrateSchema(db);
+      return new SyncStore(db);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
+  close(): void {
+    if (!this.#closed) {
+      this.#db.close();
+      this.#closed = true;
+    }
+  }
+
+  claimInboundMessage(input: InboundMessageClaim): boolean {
+    const claim = this.#db.transaction((claimInput: InboundMessageClaim) => {
+      const result = this.#db
+        .prepare<[string, string, number]>(`
+          INSERT OR IGNORE INTO messages (
+            event_id, message_id, direction, status, created_at
+          ) VALUES (?, ?, 'inbound', 'claimed', ?)
+        `)
+        .run(claimInput.eventId, claimInput.messageId, Date.now());
+      return result.changes === 1;
+    });
+    return claim(input);
+  }
+
+  bindThreadChat(input: ThreadChatBinding): void {
+    const bind = this.#db.transaction((binding: ThreadChatBinding) => {
+      this.#db
+        .prepare<[string, string, number]>(`
+          INSERT INTO threads (thread_id, project_key, last_observed_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(thread_id) DO UPDATE SET
+            project_key = excluded.project_key,
+            last_observed_at = excluded.last_observed_at
+        `)
+        .run(binding.threadId, binding.projectKey, Date.now());
+
+      const existing = this.#db
+        .prepare<[string, string]>(`
+          SELECT 1 FROM chats
+          WHERE thread_id = ? AND chat_id = ? AND state = 'active'
+        `)
+        .get(binding.threadId, binding.chatId);
+      if (existing === undefined) {
+        this.#db
+          .prepare<[string, string]>(`
+            INSERT INTO chats (chat_id, thread_id, state)
+            VALUES (?, ?, 'active')
+          `)
+          .run(binding.chatId, binding.threadId);
+      }
+    });
+    bind(input);
+  }
+
+  recordOutboundIntent(input: OutboundIntentInput): OutboundIntent {
+    const find = this.#db.prepare<[string], OutboundIntentRow>(`
+      SELECT idempotency_key, kind, payload_json, state, result_json, created_at, completed_at
+      FROM outbound_intents
+      WHERE idempotency_key = ?
+    `);
+    const create = this.#db.transaction((intentInput: OutboundIntentInput) => {
+      const existing = find.get(intentInput.idempotencyKey);
+      if (existing !== undefined) {
+        return existing;
+      }
+      this.#db
+        .prepare<[string, string, string, number]>(`
+          INSERT INTO outbound_intents (
+            idempotency_key, kind, payload_json, state, created_at
+          ) VALUES (?, ?, ?, 'pending', ?)
+        `)
+        .run(
+          intentInput.idempotencyKey,
+          intentInput.kind,
+          JSON.stringify(intentInput.payload),
+          intentInput.createdAt ?? Date.now(),
+        );
+      const inserted = find.get(intentInput.idempotencyKey);
+      if (inserted === undefined) {
+        throw new Error("Failed to persist outbound intent");
+      }
+      return inserted;
+    });
+    return outboundIntentFromRow(create(input));
+  }
+
+  completeOutboundIntent(idempotencyKey: string, result: unknown = null, completedAt = Date.now()): OutboundIntent {
+    const complete = this.#db.transaction(() => {
+      this.#db
+        .prepare<[string, number, string]>(`
+          UPDATE outbound_intents
+          SET state = 'completed', result_json = ?, completed_at = ?
+          WHERE idempotency_key = ? AND state = 'pending'
+        `)
+        .run(JSON.stringify(result), completedAt, idempotencyKey);
+      const row = this.#db
+        .prepare<[string], OutboundIntentRow>(`
+          SELECT idempotency_key, kind, payload_json, state, result_json, created_at, completed_at
+          FROM outbound_intents
+          WHERE idempotency_key = ?
+        `)
+        .get(idempotencyKey);
+      if (row === undefined) {
+        throw new Error(`Unknown outbound intent: ${idempotencyKey}`);
+      }
+      return row;
+    });
+    return outboundIntentFromRow(complete());
+  }
+
+  enqueueInput(input: PendingInput): void {
+    this.#queue.enqueue(input);
+  }
+
+  claimNextInput(threadId: string): PendingInput | null {
+    return this.#queue.claimNext(threadId);
+  }
+
+  saveProjectPolicy(input: ProjectPolicyInput): ProjectPolicy {
+    const updatedAt = input.updatedAt ?? Date.now();
+    this.#db
+      .prepare<[string, AccessMode, number]>(`
+        INSERT INTO project_policies (project_key, access_mode, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(project_key) DO UPDATE SET
+          access_mode = excluded.access_mode,
+          updated_at = excluded.updated_at
+      `)
+      .run(input.projectKey, input.accessMode, updatedAt);
+    return { projectKey: input.projectKey, accessMode: input.accessMode, updatedAt };
+  }
+
+  appendAuditEvent(input: AuditEventInput): AuditEvent {
+    const createdAt = input.createdAt ?? Date.now();
+    const projectKey = input.projectKey ?? null;
+    const threadId = input.threadId ?? null;
+    const chatId = input.chatId ?? null;
+    const details = input.details ?? {};
+    const result = this.#db
+      .prepare<[string, string | null, string | null, string | null, string, number]>(`
+        INSERT INTO audit_events (
+          kind, project_key, thread_id, chat_id, details_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `)
+      .run(input.kind, projectKey, threadId, chatId, JSON.stringify(details), createdAt);
+    return {
+      id: Number(result.lastInsertRowid),
+      kind: input.kind,
+      projectKey,
+      threadId,
+      chatId,
+      details,
+      createdAt,
+    };
+  }
+}

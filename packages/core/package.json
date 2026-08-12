@@ -6,10 +6,18 @@
   "exports": {
     "./contracts": "./src/contracts.ts",
     "./naming": "./src/naming.ts",
+    "./queue": "./src/queue.ts",
     "./redaction": "./src/redaction.ts",
+    "./store": "./src/store/store.ts",
     "./split-markdown": "./src/split-markdown.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "better-sqlite3": "12.6.2"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "9.6.0"
   }
 }
