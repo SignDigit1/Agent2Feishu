@@ -12,6 +12,7 @@ const CHAT_MUTATION_HEARTBEAT_MS = 5_000;
 const CHAT_MUTATION_POLL_MS = 100;
 const CHAT_MUTATION_RECOVERY_GRACE_MS = 1_000;
 const CHAT_MUTATION_RECOVERY_READS = 3;
+const DEFAULT_API_CALL_TIMEOUT_MS = 10_000;
 const NAME_DEBOUNCE_MS = 5_000;
 const MAX_SEARCH_PAGES = 20;
 
@@ -72,6 +73,18 @@ export class FeishuApiResponseError extends Error {
   }
 }
 
+export class FeishuApiTimeoutError extends Error {
+  readonly code = "ETIMEDOUT";
+
+  constructor(
+    readonly operation: string,
+    readonly timeoutMs: number,
+  ) {
+    super(`${operation} timed out after ${timeoutMs}ms`);
+    this.name = "FeishuApiTimeoutError";
+  }
+}
+
 export class ChatMutationRecoveryError extends Error {
   readonly code = "chat_mutation_ambiguous";
 
@@ -113,6 +126,8 @@ interface RenameJob {
 export interface FeishuGroupTimers {
   setInterval(callback: () => void, milliseconds: number): ReturnType<typeof setInterval>;
   clearInterval(handle: ReturnType<typeof setInterval>): void;
+  setTimeout?(callback: () => void, milliseconds: number): ReturnType<typeof setTimeout>;
+  clearTimeout?(handle: ReturnType<typeof setTimeout>): void;
 }
 
 interface FeishuGroupsOptions {
@@ -122,6 +137,11 @@ interface FeishuGroupsOptions {
   now?: () => number;
   ownerToken?: string;
   timers?: FeishuGroupTimers;
+  apiCallTimeoutMs?: number;
+}
+
+function unrefTimer(handle: unknown): void {
+  if (isRecord(handle) && typeof handle.unref === "function") handle.unref();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -203,6 +223,7 @@ export class FeishuGroups {
   readonly #now: () => number;
   readonly #ownerToken: string;
   readonly #timers: FeishuGroupTimers;
+  readonly #apiCallTimeoutMs: number;
   readonly #creates = new Map<string, Promise<{ chatId: string }>>();
   readonly #renames = new Map<string, RenameJob>();
 
@@ -213,6 +234,10 @@ export class FeishuGroups {
     this.#now = options.now ?? Date.now;
     this.#ownerToken = options.ownerToken ?? randomUUID();
     this.#timers = options.timers ?? { setInterval, clearInterval };
+    this.#apiCallTimeoutMs = options.apiCallTimeoutMs ?? DEFAULT_API_CALL_TIMEOUT_MS;
+    if (!Number.isFinite(this.#apiCallTimeoutMs) || this.#apiCallTimeoutMs <= 0) {
+      throw new RangeError("apiCallTimeoutMs must be a positive finite number");
+    }
   }
 
   ensureChatForFirstReply(summary: ThreadGroupSummary): Promise<{ chatId: string }> {
@@ -273,11 +298,13 @@ export class FeishuGroups {
     return this.#withAttemptHeartbeat(intent.idempotencyKey, async () => {
       let created: { chatId: string };
       try {
-        created = await this.#api.createChat({
-          name: payload.expectedName,
-          memberOpenIds: [this.#ownerOpenId],
-          uuid: payload.uuid,
-        });
+        created = await this.#withApiDeadline("createChat", () =>
+          this.#api.createChat({
+            name: payload.expectedName,
+            memberOpenIds: [this.#ownerOpenId],
+            uuid: payload.uuid,
+          }),
+        );
       } catch (error) {
         if (isAmbiguousMutationError(error)) return this.#reconcilePendingCreation(summary, intent, payload);
         this.#store.resetOutboundIntentAttempt(intent.idempotencyKey, this.#ownerToken);
@@ -301,6 +328,7 @@ export class FeishuGroups {
           // The UUID-fenced finalizer, not the heartbeat, is the correctness boundary.
         }
       }, CREATE_ATTEMPT_HEARTBEAT_MS);
+      unrefTimer(heartbeat);
     } catch {
       // Timer setup failure degrades to UUID-fenced late finalization.
     }
@@ -317,6 +345,40 @@ export class FeishuGroups {
     }
   }
 
+  async #withApiDeadline<T>(operation: string, call: () => Promise<T>): Promise<T> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timeout = this.#scheduleTimeout(() => {
+        reject(new FeishuApiTimeoutError(operation, this.#apiCallTimeoutMs));
+      }, this.#apiCallTimeoutMs);
+    });
+    try {
+      return await Promise.race([Promise.resolve().then(call), deadline]);
+    } finally {
+      if (timeout !== undefined) this.#clearScheduledTimeout(timeout);
+    }
+  }
+
+  #scheduleTimeout(callback: () => void, milliseconds: number): ReturnType<typeof setTimeout> {
+    const handle =
+      this.#timers.setTimeout === undefined
+        ? setTimeout(callback, milliseconds)
+        : this.#timers.setTimeout(callback, milliseconds);
+    unrefTimer(handle);
+    return handle;
+  }
+
+  #clearScheduledTimeout(handle: ReturnType<typeof setTimeout>): void {
+    if (this.#timers.clearTimeout === undefined) clearTimeout(handle);
+    else this.#timers.clearTimeout(handle);
+  }
+
+  #sleep(milliseconds: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      this.#scheduleTimeout(resolve, milliseconds);
+    });
+  }
+
   async #reconcilePendingCreation(
     summary: ThreadGroupSummary,
     intent: OutboundIntent,
@@ -324,7 +386,9 @@ export class FeishuGroups {
   ): Promise<{ chatId: string }> {
     const age = this.#now() - intent.createdAt;
     if (age >= 0 && age <= CREATE_RECONCILIATION_WINDOW_MS) {
-      const visible = await this.#api.searchBotChats({ exactName: payload.expectedName });
+      const visible = await this.#withApiDeadline("searchBotChats", () =>
+        this.#api.searchBotChats({ exactName: payload.expectedName }),
+      );
       const exact = visible.filter((chat) => chat.name === payload.expectedName && chat.chatId.length > 0);
       if (exact.length === 1) {
         return this.#finalizeCreateResult(summary, intent.idempotencyKey, payload, exact[0]!.chatId);
@@ -419,9 +483,9 @@ export class FeishuGroups {
       job.summary = summary;
       job.waiters.push({ resolve, reject });
       job.ready = false;
-      if (job.timer !== undefined) clearTimeout(job.timer);
+      if (job.timer !== undefined) this.#clearScheduledTimeout(job.timer);
       const scheduledVersion = job.version;
-      job.timer = setTimeout(() => {
+      job.timer = this.#scheduleTimeout(() => {
         if (this.#renames.get(summary.threadId) !== job) return;
         job.timer = undefined;
         if (job.running) {
@@ -441,7 +505,7 @@ export class FeishuGroups {
         job.version += 1;
         job.freezeRequested = true;
         job.ready = false;
-        if (job.timer !== undefined) clearTimeout(job.timer);
+        if (job.timer !== undefined) this.#clearScheduledTimeout(job.timer);
         job.timer = undefined;
         if (job.running) await new Promise<void>((resolve) => job.settledWaiters.push(resolve));
         this.#settleFreezeRenameJob(threadId, chatId, job, "unmapped");
@@ -453,7 +517,7 @@ export class FeishuGroups {
       job.version += 1;
       job.freezeRequested = true;
       job.ready = false;
-      if (job.timer !== undefined) clearTimeout(job.timer);
+      if (job.timer !== undefined) this.#clearScheduledTimeout(job.timer);
       job.timer = undefined;
       if (job.running) {
         await new Promise<void>((resolve) => job.settledWaiters.push(resolve));
@@ -544,13 +608,14 @@ export class FeishuGroups {
           // Operation generation/phase CAS, not heartbeat liveness, fences the remote call.
         }
       }, CHAT_MUTATION_HEARTBEAT_MS);
+      unrefTimer(heartbeat);
     } catch {
       // Timer setup failure degrades to operation-state recovery after lease expiry.
     }
     let issued = false;
     let settlement: "completed" | "failed" | "cancelled" | "ambiguous" = "cancelled";
     try {
-      const chat = await this.#api.getChat({ chatId: mapping.chatId });
+      const chat = await this.#withApiDeadline("getChat", () => this.#api.getChat({ chatId: mapping.chatId }));
       const stateBeforeUpdate = this.#currentRenameState(summary.threadId, mapping.chatId, version);
       if (stateBeforeUpdate !== "current") return stateBeforeUpdate;
       if (chat.name === name) {
@@ -572,7 +637,7 @@ export class FeishuGroups {
         return "superseded";
       }
       issued = true;
-      await this.#api.updateChat({ chatId: mapping.chatId, name });
+      await this.#withApiDeadline("updateChat", () => this.#api.updateChat({ chatId: mapping.chatId, name }));
       settlement = "completed";
       const stateAfterUpdate = this.#currentRenameState(summary.threadId, mapping.chatId, version);
       if (stateAfterUpdate !== "current") return stateAfterUpdate;
@@ -615,12 +680,15 @@ export class FeishuGroups {
       });
       if (operation !== null) return operation;
       const existing = this.#store.findChatRenameOperation(chatId);
+      if (existing?.state === "running" && existing.leaseExpiresAt <= now) {
+        if (await this.#recoverRenameOperation(existing)) continue;
+      }
       if (existing?.state === "ambiguous") {
         throw new ChatMutationRecoveryError(chatId, existing.generation, existing.expectedName, []);
       }
       const mapping = this.#store.findChatMappingByChatId(chatId);
       if (mapping === null || mapping.state !== "active") return null;
-      await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_POLL_MS));
+      await this.#sleep(CHAT_MUTATION_POLL_MS);
     }
   }
 
@@ -629,46 +697,50 @@ export class FeishuGroups {
       let operation = this.#store.findChatRenameOperation(chatId);
       if (operation === null || (operation.state !== "running" && operation.state !== "ambiguous")) return;
       if (operation.state === "running" && operation.leaseExpiresAt > this.#now()) {
-        await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_POLL_MS));
+        await this.#sleep(CHAT_MUTATION_POLL_MS);
         continue;
       }
-      if (operation.state === "running" && operation.phase === "issued") {
-        await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_RECOVERY_GRACE_MS));
-        const afterGrace = this.#store.findChatRenameOperation(chatId);
-        if (
-          afterGrace === null ||
-          afterGrace.generation !== operation.generation ||
-          (afterGrace.state !== "running" && afterGrace.state !== "ambiguous")
-        ) {
-          continue;
-        }
-        if (afterGrace.state === "running" && afterGrace.leaseExpiresAt > this.#now()) continue;
-        operation = afterGrace;
-      }
-
-      const recovered = this.#store.claimChatRenameRecovery({
-        chatId,
-        generation: operation.generation,
-        ownerToken: this.#ownerToken,
-        now: this.#now(),
-        leaseExpiresAt: this.#now() + CHAT_MUTATION_LEASE_MS,
-      });
-      if (recovered === null) {
-        await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_POLL_MS));
-        continue;
-      }
-      if (recovered.phase === "prepared") {
-        this.#store.settleChatRenameOperation({
-          chatId,
-          generation: recovered.generation,
-          ownerToken: this.#ownerToken,
-          state: "cancelled",
-          completedAt: this.#now(),
-        });
-        continue;
-      }
-      await this.#reconcileIssuedRenameOperation(recovered);
+      if (await this.#recoverRenameOperation(operation)) continue;
+      await this.#sleep(CHAT_MUTATION_POLL_MS);
     }
+  }
+
+  async #recoverRenameOperation(operation: ChatRenameOperation): Promise<boolean> {
+    let candidate = operation;
+    if (candidate.state === "running" && candidate.phase === "issued") {
+      await this.#sleep(CHAT_MUTATION_RECOVERY_GRACE_MS);
+      const afterGrace = this.#store.findChatRenameOperation(candidate.chatId);
+      if (
+        afterGrace === null ||
+        afterGrace.generation !== candidate.generation ||
+        (afterGrace.state !== "running" && afterGrace.state !== "ambiguous")
+      ) {
+        return true;
+      }
+      if (afterGrace.state === "running" && afterGrace.leaseExpiresAt > this.#now()) return false;
+      candidate = afterGrace;
+    }
+
+    const recovered = this.#store.claimChatRenameRecovery({
+      chatId: candidate.chatId,
+      generation: candidate.generation,
+      ownerToken: this.#ownerToken,
+      now: this.#now(),
+      leaseExpiresAt: this.#now() + CHAT_MUTATION_LEASE_MS,
+    });
+    if (recovered === null) return false;
+    if (recovered.phase === "prepared") {
+      this.#store.settleChatRenameOperation({
+        chatId: recovered.chatId,
+        generation: recovered.generation,
+        ownerToken: this.#ownerToken,
+        state: "cancelled",
+        completedAt: this.#now(),
+      });
+      return true;
+    }
+    await this.#reconcileIssuedRenameOperation(recovered);
+    return true;
   }
 
   async #reconcileIssuedRenameOperation(operation: ChatRenameOperation): Promise<void> {
@@ -685,7 +757,9 @@ export class FeishuGroups {
       }
       let remoteName: string;
       try {
-        remoteName = (await this.#api.getChat({ chatId: operation.chatId })).name;
+        remoteName = (
+          await this.#withApiDeadline("getChat", () => this.#api.getChat({ chatId: operation.chatId }))
+        ).name;
       } catch (error) {
         this.#store.settleChatRenameOperation({
           chatId: operation.chatId,
@@ -715,7 +789,7 @@ export class FeishuGroups {
         if (settled || this.#store.findChatRenameOperation(operation.chatId)?.state === "completed") return;
       }
       if (attempt + 1 < CHAT_MUTATION_RECOVERY_READS) {
-        await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_POLL_MS));
+        await this.#sleep(CHAT_MUTATION_POLL_MS);
       }
     }
 
@@ -754,13 +828,13 @@ export class FeishuGroups {
       if (mapping === null || mapping.state === "frozen" || (kind === "rename" && mapping.state !== "active")) {
         return false;
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_POLL_MS));
+      await this.#sleep(CHAT_MUTATION_POLL_MS);
     }
   }
 
   #settleReplacedRenameJob(job: RenameJob, result: NameReconcileResult): void {
     job.version += 1;
-    if (job.timer !== undefined) clearTimeout(job.timer);
+    if (job.timer !== undefined) this.#clearScheduledTimeout(job.timer);
     job.timer = undefined;
     for (const waiter of job.waiters.splice(0)) waiter.resolve(result);
     for (const resolve of job.settledWaiters.splice(0)) resolve();
@@ -775,7 +849,7 @@ export class FeishuGroups {
   ): void {
     if (job === undefined || job.chatId !== chatId || this.#renames.get(threadId) !== job) return;
     this.#renames.delete(threadId);
-    if (job.timer !== undefined) clearTimeout(job.timer);
+    if (job.timer !== undefined) this.#clearScheduledTimeout(job.timer);
     job.timer = undefined;
     for (const waiter of job.waiters.splice(0)) {
       if (error === undefined) waiter.resolve(result);
