@@ -13,6 +13,7 @@ class RecordedTransport implements FeishuChannelTransport {
   readonly eventListeners = new Map<FeishuChannelTransportEvent, Listener>();
   readonly statusListeners = new Map<"reconnecting" | "reconnected" | "error", Listener>();
   started = false;
+  readonly stop = vi.fn(async () => undefined);
 
   register(event: FeishuChannelTransportEvent, listener: Listener): void {
     this.eventListeners.set(event, listener);
@@ -701,5 +702,23 @@ describe("FeishuChannelAdapter", () => {
       { type: "reconnected" },
       { type: "error", error: failure },
     ]);
+  });
+
+  it("stops transport acceptance before draining admitted work and ignores late callbacks", async () => {
+    // Break caught: a closing WebSocket accepts another delivery after drain
+    // starts, or omits the SDK stop call entirely.
+    const transport = new RecordedTransport();
+    const gate = deferred();
+    const handled = vi.fn(async () => { await gate.promise; });
+    const adapter = createAdapterWithHandlers(transport, { message: handled });
+    await adapter.connect();
+    const first = transport.emit("message", recordedMessage("evt-close-1", "om-close-1"));
+    await vi.waitFor(() => expect(handled).toHaveBeenCalledOnce());
+    const closing = adapter.close();
+    expect(transport.stop).toHaveBeenCalledOnce();
+    await transport.emit("message", recordedMessage("evt-close-2", "om-close-2"));
+    expect(handled).toHaveBeenCalledOnce();
+    gate.resolve();
+    await Promise.all([first, closing]);
   });
 });

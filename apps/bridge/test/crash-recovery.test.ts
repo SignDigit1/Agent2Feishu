@@ -32,6 +32,34 @@ afterEach(() => {
 });
 
 describe("InboundRunner recovery", () => {
+  it("heartbeats a live starting reservation so a second runner cannot recover it after the original lease window", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = openStore();
+      let now = 0;
+      let releaseResume!: () => void;
+      const blockedResume = new Promise<void>((resolve) => { releaseResume = resolve; });
+      const codex = {
+        readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
+        resumeThread: vi.fn(async () => { await blockedResume; return { thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } }; }),
+        startTurn: vi.fn(async () => ({ turn: { id: "turn-live" } })),
+        interruptTurn: vi.fn(async () => ({})),
+      };
+      const first = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn(async () => ({ append: async () => undefined, finish: async () => undefined })) }, now: () => now, leaseMs: 100, heartbeatMs: 10 });
+      const starting = first.onMessage(message());
+      await vi.waitFor(() => expect(codex.resumeThread).toHaveBeenCalledOnce());
+      now = 150;
+      await vi.advanceTimersByTimeAsync(10);
+      const second = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn() }, now: () => now, leaseMs: 100, heartbeatMs: 10 });
+      expect(store.findOutboundIntent("feishu-turn:om-1")?.state).toBe("pending");
+      expect(second.recover()).toEqual({ needsConfirmation: 0 });
+      releaseResume();
+      await starting;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not recover a starting intent still leased by another live runner", () => {
     // Break caught: constructing a second runner mutates a live owner's
     // request to needs_confirmation without first winning its expired lease.

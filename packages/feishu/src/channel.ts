@@ -190,6 +190,11 @@ class OfficialFeishuChannelTransport implements FeishuChannelTransport {
   async start(): Promise<void> {
     await this.#client.start({ eventDispatcher: this.#dispatcher });
   }
+
+  /** SDK 1.73.0 exposes synchronous WSClient.close({ force? }). */
+  stop(): void {
+    this.#client.close({});
+  }
 }
 
 export class FeishuChannelAdapter {
@@ -199,6 +204,8 @@ export class FeishuChannelAdapter {
   readonly #deliveryClaims = new Map<string, DeliveryClaim>();
   readonly #chatTails = new Map<string, Promise<void>>();
   #connectPromise: Promise<void> | undefined;
+  #accepting = true;
+  #closePromise: Promise<void> | undefined;
 
   constructor(options: FeishuChannelAdapterOptions) {
     this.#options = options;
@@ -215,8 +222,19 @@ export class FeishuChannelAdapter {
   }
 
   async close(): Promise<void> {
-    await Promise.all([...this.#chatTails.values()].map((tail) => tail.catch(() => undefined)));
-    await this.#transport.stop?.();
+    this.#closePromise ??= this.#close();
+    return this.#closePromise;
+  }
+
+  async #close(): Promise<void> {
+    // Make callback delivery a no-op before closing the SDK socket, then
+    // drain only work admitted before this point.
+    this.#accepting = false;
+    try {
+      await this.#transport.stop?.();
+    } finally {
+      await Promise.all([...this.#chatTails.values()].map((tail) => tail.catch(() => undefined)));
+    }
   }
 
   async #connect(): Promise<void> {
@@ -237,6 +255,7 @@ export class FeishuChannelAdapter {
   }
 
   async #onMessage(payload: unknown): Promise<void> {
+    if (!this.#accepting) return;
     const raw = unwrapEvent(payload);
     if (raw === null) return;
     const eventId = eventIdOf(raw);
@@ -283,6 +302,7 @@ export class FeishuChannelAdapter {
   }
 
   async #onCardAction(payload: unknown): Promise<void> {
+    if (!this.#accepting) return;
     const raw = unwrapEvent(payload);
     if (raw === null) return;
     const eventId = eventIdOf(raw);
@@ -310,6 +330,7 @@ export class FeishuChannelAdapter {
   }
 
   async #onBotLeave(payload: unknown): Promise<void> {
+    if (!this.#accepting) return;
     const raw = unwrapEvent(payload);
     if (raw === null) return;
     const eventId = eventIdOf(raw);

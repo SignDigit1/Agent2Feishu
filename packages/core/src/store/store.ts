@@ -61,6 +61,19 @@ export interface OutboundIntentAttemptClaim {
   isNew: boolean;
 }
 
+export class InboundAliasCollisionError extends Error {
+  readonly code = "inbound_alias_collision";
+  constructor() {
+    super("Inbound event/message aliases belong to different delivery attempts");
+    this.name = "InboundAliasCollisionError";
+  }
+}
+
+export interface InboundFeishuAttemptClaimInput extends OutboundIntentAttemptClaimInput {
+  eventId: string;
+  messageId: string;
+}
+
 export interface OutboundIntentAttemptCompletion {
   intent: OutboundIntent;
   completed: boolean;
@@ -994,6 +1007,57 @@ export class SyncStore {
             lease_expires_at = excluded.lease_expires_at
         `)
         .run(intent.idempotencyKey, claimInput.ownerToken, claimInput.leaseExpiresAt);
+      return { intent, acquired: true, isNew };
+    });
+    return claim.immediate(input);
+  }
+
+  /**
+   * Atomically reserves both Feishu delivery aliases and the outbound intent
+   * lease. Alias rows cascade away on token-owned reset, so a known pre-start
+   * failure is safely retryable without a permanent message claim.
+   */
+  claimInboundFeishuAttempt(input: InboundFeishuAttemptClaimInput): OutboundIntentAttemptClaim {
+    const claim = this.#db.transaction((claimInput: InboundFeishuAttemptClaimInput) => {
+      const aliases = [`event:${claimInput.eventId}`, `message:${claimInput.messageId}`];
+      const rows = this.#db
+        .prepare<[string, string], { idempotency_key: string }>(`
+          SELECT idempotency_key FROM inbound_message_aliases WHERE alias IN (?, ?)
+        `)
+        .all(aliases[0]!, aliases[1]!);
+      const targets = [...new Set(rows.map((row) => row.idempotency_key))];
+      if (targets.length > 1) throw new InboundAliasCollisionError();
+      const idempotencyKey = targets[0] ?? claimInput.intent.idempotencyKey;
+      let intent = this.findOutboundIntent(idempotencyKey);
+      let isNew = false;
+      if (intent === null) {
+        this.#db
+          .prepare<[string, string, string, number]>(`
+            INSERT INTO outbound_intents (idempotency_key, kind, payload_json, state, created_at)
+            VALUES (?, ?, ?, 'pending', ?)
+          `)
+          .run(idempotencyKey, claimInput.intent.kind, JSON.stringify(claimInput.intent.payload), claimInput.intent.createdAt ?? claimInput.now);
+        intent = this.findOutboundIntent(idempotencyKey);
+        if (intent === null) throw new Error("Failed to persist inbound intent");
+        isNew = true;
+      }
+      for (const alias of aliases) {
+        this.#db.prepare<[string, string]>(`
+          INSERT INTO inbound_message_aliases (alias, idempotency_key)
+          VALUES (?, ?)
+          ON CONFLICT(alias) DO NOTHING
+        `).run(alias, idempotencyKey);
+      }
+      if (intent.state !== "pending") return { intent, acquired: false, isNew };
+      const lease = this.#db.prepare<[string], OutboundIntentLeaseRow>(`
+        SELECT owner_token, lease_expires_at FROM outbound_intent_leases WHERE idempotency_key = ?
+      `).get(idempotencyKey);
+      if (lease !== undefined && lease.owner_token !== claimInput.ownerToken && lease.lease_expires_at > claimInput.now) return { intent, acquired: false, isNew };
+      this.#db.prepare<[string, string, number]>(`
+        INSERT INTO outbound_intent_leases (idempotency_key, owner_token, lease_expires_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(idempotency_key) DO UPDATE SET owner_token = excluded.owner_token, lease_expires_at = excluded.lease_expires_at
+      `).run(idempotencyKey, claimInput.ownerToken, claimInput.leaseExpiresAt);
       return { intent, acquired: true, isNew };
     });
     return claim.immediate(input);

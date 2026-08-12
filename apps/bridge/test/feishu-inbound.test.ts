@@ -182,6 +182,25 @@ describe("InboundRunner", () => {
     await expect(runner.onMessage(message("om-retry", "retry me"))).resolves.toMatchObject({ accepted: true, state: "started" });
   });
 
+  it("releases a deterministically rejected JSON-RPC turn/start for retry, but not an ambiguous transport failure", async () => {
+    const store = openStore();
+    const codex = new FakeCodex();
+    const invalidParams = Object.assign(new Error("invalid params"), { code: -32602, name: "JsonRpcError" });
+    codex.startTurn.mockRejectedValueOnce(invalidParams);
+    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn(async () => ({ append: async () => undefined, finish: async () => undefined })) } });
+
+    await expect(runner.onMessage(message("om-rpc", "retry rpc"))).rejects.toThrow("invalid params");
+    expect(store.findOutboundIntent("feishu-turn:om-rpc")).toBeNull();
+    await expect(runner.onMessage(message("om-rpc", "retry rpc"))).resolves.toMatchObject({ accepted: true, state: "started" });
+
+    const ambiguousStore = openStore();
+    const ambiguousCodex = new FakeCodex();
+    ambiguousCodex.startTurn.mockRejectedValueOnce(Object.assign(new Error("EOF"), { code: "ECONNRESET" }));
+    const ambiguousRunner = new InboundRunner({ store: ambiguousStore, codex: ambiguousCodex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn(async () => ({ append: async () => undefined, finish: async () => undefined })) } });
+    await expect(ambiguousRunner.onMessage(message("om-eof", "ambiguous"))).rejects.toThrow("EOF");
+    expect(ambiguousStore.findOutboundIntent("feishu-turn:om-eof")?.state).toBe("needs_confirmation");
+  });
+
   it("does not start an inbound turn when App Server compatibility is outbound-only", async () => {
     // Break caught: silently treating the outbound-only compatibility fallback as a writable Codex control plane.
     const store = openStore();
@@ -269,12 +288,15 @@ describe("InboundRunner", () => {
 
     const started = runner.onMessage(message("om-early", "start"));
     await vi.waitFor(() => expect(codex.startTurn).toHaveBeenCalledOnce());
+    await runner.onNotification({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-desktop", delta: "must not bind" } });
     await runner.onNotification({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-early", delta: "first" } });
     await runner.onNotification({ method: "turn/completed", params: { threadId: "thr-1", turn: { id: "turn-early" } } });
     resolveStart?.({ turn: { id: "turn-early", status: "completed" } });
 
     await expect(started).resolves.toMatchObject({ accepted: true, turnId: "turn-early" });
     expect(stream.append).toHaveBeenCalledWith("first");
+    expect(stream.append).not.toHaveBeenCalledWith("must not bind");
+    expect(store.findOutboundIntent("feishu-origin:turn-desktop")).toBeNull();
     expect(stream.finish).toHaveBeenCalledOnce();
     expect(store.findOutboundIntent("feishu-origin:turn-early")?.state).toBe("completed");
     expect(store.findOutboundIntent("feishu-turn:om-early")?.state).toBe("completed");

@@ -81,6 +81,22 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   let appServer: CodexAppServer | undefined;
   let unsubscribe: (() => void) | undefined;
   let channel: Pick<FeishuChannelAdapter, "connect" | "close"> | undefined;
+  let running: RunningBridge | undefined;
+  let cleanup: Promise<void> | undefined;
+  const closeDependencies = async (): Promise<void> => {
+    cleanup ??= (async () => {
+      unsubscribe?.();
+      // Keep App Server/Store teardown deterministic even if the official
+      // WebSocket close reports an error after it has stopped acceptance.
+      await Promise.allSettled([channel?.close()]);
+      try {
+        appServer?.stop();
+      } finally {
+        store.close();
+      }
+    })();
+    return cleanup;
+  };
   try {
     appServer = await (options.startAppServer ?? (() => CodexAppServer.start()))();
     const compatibility = await (options.probeCompatibility ?? ((server) => probeCompatibility({ appServer: server })))(appServer);
@@ -109,6 +125,19 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       ownerOpenId: options.ownerOpenId,
     });
     const sender = createOfficialDesktopOutboundSender(client, store);
+    // Acquire/start the process-singleton Hook IPC first. Inbound recovery
+    // below then has the same lifetime boundary as the owning bridge process.
+    running = await (options.startBridge ?? startBridge)({
+      store,
+      threadReader: reader,
+      compatibility,
+      groups,
+      sender,
+      installationNonce: options.installationNonce,
+      runDirectory: paths.runDirectory,
+      warn: options.warn,
+      onClose: closeDependencies,
+    });
     const inboundRunner = new InboundRunner({ store, codex: appServer, compatibility, sender, notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`) });
     unsubscribe = appServer.onNotification((notification) => {
       void inboundRunner.onNotification(notification).catch(() => options.warn?.("Feishu inbound notification handling failed"));
@@ -123,37 +152,21 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
         message: (message) => inboundRunner.onMessage(message).then(() => undefined),
         cardAction: async (action) => {
           const mapping = store.findActiveThreadByChatId(action.chatId);
-          const value = action.action as { type?: unknown; threadId?: unknown; turnId?: unknown };
-          if (mapping === null || value?.type !== "stop" || value.threadId !== mapping.threadId || typeof value.turnId !== "string") return;
+          // Task 6 forwards the card value verbatim: { action: "stop",
+          // turnId }. Owner/chat admission was already checked by Channel;
+          // this active mapping supplies the only accepted thread identity.
+          const value = action.action as { action?: unknown; turnId?: unknown };
+          if (mapping === null || value?.action !== "stop" || typeof value.turnId !== "string") return;
           await inboundRunner.stop(mapping.threadId, value.turnId);
         },
         botLeave: async (event) => { await groups.freezeChatMapping(event.chatId); },
       },
     });
     await channel.connect();
-    const bridge = await (options.startBridge ?? startBridge)({
-      store,
-      threadReader: reader,
-      compatibility,
-      groups,
-      sender,
-      installationNonce: options.installationNonce,
-      runDirectory: paths.runDirectory,
-      warn: options.warn,
-      onClose: () => {
-        unsubscribe?.();
-        return channel!.close().then(() => {
-          appServer?.stop();
-          store.close();
-        });
-      },
-    });
-    return { ...bridge, inboundRunner };
+    return { ...running, inboundRunner };
   } catch (error) {
-    unsubscribe?.();
-    await channel?.close();
-    appServer?.stop();
-    store.close();
+    if (running !== undefined) await Promise.allSettled([running.close()]);
+    await closeDependencies();
     throw error;
   }
 }

@@ -46,6 +46,7 @@ describe("startProductionBridge", () => {
     directories.push(root);
     let messageHandler: ((message: { eventId: string; messageId: string; chatId: string; senderOpenId: string; text: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
     let botLeaveHandler: ((event: { chatId: string }) => Promise<void>) | undefined;
+    let cardActionHandler: ((action: { chatId: string; action: unknown }) => Promise<void>) | undefined;
     const channel = { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
     const unsubscribe = vi.fn();
     const appServer = {
@@ -57,9 +58,10 @@ describe("startProductionBridge", () => {
       startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
       interruptTurn: vi.fn(async () => ({})),
     };
-    const createChannel = vi.fn((input: { handlers: { message(message: typeof messageHandler extends ((value: infer M) => unknown) ? M : never): Promise<void>; botLeave(event: typeof botLeaveHandler extends ((value: infer M) => unknown) ? M : never): Promise<void> } }) => {
+    const createChannel = vi.fn((input: { handlers: { message(message: typeof messageHandler extends ((value: infer M) => unknown) ? M : never): Promise<void>; botLeave(event: typeof botLeaveHandler extends ((value: infer M) => unknown) ? M : never): Promise<void>; cardAction(action: typeof cardActionHandler extends ((value: infer M) => unknown) ? M : never): Promise<void> } }) => {
       messageHandler = input.handlers.message as never;
       botLeaveHandler = input.handlers.botLeave as never;
+      cardActionHandler = input.handlers.cardAction as never;
       return channel;
     });
     const bridgeClose = vi.fn(async () => undefined);
@@ -74,6 +76,16 @@ describe("startProductionBridge", () => {
 
     expect(channel.connect).toHaveBeenCalledOnce();
     expect(appServer.onNotification).toHaveBeenCalledOnce();
+    const peerStore = SyncStore.open(path.join(root, "sync.sqlite"));
+    peerStore.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    peerStore.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });
+    peerStore.close();
+    await messageHandler?.({ eventId: "evt-1", messageId: "om-1", chatId: "oc-1", senderOpenId: "ou-owner", text: "run", mentionedBot: true, createdAt: 1, attachments: [] });
+    // Task 6 forwards normalizeCardAction(...).action.value verbatim.
+    await cardActionHandler?.({ chatId: "oc-1", action: { action: "stop", turnId: "turn-1" } });
+    await cardActionHandler?.({ chatId: "oc-1", action: { action: "stop", turnId: "old-turn" } });
+    expect(appServer.interruptTurn).toHaveBeenCalledTimes(1);
+    expect(appServer.interruptTurn).toHaveBeenCalledWith("thr-1", "turn-1");
     await botLeaveHandler?.({ chatId: "oc-unknown" });
     await bridge.close();
     expect(unsubscribe).toHaveBeenCalledOnce();

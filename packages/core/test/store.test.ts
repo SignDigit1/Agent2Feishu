@@ -51,7 +51,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(8);
+    expect(raw.pragma("user_version", { simple: true })).toBe(9);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -290,6 +290,28 @@ describe("SyncStore", () => {
     expect(store.renewOutboundIntentAttempt("create-chat-heartbeat", "owner-1", 4_100)).toBe(false);
     expect(store.releaseOutboundIntentAttempt("create-chat-heartbeat", "owner-1")).toBe(false);
     expect(store.releaseOutboundIntentAttempt("create-chat-heartbeat", "owner-2")).toBe(true);
+  });
+
+  it("atomically aliases Feishu event/message identities to one leased attempt and releases both on reset", () => {
+    // Break caught: event retries and message retries create independent turns,
+    // or a pre-start failure permanently consumes only one half of dedup.
+    const store = openStore();
+    const input = {
+      intent: { idempotencyKey: "feishu-turn:om-1", kind: "feishu-turn", payload: { phase: "starting" } },
+      eventId: "evt-1", messageId: "om-1", ownerToken: "owner-1", now: 10, leaseExpiresAt: 100,
+    };
+    expect(store.claimInboundFeishuAttempt(input)).toMatchObject({ acquired: true, isNew: true });
+    expect(store.claimInboundFeishuAttempt({ ...input, eventId: "evt-2", ownerToken: "owner-2", now: 11, leaseExpiresAt: 101 })).toMatchObject({ acquired: false, isNew: false });
+    expect(store.claimInboundFeishuAttempt({ ...input, messageId: "om-2", ownerToken: "owner-2", now: 11, leaseExpiresAt: 101 })).toMatchObject({ acquired: false, isNew: false });
+    expect(store.resetOutboundIntentAttempt("feishu-turn:om-1", "owner-1")).toBe(true);
+    expect(store.claimInboundFeishuAttempt({ ...input, ownerToken: "owner-2", now: 12, leaseExpiresAt: 102 })).toMatchObject({ acquired: true, isNew: true });
+  });
+
+  it("rejects a split Feishu alias collision deterministically", () => {
+    const store = openStore();
+    store.claimInboundFeishuAttempt({ intent: { idempotencyKey: "feishu-turn:a", kind: "feishu-turn", payload: {} }, eventId: "evt-a", messageId: "om-a", ownerToken: "a", now: 1, leaseExpiresAt: 100 });
+    store.claimInboundFeishuAttempt({ intent: { idempotencyKey: "feishu-turn:b", kind: "feishu-turn", payload: {} }, eventId: "evt-b", messageId: "om-b", ownerToken: "b", now: 1, leaseExpiresAt: 100 });
+    expect(() => store.claimInboundFeishuAttempt({ intent: { idempotencyKey: "feishu-turn:c", kind: "feishu-turn", payload: {} }, eventId: "evt-a", messageId: "om-b", ownerToken: "c", now: 2, leaseExpiresAt: 102 })).toThrow(/aliases belong to different/i);
   });
 
   it("resets a definitively failed outbound attempt only for its current owner", () => {

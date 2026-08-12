@@ -28,6 +28,7 @@ export interface InboundCodexFacade {
 type InboundStore = Pick<
   SyncStore,
   | "bindInboundTurnAttempt"
+  | "claimInboundFeishuAttempt"
   | "claimOutboundIntentAttempt"
   | "completeInboundQueueAttempt"
   | "completeOutboundIntent"
@@ -36,6 +37,7 @@ type InboundStore = Pick<
   | "findPendingOutboundIntents"
   | "findProjectPolicy"
   | "markOutboundIntentAttemptNeedsConfirmation"
+  | "renewOutboundIntentAttempt"
   | "resetOutboundIntentAttempt"
   | "updatePendingOutboundIntentAttemptPayload"
   | "appendAuditEvent"
@@ -55,6 +57,8 @@ export interface InboundRunnerOptions {
   sender: Pick<DesktopOutboundSender, "createReplyStream">;
   notice?(notice: InboundRunnerNotice): void;
   now?(): number;
+  leaseMs?: number;
+  heartbeatMs?: number;
 }
 
 export type InboundMessageResult =
@@ -88,6 +92,10 @@ interface ProvisionalFeishuTurn extends ActiveFeishuTurn {
   ownerToken: string;
   payload: TurnIntentPayload;
 }
+
+type EarlyNotification =
+  | { type: "delta"; turnId: string; delta: string }
+  | { type: "completed"; turnId: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -154,6 +162,9 @@ function continuationFor(message: InboundFeishuMessage): string {
 
 function isDefiniteStartRejection(error: unknown): boolean {
   if (!isRecord(error)) return false;
+  // JSON-RPC standard request/parameter/method errors mean the server has
+  // definitively rejected the request; only transport silence is ambiguous.
+  if (typeof error.code === "number" && (error.code === -32600 || error.code === -32601 || error.code === -32602)) return true;
   if (typeof error.status === "number" && error.status >= 400 && error.status < 500) return true;
   return typeof error.code === "string" && /invalid|reject|denied|unsupported|not.?found/i.test(error.code);
 }
@@ -190,10 +201,14 @@ export class InboundRunner {
   readonly #sender: InboundRunnerOptions["sender"];
   readonly #notice: (notice: InboundRunnerNotice) => void;
   readonly #now: () => number;
+  readonly #leaseMs: number;
+  readonly #heartbeatMs: number;
   readonly #ownerToken = randomUUID();
   readonly #threadTails = new Map<string, Promise<unknown>>();
   readonly #activeTurns = new Map<string, ActiveFeishuTurn>();
   readonly #provisionals = new Map<string, ProvisionalFeishuTurn>();
+  readonly #earlyNotifications = new Map<string, EarlyNotification[]>();
+  readonly #heartbeats = new Map<string, ReturnType<typeof setInterval>>();
 
   constructor(options: InboundRunnerOptions) {
     this.#store = options.store;
@@ -202,6 +217,8 @@ export class InboundRunner {
     this.#sender = options.sender;
     this.#notice = options.notice ?? (() => undefined);
     this.#now = options.now ?? (() => Date.now());
+    this.#leaseMs = options.leaseMs ?? 30_000;
+    this.#heartbeatMs = options.heartbeatMs ?? 10_000;
     this.recover();
   }
 
@@ -215,7 +232,7 @@ export class InboundRunner {
         intent: { idempotencyKey: intent.idempotencyKey, kind: intent.kind, payload: intent.payload, createdAt: intent.createdAt },
         ownerToken: this.#ownerToken,
         now: this.#now(),
-        leaseExpiresAt: this.#now() + 30_000,
+        leaseExpiresAt: this.#now() + this.#leaseMs,
       });
       // A live runner owns the lease: never let a second constructor turn its
       // active request into needs_confirmation.
@@ -274,16 +291,20 @@ export class InboundRunner {
     const params = notification.params;
     if (notification.method === "item/agentMessage/delta") {
       if (typeof params.turnId !== "string" || typeof params.delta !== "string") return;
-      const active = this.#activeForNotification(params.turnId, typeof params.threadId === "string" ? params.threadId : undefined);
-      await active?.stream.append(params.delta);
+      const active = this.#activeTurns.get(params.turnId);
+      if (active !== undefined) await active.stream.append(params.delta);
+      else if (typeof params.threadId === "string" && this.#provisionals.has(params.threadId)) this.#bufferEarly(params.threadId, { type: "delta", turnId: params.turnId, delta: params.delta });
       return;
     }
     const turn = params.turn;
     if (notification.method !== "turn/completed" || !isRecord(turn) || typeof turn.id !== "string") return;
     const threadId = typeof turn.threadId === "string" ? turn.threadId : typeof params.threadId === "string" ? params.threadId : undefined;
-    const active = this.#activeForNotification(turn.id, threadId);
     const origin = this.#store.findOutboundIntent(`feishu-origin:${turn.id}`);
-    if (origin === null || origin.kind !== "feishu-origin" || !isRecord(origin.payload) || typeof origin.payload.intentKey !== "string") return;
+    if (origin === null || origin.kind !== "feishu-origin" || !isRecord(origin.payload) || typeof origin.payload.intentKey !== "string") {
+      if (threadId !== undefined && this.#provisionals.has(threadId)) this.#bufferEarly(threadId, { type: "completed", turnId: turn.id });
+      return;
+    }
+    const active = this.#activeTurns.get(turn.id);
     if (active !== undefined) {
       await active.stream.finish();
       this.#activeTurns.delete(turn.id);
@@ -292,19 +313,25 @@ export class InboundRunner {
     this.#store.completeOutboundIntent(origin.payload.intentKey, { terminal: "turn/completed", turnId: turn.id });
   }
 
-  /**
-   * Codex can emit a notification before turn/start resolves. There is at
-   * most one provisional start per serialized thread; bind it before exposing
-   * the chunk so Hook origin de-duplication is already durable.
-   */
-  #activeForNotification(turnId: string, threadId?: string): ActiveFeishuTurn | undefined {
-    const known = this.#activeTurns.get(turnId);
-    if (known !== undefined) return known;
-    const candidate = threadId === undefined
-      ? (this.#provisionals.size === 1 ? [...this.#provisionals.keys()][0] : undefined)
-      : threadId;
-    if (candidate === undefined || !this.#bindProvisional(candidate, turnId)) return undefined;
-    return this.#activeTurns.get(turnId);
+  #bufferEarly(threadId: string, notification: EarlyNotification): void {
+    const pending = this.#earlyNotifications.get(threadId) ?? [];
+    pending.push(notification);
+    this.#earlyNotifications.set(threadId, pending);
+  }
+
+  async #drainEarly(threadId: string, turnId: string): Promise<void> {
+    const pending = this.#earlyNotifications.get(threadId) ?? [];
+    // Other, uncorrelated desktop notifications must never be reassociated
+    // with a later Feishu start on this thread.
+    this.#earlyNotifications.delete(threadId);
+    for (const entry of pending) {
+      if (entry.turnId !== turnId) continue;
+      if (entry.type === "delta") {
+        await this.#activeTurns.get(turnId)?.stream.append(entry.delta);
+      } else {
+        await this.onNotification({ method: "turn/completed", params: { threadId, turn: { id: turnId } } });
+      }
+    }
   }
 
   async #route(message: InboundFeishuMessage): Promise<InboundMessageResult> {
@@ -315,7 +342,7 @@ export class InboundRunner {
     }
     if (this.#store.findProjectPolicy(mapping.projectKey) === null) return { accepted: false, reason: "missing_policy" };
     if (typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return { accepted: false, reason: "missing_cwd" };
-    const intentKey = `feishu-turn:${message.messageId}`;
+    let intentKey = `feishu-turn:${message.messageId}`;
     const attachments = message.attachments.map(normalizedAttachment);
     const intent: TurnIntentPayload = {
       phase: "starting",
@@ -328,14 +355,18 @@ export class InboundRunner {
       continuation: continuationFor(message),
       clientUserMessageId: `feishu:${message.messageId}`,
     };
-    const claim = this.#store.claimOutboundIntentAttempt({
+    const claim = this.#store.claimInboundFeishuAttempt({
       intent: { idempotencyKey: intentKey, kind: "feishu-turn", payload: intent, createdAt: message.createdAt },
+      eventId: message.eventId,
+      messageId: message.messageId,
       ownerToken: this.#ownerToken,
       now: this.#now(),
-      leaseExpiresAt: this.#now() + 30_000,
+      leaseExpiresAt: this.#now() + this.#leaseMs,
     });
+    intentKey = claim.intent.idempotencyKey;
     if (claim.intent.state === "needs_confirmation") return { accepted: false, reason: "needs_confirmation" };
     if (!claim.acquired || !claim.isNew) return { accepted: false, reason: "duplicate" };
+    this.#startHeartbeat(intentKey);
     try {
       const observed = await this.#codex.readThread(mapping.threadId);
       if (observed.thread.id !== mapping.threadId) throw new Error("App Server returned a different thread");
@@ -359,7 +390,10 @@ export class InboundRunner {
       const policy = this.#store.findProjectPolicy(mapping.projectKey);
       if (policy === null || typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
       const reserved = { ...intent, phase: "stream_reserved" as const };
-      if (!this.#store.updatePendingOutboundIntentAttemptPayload(intentKey, this.#ownerToken, reserved)) return { accepted: false, reason: "duplicate" };
+      if (!this.#store.updatePendingOutboundIntentAttemptPayload(intentKey, this.#ownerToken, reserved)) {
+        this.#stopHeartbeat(intentKey);
+        return { accepted: false, reason: "duplicate" };
+      }
       this.#provisionals.set(mapping.threadId, { intentKey, stream, threadId: mapping.threadId, ownerToken: this.#ownerToken, payload: reserved });
       let startIssued = false;
       try {
@@ -379,6 +413,7 @@ export class InboundRunner {
         // A delta/completion may have bound and even completed the same
         // provisional association while this RPC response was in flight.
         if (!bound && this.#turnIdFor(intentKey) !== started.turn.id) throw new Error("Lost inbound turn reservation after turn/start");
+        await this.#drainEarly(mapping.threadId, started.turn.id);
         return { accepted: true, state: "started", threadId: mapping.threadId, turnId: started.turn.id };
       } catch (error) {
         this.#provisionals.delete(mapping.threadId);
@@ -392,6 +427,7 @@ export class InboundRunner {
     } catch (error) {
       // Read/resume/stream failures are definitely pre-start and release the
       // reservation. The nested start block handles ambiguity itself.
+      this.#stopHeartbeat(intentKey);
       this.#store.resetOutboundIntentAttempt(intentKey, this.#ownerToken);
       throw error;
     }
@@ -403,6 +439,7 @@ export class InboundRunner {
   }
 
   #resetAndReject(intentKey: string, mapping: { threadId: string; chatId: string; projectKey: string }, reason: "unmapped_or_inactive"): InboundMessageResult {
+    this.#stopHeartbeat(intentKey);
     this.#store.resetOutboundIntentAttempt(intentKey, this.#ownerToken);
     this.#notice({ kind: "inbound_rejected", reason, threadId: mapping.threadId, chatId: mapping.chatId });
     return { accepted: false, reason };
@@ -416,6 +453,7 @@ export class InboundRunner {
       payload: queued,
       input: { threadId: mapping.threadId, messageId: message.messageId, createdAt: message.createdAt, text: intent.continuation, attachments: intent.attachments },
     });
+    this.#stopHeartbeat(intentKey);
     return completed ? { accepted: true, state: "queued", threadId: mapping.threadId } : { accepted: false, reason: "duplicate" };
   }
 
@@ -431,6 +469,7 @@ export class InboundRunner {
       originPayload: { intentKey: provisional.intentKey, threadId, messageId: running.messageId },
     })) return false;
     this.#provisionals.delete(threadId);
+    this.#stopHeartbeat(provisional.intentKey);
     const active = { intentKey: provisional.intentKey, stream: provisional.stream, threadId };
     this.#activeTurns.set(turnId, active);
     this.#activeTurns.set(threadId, active);
@@ -438,9 +477,24 @@ export class InboundRunner {
   }
 
   #needsConfirmation(intentKey: string, mapping: { threadId: string; chatId: string; projectKey: string }, intent: TurnIntentPayload): void {
+    this.#stopHeartbeat(intentKey);
     if (!this.#store.markOutboundIntentAttemptNeedsConfirmation(intentKey, this.#ownerToken).marked) return;
     this.#store.appendAuditEvent({ kind: "feishu_inbound_needs_confirmation", threadId: mapping.threadId, chatId: mapping.chatId, projectKey: mapping.projectKey, details: { messageId: intent.messageId, phase: "starting" } });
     this.#notice({ kind: "inbound_needs_confirmation", reason: "ambiguous_start", threadId: mapping.threadId, chatId: mapping.chatId });
+  }
+
+  #startHeartbeat(intentKey: string): void {
+    const timer = setInterval(() => {
+      this.#store.renewOutboundIntentAttempt(intentKey, this.#ownerToken, this.#now() + this.#leaseMs);
+    }, this.#heartbeatMs);
+    timer.unref();
+    this.#heartbeats.set(intentKey, timer);
+  }
+
+  #stopHeartbeat(intentKey: string): void {
+    const timer = this.#heartbeats.get(intentKey);
+    if (timer !== undefined) clearInterval(timer);
+    this.#heartbeats.delete(intentKey);
   }
 
   #turnIdFor(intentKey: string): string {
