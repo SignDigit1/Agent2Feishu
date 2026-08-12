@@ -1,0 +1,18 @@
+{
+  "name": "@codex-feishu/bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./ipc/protocol": "./src/ipc/protocol.ts",
+    "./ipc/server": "./src/ipc/server.ts"
+  },
+  "scripts": {
+    "build": "pnpm typecheck",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@codex-feishu/core": "workspace:*",
+    "zod": "4.4.3"
+  }
+}

@@ -24,6 +24,36 @@ importers:
         specifier: 4.1.10
         version: 4.1.10(@types/node@26.2.0)(vite@8.2.1(@types/node@26.2.0)(esbuild@0.27.7)(tsx@4.23.12))
 
+  apps/bridge:
+    dependencies:
+      '@codex-feishu/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      zod:
+        specifier: 4.4.3
+        version: 4.4.3
+
+  apps/hook-client:
+    dependencies:
+      '@codex-feishu/bridge':
+        specifier: workspace:*
+        version: link:../bridge
+      '@codex-feishu/codex':
+        specifier: workspace:*
+        version: link:../../packages/codex
+      '@codex-feishu/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+
+  packages/codex:
+    dependencies:
+      '@codex-feishu/core':
+        specifier: workspace:*
+        version: link:../core
+      zod:
+        specifier: 4.4.3
+        version: 4.4.3
+
   packages/core:
     dependencies:
       better-sqlite3:
@@ -1218,6 +1248,9 @@ packages:
   wrappy@1.0.2:
     resolution: {integrity: sha1-tSQ9jz7BqjXxNkYFvA0QNuMKtp8=}
 
+  zod@4.4.3:
+    resolution: {integrity: sha512-ytENFjIJFl2UwYglde2jchW2Hwm4GJFLDiSXWdTrJQBIN9Fcyp7n4DhxJEiWNAJMV1/BqWfW/kkg71UDcHJyTQ==}
+
 snapshots:
 
   '@esbuild/aix-ppc64@0.27.7':
@@ -2118,3 +2151,5 @@ snapshots:
       stackback: 0.0.2
 
   wrappy@1.0.2: {}
+
+  zod@4.4.3: {}
