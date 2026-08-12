@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SyncStore } from "@codex-feishu/core/store";
 import { sendHookWithin } from "../../hook-client/src/main.js";
 
+import { InboundRunner } from "../src/inbound-runner.js";
 import { startBridge, startProductionBridge } from "../src/main.js";
 
 const directories: string[] = [];
@@ -14,7 +15,357 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
+function aggregateLeaves(error: unknown): unknown[] {
+  if (!(error instanceof AggregateError)) return [error];
+  return error.errors.flatMap(aggregateLeaves);
+}
+
 describe("startProductionBridge", () => {
+  it("gates new notifications and drains admitted append and finish handlers before App Server and Store", async () => {
+    // Break caught: fire-and-forget App Server notifications outliving the
+    // production resources used by ReplyStream append/finish.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-production-notification-drain-"));
+    directories.push(root);
+    const databasePath = path.join(root, "sync.sqlite");
+    const seed = SyncStore.open(databasePath);
+    seed.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    seed.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });
+    seed.close();
+
+    const order: string[] = [];
+    let releaseAppend!: () => void;
+    const appendPending = new Promise<void>((resolve) => { releaseAppend = resolve; });
+    let releaseFinish!: () => void;
+    const finishPending = new Promise<void>((resolve) => { releaseFinish = resolve; });
+    const cardCreate = vi.fn(async () => {
+      await appendPending;
+      return { code: 230099, msg: "invalid card schema" };
+    });
+    const messageReply = vi.fn(async () => {
+      await finishPending;
+      order.push("notification-drain");
+      return { code: 0, data: { message_id: "om-reply-1" } };
+    });
+    const client = {
+      im: { v1: { message: { create: vi.fn(), reply: messageReply } } },
+      cardkit: {
+        v1: {
+          card: { create: cardCreate, update: vi.fn(), settings: vi.fn() },
+          cardElement: { content: vi.fn() },
+        },
+      },
+    };
+    let messageHandler: ((message: { eventId: string; messageId: string; chatId: string; senderOpenId: string; text: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
+    let notificationHandler: ((notification: unknown) => void) | undefined;
+    const warn = vi.fn();
+    const unsubscribe = vi.fn(() => { order.push("unsubscribe"); });
+    const appServer = {
+      stop: vi.fn(() => { order.push("app-server"); }),
+      onNotification: vi.fn((handler: (notification: unknown) => void) => {
+        notificationHandler = handler;
+        return unsubscribe;
+      }),
+      readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
+      listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
+      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
+      startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
+      interruptTurn: vi.fn(async () => ({})),
+    };
+    const channel = {
+      connect: vi.fn(async () => undefined),
+      close: vi.fn(async () => { order.push("channel"); }),
+    };
+    const originalStoreClose = SyncStore.prototype.close;
+    const storeClose = vi.spyOn(SyncStore.prototype, "close").mockImplementation(function (this: SyncStore) {
+      order.push("store");
+      originalStoreClose.call(this);
+    });
+    const onNotification = vi.spyOn(InboundRunner.prototype, "onNotification");
+    let closing: Promise<void> | undefined;
+
+    try {
+      const bridge = await startProductionBridge({
+        installationNonce: "0123456789abcdef0123456789abcdef",
+        ownerOpenId: "ou-owner",
+        botOpenId: "ou-bot",
+        credentials: { appId: "app-id", appSecret: "app-secret" },
+        paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
+        startAppServer: async () => appServer as never,
+        probeCompatibility: async () => ({ mode: "full" }),
+        createClient: (() => client) as never,
+        createChannel: ((input: { handlers: { message(message: Parameters<NonNullable<typeof messageHandler>>[0]): Promise<void> } }) => {
+          messageHandler = input.handlers.message;
+          return channel;
+        }) as never,
+        startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
+          orchestrator: {},
+          close: async () => {
+            order.push("ipc/orchestrator");
+            await input.onClose?.();
+          },
+        })) as never,
+        warn,
+      });
+      await messageHandler?.({ eventId: "evt-1", messageId: "om-1", chatId: "oc-1", senderOpenId: "ou-owner", text: "run", mentionedBot: true, createdAt: 1, attachments: [] });
+
+      notificationHandler?.({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-1", delta: "partial" } });
+      await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledOnce());
+      notificationHandler?.({ method: "turn/completed", params: { threadId: "thr-1", turn: { id: "turn-1" } } });
+      closing = bridge.close();
+      await vi.waitFor(() => expect(unsubscribe).toHaveBeenCalledOnce());
+
+      expect(appServer.stop).not.toHaveBeenCalled();
+      expect(storeClose).not.toHaveBeenCalled();
+      expect(onNotification).toHaveBeenCalledTimes(2);
+      notificationHandler?.({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-1", delta: "late" } });
+      await Promise.resolve();
+      expect(onNotification).toHaveBeenCalledTimes(2);
+      expect(warn).not.toHaveBeenCalled();
+
+      releaseAppend();
+      await vi.waitFor(() => expect(messageReply).toHaveBeenCalledOnce());
+      expect(appServer.stop).not.toHaveBeenCalled();
+      expect(storeClose).not.toHaveBeenCalled();
+      releaseFinish();
+      await closing;
+
+      expect(order).toEqual(["ipc/orchestrator", "channel", "unsubscribe", "notification-drain", "app-server", "store"]);
+      expect(appServer.stop).toHaveBeenCalledOnce();
+      expect(storeClose).toHaveBeenCalledOnce();
+    } finally {
+      releaseAppend();
+      releaseFinish();
+      if (closing !== undefined) await Promise.allSettled([closing]);
+      onNotification.mockRestore();
+      storeClose.mockRestore();
+    }
+  });
+
+  it("observes and aggregates a rejected notification handler while continuing production cleanup", async () => {
+    // Break caught: a rejected fire-and-forget notification becoming detached
+    // from shutdown or preventing App Server/Store cleanup.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-production-notification-reject-"));
+    directories.push(root);
+    const databasePath = path.join(root, "sync.sqlite");
+    const seed = SyncStore.open(databasePath);
+    seed.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    seed.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });
+    seed.close();
+
+    const order: string[] = [];
+    const handlerError = new Error("notification append failed");
+    let rejectAppend!: () => void;
+    const appendPending = new Promise<void>((resolve) => { rejectAppend = resolve; });
+    const cardCreate = vi.fn(async () => {
+      await appendPending;
+      order.push("notification-reject");
+      throw handlerError;
+    });
+    const client = {
+      im: { v1: { message: { create: vi.fn(), reply: vi.fn() } } },
+      cardkit: {
+        v1: {
+          card: { create: cardCreate, update: vi.fn(), settings: vi.fn() },
+          cardElement: { content: vi.fn() },
+        },
+      },
+    };
+    let messageHandler: ((message: { eventId: string; messageId: string; chatId: string; senderOpenId: string; text: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
+    let notificationHandler: ((notification: unknown) => void) | undefined;
+    const warn = vi.fn();
+    const unsubscribe = vi.fn(() => { order.push("unsubscribe"); });
+    const appServer = {
+      stop: vi.fn(() => { order.push("app-server"); }),
+      onNotification: vi.fn((handler: (notification: unknown) => void) => {
+        notificationHandler = handler;
+        return unsubscribe;
+      }),
+      readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
+      listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
+      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
+      startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
+      interruptTurn: vi.fn(async () => ({})),
+    };
+    const channel = {
+      connect: vi.fn(async () => undefined),
+      close: vi.fn(async () => { order.push("channel"); }),
+    };
+    const originalStoreClose = SyncStore.prototype.close;
+    const storeClose = vi.spyOn(SyncStore.prototype, "close").mockImplementation(function (this: SyncStore) {
+      order.push("store");
+      originalStoreClose.call(this);
+    });
+    let closing: Promise<void> | undefined;
+
+    try {
+      const bridge = await startProductionBridge({
+        installationNonce: "0123456789abcdef0123456789abcdef",
+        ownerOpenId: "ou-owner",
+        botOpenId: "ou-bot",
+        credentials: { appId: "app-id", appSecret: "app-secret" },
+        paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
+        startAppServer: async () => appServer as never,
+        probeCompatibility: async () => ({ mode: "full" }),
+        createClient: (() => client) as never,
+        createChannel: ((input: { handlers: { message(message: Parameters<NonNullable<typeof messageHandler>>[0]): Promise<void> } }) => {
+          messageHandler = input.handlers.message;
+          return channel;
+        }) as never,
+        startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
+          orchestrator: {},
+          close: async () => {
+            order.push("ipc/orchestrator");
+            await input.onClose?.();
+          },
+        })) as never,
+        warn,
+      });
+      await messageHandler?.({ eventId: "evt-1", messageId: "om-1", chatId: "oc-1", senderOpenId: "ou-owner", text: "run", mentionedBot: true, createdAt: 1, attachments: [] });
+      notificationHandler?.({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-1", delta: "partial" } });
+      await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledOnce());
+
+      closing = bridge.close();
+      await vi.waitFor(() => expect(unsubscribe).toHaveBeenCalledOnce());
+      rejectAppend();
+      const closeError = await closing.then(() => null, (error: unknown) => error);
+
+      expect(closeError).toBeInstanceOf(AggregateError);
+      expect(aggregateLeaves(closeError)).toContain(handlerError);
+      expect(order).toEqual(["ipc/orchestrator", "channel", "unsubscribe", "notification-reject", "app-server", "store"]);
+      expect(warn).toHaveBeenCalledWith("Feishu inbound notification handling failed");
+      expect(appServer.stop).toHaveBeenCalledOnce();
+      expect(storeClose).toHaveBeenCalledOnce();
+    } finally {
+      rejectAppend();
+      if (closing !== undefined) await Promise.allSettled([closing]);
+      storeClose.mockRestore();
+    }
+  });
+
+  it("preserves the startup error while aggregating ordered cleanup failures", async () => {
+    // Break caught: cleanup rejection replacing the original startup failure,
+    // or a bridge-close rejection being silently discarded.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-production-startup-cleanup-"));
+    directories.push(root);
+    const order: string[] = [];
+    const startupError = new Error("channel connect failed");
+    const bridgeCloseError = new Error("bridge close failed");
+    const channelCloseError = new Error("channel close failed");
+    const originalStoreClose = SyncStore.prototype.close;
+    const storeClose = vi.spyOn(SyncStore.prototype, "close").mockImplementation(function (this: SyncStore) {
+      order.push("store");
+      originalStoreClose.call(this);
+    });
+    const unsubscribe = vi.fn(() => { order.push("unsubscribe"); });
+    const appServer = {
+      stop: vi.fn(() => { order.push("app-server"); }),
+      onNotification: vi.fn(() => unsubscribe),
+    };
+    const channel = {
+      connect: vi.fn(async () => {
+        order.push("connect");
+        throw startupError;
+      }),
+      close: vi.fn(async () => {
+        order.push("channel");
+        throw channelCloseError;
+      }),
+    };
+
+    try {
+      const error = await startProductionBridge({
+        installationNonce: "0123456789abcdef0123456789abcdef",
+        ownerOpenId: "ou-owner",
+        botOpenId: "ou-bot",
+        credentials: { appId: "app-id", appSecret: "app-secret" },
+        paths: {
+          applicationSupportDirectory: root,
+          databasePath: path.join(root, "sync.sqlite"),
+          runDirectory: root,
+        },
+        startAppServer: async () => appServer as never,
+        probeCompatibility: async () => ({ mode: "outbound-only" }),
+        createClient: (() => ({ im: {}, cardkit: {} })) as never,
+        createChannel: (() => channel) as never,
+        startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
+          orchestrator: {},
+          close: async () => {
+            order.push("ipc/orchestrator");
+            await Promise.allSettled([Promise.resolve().then(() => input.onClose?.())]);
+            throw bridgeCloseError;
+          },
+        })) as never,
+      }).then(() => null, (reason: unknown) => reason);
+
+      expect(error).toBeInstanceOf(AggregateError);
+      expect(aggregateLeaves(error)).toEqual(expect.arrayContaining([startupError, bridgeCloseError, channelCloseError]));
+      expect(order).toEqual(["connect", "ipc/orchestrator", "channel", "unsubscribe", "app-server", "store"]);
+      expect(storeClose).toHaveBeenCalledOnce();
+    } finally {
+      storeClose.mockRestore();
+    }
+  });
+
+  it("drains the bridge and channel before unsubscribe while continuing cleanup after channel close rejects", async () => {
+    // Break caught: unsubscribing App Server notifications before admitted
+    // Channel callbacks finish, or skipping later cleanup after Channel fails.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-production-close-order-"));
+    directories.push(root);
+    const order: string[] = [];
+    const channelError = new Error("channel close failed");
+    const originalStoreClose = SyncStore.prototype.close;
+    const storeClose = vi.spyOn(SyncStore.prototype, "close").mockImplementation(function (this: SyncStore) {
+      order.push("store");
+      originalStoreClose.call(this);
+    });
+    const unsubscribe = vi.fn(() => { order.push("unsubscribe"); });
+    const appServer = {
+      stop: vi.fn(() => { order.push("app-server"); }),
+      onNotification: vi.fn(() => unsubscribe),
+    };
+    const channel = {
+      connect: vi.fn(async () => undefined),
+      close: vi.fn(async () => {
+        order.push("channel");
+        throw channelError;
+      }),
+    };
+
+    try {
+      const bridge = await startProductionBridge({
+        installationNonce: "0123456789abcdef0123456789abcdef",
+        ownerOpenId: "ou-owner",
+        botOpenId: "ou-bot",
+        credentials: { appId: "app-id", appSecret: "app-secret" },
+        paths: {
+          applicationSupportDirectory: root,
+          databasePath: path.join(root, "sync.sqlite"),
+          runDirectory: root,
+        },
+        startAppServer: async () => appServer as never,
+        probeCompatibility: async () => ({ mode: "outbound-only" }),
+        createClient: (() => ({ im: {}, cardkit: {} })) as never,
+        createChannel: (() => channel) as never,
+        startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
+          orchestrator: {},
+          close: async () => {
+            order.push("ipc/orchestrator");
+            await input.onClose?.();
+          },
+        })) as never,
+      });
+
+      await expect(bridge.close()).rejects.toBeInstanceOf(AggregateError);
+      expect(order).toEqual(["ipc/orchestrator", "channel", "unsubscribe", "app-server", "store"]);
+      expect(channel.close).toHaveBeenCalledOnce();
+      expect(unsubscribe).toHaveBeenCalledOnce();
+      expect(appServer.stop).toHaveBeenCalledOnce();
+      expect(storeClose).toHaveBeenCalledOnce();
+    } finally {
+      storeClose.mockRestore();
+    }
+  });
+
   it("composes runtime paths, SQLite, App Server compatibility, groups, SDK sender, and IPC without network", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-production-"));
     directories.push(root);

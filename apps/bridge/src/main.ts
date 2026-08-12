@@ -89,6 +89,9 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   let unsubscribe: (() => void) | undefined;
   let channel: Pick<FeishuChannelAdapter, "connect" | "close"> | undefined;
   let running: RunningBridge | undefined;
+  let acceptingNotifications = true;
+  const notificationHandlers = new Set<Promise<void>>();
+  const notificationFailures: unknown[] = [];
   let cleanup: Promise<void> | undefined;
   const closeDependencies = async (): Promise<void> => {
     cleanup ??= (async () => {
@@ -97,10 +100,13 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
         const [result] = await Promise.allSettled([Promise.resolve().then(operation)]);
         if (result?.status === "rejected") failures.push(result.reason);
       };
-      await collect(() => unsubscribe?.());
       // Keep App Server/Store teardown deterministic even if the official
       // WebSocket close reports an error after it has stopped acceptance.
       await collect(() => channel?.close());
+      acceptingNotifications = false;
+      await collect(() => unsubscribe?.());
+      await Promise.allSettled([...notificationHandlers]);
+      failures.push(...notificationFailures);
       await collect(() => appServer?.stop());
       await collect(() => store.close());
       if (failures.length > 0) throw new AggregateError(failures, "Production dependency close failed");
@@ -153,7 +159,17 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`),
     });
     unsubscribe = appServer.onNotification((notification) => {
-      void inboundRunner.onNotification(notification).catch(() => options.warn?.("Feishu inbound notification handling failed"));
+      if (!acceptingNotifications) return;
+      const handling = Promise.resolve().then(() => inboundRunner.onNotification(notification));
+      notificationHandlers.add(handling);
+      void handling.then(
+        () => { notificationHandlers.delete(handling); },
+        (error: unknown) => {
+          notificationHandlers.delete(handling);
+          notificationFailures.push(error);
+          options.warn?.("Feishu inbound notification handling failed");
+        },
+      ).catch(() => undefined);
     });
     channel = (options.createChannel ?? ((input) => new FeishuChannelAdapter(input)))({
       appId: options.credentials.appId,
@@ -189,9 +205,15 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       },
     };
   } catch (error) {
-    if (running !== undefined) await Promise.allSettled([running.close()]);
-    await closeDependencies();
-    throw error;
+    const failures: unknown[] = [error];
+    if (running !== undefined) {
+      const [result] = await Promise.allSettled([running.close()]);
+      if (result?.status === "rejected") failures.push(result.reason);
+    }
+    const [fallback] = await Promise.allSettled([closeDependencies()]);
+    if (fallback?.status === "rejected") failures.push(fallback.reason);
+    if (failures.length === 1) throw error;
+    throw new AggregateError(failures, "Production bridge startup failed");
   }
 }
 
