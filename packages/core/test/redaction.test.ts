@@ -21,4 +21,27 @@ describe("redactForFeishu", () => {
       "Read https://example.com/docs/guide before continuing",
     );
   });
+
+  it("redacts prefixed environment-style secret keys", () => {
+    // Break caught: leaking values assigned to provider-prefixed environment variables.
+    expect(redactForFeishu("OPENAI_API_KEY=sk-openai\nGITHUB_TOKEN=github-secret")).toBe(
+      "OPENAI_API_KEY=[REDACTED]\nGITHUB_TOKEN=[REDACTED]",
+    );
+  });
+
+  it("redacts complete Basic and Bearer authorization credentials", () => {
+    // Break caught: redacting an authorization scheme while leaving its credential payload visible.
+    expect(redactForFeishu("authorization=Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\nauthorization: Bearer abc.def.ghi")).toBe(
+      "authorization=[REDACTED]\nauthorization: [REDACTED]",
+    );
+  });
+
+  it("redacts complete POSIX, Windows, and file-URL local paths while preserving HTTPS", () => {
+    // Break caught: leaking path suffixes after a space, quote, or file URL scheme.
+    expect(
+      redactForFeishu(
+        'POSIX /Users/alice/My Project/file.ts; Windows "C:\\Users\\alice\\My Project\\file.ts"; file:///Users/alice/My%20Project/file.ts; https://example.com/My%20Project/file.ts',
+      ),
+    ).toBe('POSIX file.ts; Windows "file.ts"; file.ts; https://example.com/My%20Project/file.ts');
+  });
 });

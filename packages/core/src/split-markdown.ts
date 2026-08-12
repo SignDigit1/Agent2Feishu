@@ -12,13 +12,49 @@ interface TextBlock {
   content: string;
 }
 
+interface FenceMarker {
+  character: "`" | "~";
+  length: number;
+}
+
 type MarkdownBlock = FencedBlock | TextBlock;
 
-const listItem = /^\s*(?:[-+*]\s+|\d+[.)]\s+)/;
-const openingFence = /^\s*(`{3,}|~{3,})[^`~]*$/;
+const listItem = /^ {0,3}(?:[-+*]\s+|\d+[.)]\s+)/;
 
 function bytes(value: string): number {
   return Buffer.byteLength(value);
+}
+
+function linesWithEndings(value: string): string[] {
+  const lines = value.match(/[^\n]*(?:\n|$)/g) ?? [];
+  if (lines.at(-1) === "") {
+    lines.pop();
+  }
+  return lines;
+}
+
+function lineContent(line: string): string {
+  return line.endsWith("\n") ? line.slice(0, -1).replace(/\r$/, "") : line;
+}
+
+function parseOpeningFence(line: string): FenceMarker | null {
+  const match = lineContent(line).match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  if (!match) {
+    return null;
+  }
+
+  const marker = match[1] ?? "";
+  const character = marker[0];
+  const info = match[2] ?? "";
+  if ((character !== "`" && character !== "~") || (character === "`" && info.includes("`"))) {
+    return null;
+  }
+  return { character, length: marker.length };
+}
+
+function isClosingFence(line: string, marker: FenceMarker): boolean {
+  const escapedCharacter = marker.character === "`" ? "`" : "~";
+  return new RegExp(`^ {0,3}${escapedCharacter}{${marker.length},}[ \\t]*$`).test(lineContent(line));
 }
 
 function splitByBytes(value: string, budget: number): string[] {
@@ -45,96 +81,118 @@ function splitByBytes(value: string, budget: number): string[] {
   return pieces;
 }
 
-function splitTextBlock(content: string, budget: number): string[] {
-  if (bytes(content) <= budget) {
-    return [content];
-  }
-
-  const lines = content.split("\n");
-  const pieces: string[] = [];
+function tokenizeText(content: string): string[] {
+  const blocks: string[] = [];
   let current = "";
-  for (const line of lines) {
-    if (bytes(line) > budget) {
-      if (current) {
-        pieces.push(current);
-        current = "";
-      }
-      pieces.push(...splitByBytes(line, budget));
-      continue;
-    }
+  let separator = "";
 
-    const candidate = current ? `${current}\n${line}` : line;
-    if (bytes(candidate) > budget) {
-      pieces.push(current);
-      current = line;
+  const flushCurrent = () => {
+    if (current) {
+      blocks.push(current);
+      current = "";
+    }
+  };
+
+  for (const line of linesWithEndings(content)) {
+    if (/^[ \t]*$/.test(lineContent(line))) {
+      flushCurrent();
+      separator += line;
+    } else if (listItem.test(lineContent(line))) {
+      flushCurrent();
+      current = separator + line;
+      separator = "";
+    } else if (current) {
+      current += line;
     } else {
-      current = candidate;
+      current = separator + line;
+      separator = "";
     }
   }
-  if (current) {
-    pieces.push(current);
+  flushCurrent();
+  if (separator) {
+    blocks.push(separator);
+  }
+  return blocks;
+}
+
+function splitTextBlock(content: string, budget: number): string[] {
+  const pieces: string[] = [];
+  for (const token of tokenizeText(content)) {
+    let current = "";
+    for (const line of linesWithEndings(token)) {
+      if (bytes(line) > budget) {
+        if (current) {
+          pieces.push(current);
+          current = "";
+        }
+        pieces.push(...splitByBytes(line, budget));
+        continue;
+      }
+
+      const candidate = current + line;
+      if (bytes(candidate) > budget) {
+        pieces.push(current);
+        current = line;
+      } else {
+        current = candidate;
+      }
+    }
+    if (current) {
+      pieces.push(current);
+    }
   }
   return pieces;
 }
 
 function splitFencedBlock(block: FencedBlock, budget: number): string[] {
-  const prefix = `${block.opener}\n`;
-  const suffix = `\n${block.closer}`;
-  const contentBudget = budget - bytes(prefix) - bytes(suffix);
+  const wrapperBytes = bytes(block.opener) + bytes(block.closer);
+  const contentBudget = budget - wrapperBytes;
   if (contentBudget < 0) {
     throw new RangeError("Markdown byte budget is smaller than a fenced code wrapper");
   }
 
   const bodyPieces = block.body ? splitByBytes(block.body, contentBudget) : [""];
-  return bodyPieces.map((body) => `${prefix}${body}${suffix}`);
+  return bodyPieces.map((body) => `${block.opener}${body}${block.closer}`);
 }
 
 function tokenizeMarkdown(markdown: string): MarkdownBlock[] {
-  const lines = markdown.split("\n");
+  const lines = linesWithEndings(markdown);
   const blocks: MarkdownBlock[] = [];
-  let paragraph: string[] = [];
-
-  const flushParagraph = () => {
-    if (paragraph.length > 0) {
-      blocks.push({ kind: "text", content: paragraph.join("\n") });
-      paragraph = [];
-    }
-  };
+  let textStart = 0;
 
   for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    const opening = line.match(openingFence);
-    if (opening) {
-      const marker = opening[1] ?? "```";
-      const markerCharacter = marker[0] ?? "`";
-      const closingFence = new RegExp(`^\\s*${markerCharacter}{${marker.length},}\\s*$`);
-      let closeIndex = index + 1;
-      while (closeIndex < lines.length && !closingFence.test(lines[closeIndex] ?? "")) {
-        closeIndex += 1;
-      }
-      if (closeIndex < lines.length) {
-        flushParagraph();
-        blocks.push({
-          kind: "fenced",
-          opener: line,
-          body: lines.slice(index + 1, closeIndex).join("\n"),
-          closer: lines[closeIndex] ?? marker,
-        });
-        index = closeIndex;
-        continue;
-      }
+    const opener = lines[index] ?? "";
+    const marker = parseOpeningFence(opener);
+    if (!marker) {
+      continue;
     }
 
-    if (!line.trim()) {
-      flushParagraph();
-    } else if (listItem.test(line)) {
-      flushParagraph();
-      blocks.push({ kind: "text", content: line });
-    } else {
-      paragraph.push(line);
+    let closeIndex = index + 1;
+    while (closeIndex < lines.length && !isClosingFence(lines[closeIndex] ?? "", marker)) {
+      closeIndex += 1;
     }
+    if (closeIndex === lines.length) {
+      continue;
+    }
+
+    if (textStart < index) {
+      blocks.push({ kind: "text", content: lines.slice(textStart, index).join("") });
+    }
+    const rawBody = lines.slice(index + 1, closeIndex).join("");
+    const body = rawBody.endsWith("\n") ? rawBody.slice(0, -1) : rawBody;
+    blocks.push({
+      kind: "fenced",
+      opener,
+      body,
+      closer: `${rawBody.endsWith("\n") ? "\n" : ""}${lines[closeIndex] ?? ""}`,
+    });
+    index = closeIndex;
+    textStart = closeIndex + 1;
   }
-  flushParagraph();
+
+  if (textStart < lines.length) {
+    blocks.push({ kind: "text", content: lines.slice(textStart).join("") });
+  }
   return blocks;
 }
 
@@ -145,15 +203,17 @@ export function splitMarkdownByBudget(markdown: string, budget: number): string[
   if (!markdown) {
     return [];
   }
+  if (bytes(markdown) <= budget) {
+    return [markdown];
+  }
 
   const chunks: string[] = [];
   let current = "";
   for (const block of tokenizeMarkdown(markdown)) {
     const pieces = block.kind === "fenced" ? splitFencedBlock(block, budget) : splitTextBlock(block.content, budget);
     for (const piece of pieces) {
-      const candidate = current ? `${current}\n\n${piece}` : piece;
-      if (bytes(candidate) <= budget) {
-        current = candidate;
+      if (bytes(current + piece) <= budget) {
+        current += piece;
       } else {
         if (current) {
           chunks.push(current);
