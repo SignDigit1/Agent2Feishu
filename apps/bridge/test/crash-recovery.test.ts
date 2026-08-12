@@ -22,7 +22,8 @@ function message(): InboundFeishuMessage {
 function openStore(): SyncStore {
   const store = SyncStore.open(":memory:");
   stores.push(store);
-  store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1" });
+  store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1", cwd: "/repo" });
+  store.saveProjectPolicy({ projectKey: "project-1", accessMode: "workspace-write" });
   return store;
 }
 
@@ -31,6 +32,48 @@ afterEach(() => {
 });
 
 describe("InboundRunner recovery", () => {
+  it("does not recover a starting intent still leased by another live runner", () => {
+    // Break caught: constructing a second runner mutates a live owner's
+    // request to needs_confirmation without first winning its expired lease.
+    const store = openStore();
+    store.claimOutboundIntentAttempt({
+      intent: { idempotencyKey: "feishu-turn:live", kind: "feishu-turn", payload: { phase: "starting", messageId: "live", threadId: "thr-1", chatId: "oc-1", projectKey: "project-1", text: "x", attachments: [], continuation: "x", clientUserMessageId: "feishu:live" } },
+      ownerToken: "live-runner",
+      now: 100,
+      leaseExpiresAt: 10_000,
+    });
+    const runner = new InboundRunner({
+      store,
+      codex: { readThread: vi.fn(), resumeThread: vi.fn(), startTurn: vi.fn(), interruptTurn: vi.fn() },
+      compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn() },
+      now: () => 100,
+    });
+
+    expect(store.findOutboundIntent("feishu-turn:live")?.state).toBe("pending");
+    expect(runner.recover()).toEqual({ needsConfirmation: 0 });
+  });
+
+  it("recovers an expired running lease to needs_confirmation without replaying turn/start", () => {
+    const store = openStore();
+    store.claimOutboundIntentAttempt({
+      intent: { idempotencyKey: "feishu-turn:expired", kind: "feishu-turn", payload: { phase: "running", messageId: "expired", threadId: "thr-1", chatId: "oc-1", projectKey: "project-1", text: "x", attachments: [], continuation: "x", clientUserMessageId: "feishu:expired", turnId: "turn-expired" } },
+      ownerToken: "crashed-runner",
+      now: 1,
+      leaseExpiresAt: 2,
+    });
+    const runner = new InboundRunner({
+      store,
+      codex: { readThread: vi.fn(), resumeThread: vi.fn(), startTurn: vi.fn(), interruptTurn: vi.fn() },
+      compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn() },
+      now: () => 3,
+    });
+
+    expect(store.findOutboundIntent("feishu-turn:expired")?.state).toBe("needs_confirmation");
+    expect(runner.recover()).toEqual({ needsConfirmation: 0 });
+  });
+
   it("marks a starting/running Feishu turn as needs_confirmation on restart and never calls turn/start again", async () => {
     // Break caught: replaying a possibly accepted App Server start after process restart.
     const store = openStore();

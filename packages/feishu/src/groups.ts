@@ -425,6 +425,7 @@ export class FeishuGroups {
       expectedUuid: payload.uuid,
       threadId: summary.threadId,
       projectKey: summary.projectKey,
+      cwd: summary.projectKey,
       expectedName: payload.expectedName,
       chatId,
       completedAt: this.#now(),

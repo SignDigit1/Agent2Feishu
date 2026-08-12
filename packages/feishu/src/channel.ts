@@ -22,6 +22,7 @@ export interface FeishuChannelTransport {
   register(event: FeishuChannelTransportEvent, listener: Listener): void;
   on(event: FeishuChannelStatusEvent, listener: Listener): void;
   start(): Promise<void>;
+  stop?(): Promise<void> | void;
 }
 
 export interface FeishuCardAction {
@@ -211,6 +212,11 @@ export class FeishuChannelAdapter {
   connect(): Promise<void> {
     this.#connectPromise ??= this.#connect();
     return this.#connectPromise;
+  }
+
+  async close(): Promise<void> {
+    await Promise.all([...this.#chatTails.values()].map((tail) => tail.catch(() => undefined)));
+    await this.#transport.stop?.();
   }
 
   async #connect(): Promise<void> {

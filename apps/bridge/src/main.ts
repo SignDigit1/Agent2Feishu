@@ -4,9 +4,11 @@ import { CodexAppServer } from "@codex-feishu/codex/app-server";
 import { probeCompatibility } from "@codex-feishu/codex/compatibility";
 import { SyncStore } from "@codex-feishu/core/store";
 import { FeishuGroups, createOfficialFeishuGroupApi } from "@codex-feishu/feishu/groups";
+import { FeishuChannelAdapter } from "@codex-feishu/feishu/channel";
 import { Client } from "@larksuiteoapi/node-sdk";
 
 import { createOfficialDesktopOutboundSender } from "./feishu-outbound.js";
+import { InboundRunner } from "./inbound-runner.js";
 import { createHookIpcServer, type HookIpcServer } from "./ipc/server.js";
 import { DesktopOutboundOrchestrator, type DesktopOutboundOrchestratorOptions, type DesktopThreadReader } from "./orchestrator.js";
 import { bridgeRuntimePaths, type BridgeRuntimePaths } from "./runtime-paths.js";
@@ -19,6 +21,7 @@ export interface StartBridgeOptions extends DesktopOutboundOrchestratorOptions {
 
 export interface RunningBridge {
   orchestrator: DesktopOutboundOrchestrator;
+  inboundRunner?: InboundRunner;
   close(): Promise<void>;
 }
 
@@ -56,12 +59,15 @@ async function closeIpc(ipc: HookIpcServer): Promise<void> {
 export interface ProductionBridgeOptions {
   installationNonce: string;
   ownerOpenId: string;
+  botOpenId: string;
   credentials: { appId: string; appSecret: string };
   paths?: BridgeRuntimePaths;
   createClient?(credentials: { appId: string; appSecret: string }): Pick<Client, "im" | "cardkit">;
   startAppServer?(): Promise<CodexAppServer>;
   probeCompatibility?(appServer: CodexAppServer): Promise<{ mode: "full" | "outbound-only" }>;
   warn?(message: string): void;
+  createChannel?(input: ConstructorParameters<typeof FeishuChannelAdapter>[0]): Pick<FeishuChannelAdapter, "connect" | "close">;
+  startBridge?(options: StartBridgeOptions): Promise<RunningBridge>;
 }
 
 /**
@@ -73,6 +79,8 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   await mkdir(paths.applicationSupportDirectory, { recursive: true, mode: 0o700 });
   const store = SyncStore.open(paths.databasePath);
   let appServer: CodexAppServer | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let channel: Pick<FeishuChannelAdapter, "connect" | "close"> | undefined;
   try {
     appServer = await (options.startAppServer ?? (() => CodexAppServer.start()))();
     const compatibility = await (options.probeCompatibility ?? ((server) => probeCompatibility({ appServer: server })))(appServer);
@@ -100,22 +108,50 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       api: createOfficialFeishuGroupApi(client),
       ownerOpenId: options.ownerOpenId,
     });
-    const bridge = await startBridge({
+    const sender = createOfficialDesktopOutboundSender(client, store);
+    const inboundRunner = new InboundRunner({ store, codex: appServer, compatibility, sender, notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`) });
+    unsubscribe = appServer.onNotification((notification) => {
+      void inboundRunner.onNotification(notification).catch(() => options.warn?.("Feishu inbound notification handling failed"));
+    });
+    channel = (options.createChannel ?? ((input) => new FeishuChannelAdapter(input)))({
+      appId: options.credentials.appId,
+      appSecret: options.credentials.appSecret,
+      ownerOpenId: options.ownerOpenId,
+      botOpenId: options.botOpenId,
+      mappingLookup: store,
+      handlers: {
+        message: (message) => inboundRunner.onMessage(message).then(() => undefined),
+        cardAction: async (action) => {
+          const mapping = store.findActiveThreadByChatId(action.chatId);
+          const value = action.action as { type?: unknown; threadId?: unknown; turnId?: unknown };
+          if (mapping === null || value?.type !== "stop" || value.threadId !== mapping.threadId || typeof value.turnId !== "string") return;
+          await inboundRunner.stop(mapping.threadId, value.turnId);
+        },
+        botLeave: async (event) => { await groups.freezeChatMapping(event.chatId); },
+      },
+    });
+    await channel.connect();
+    const bridge = await (options.startBridge ?? startBridge)({
       store,
       threadReader: reader,
       compatibility,
       groups,
-      sender: createOfficialDesktopOutboundSender(client, store),
+      sender,
       installationNonce: options.installationNonce,
       runDirectory: paths.runDirectory,
       warn: options.warn,
       onClose: () => {
-        appServer?.stop();
-        store.close();
+        unsubscribe?.();
+        return channel!.close().then(() => {
+          appServer?.stop();
+          store.close();
+        });
       },
     });
-    return bridge;
+    return { ...bridge, inboundRunner };
   } catch (error) {
+    unsubscribe?.();
+    await channel?.close();
     appServer?.stop();
     store.close();
     throw error;

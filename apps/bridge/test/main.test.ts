@@ -18,11 +18,12 @@ describe("startProductionBridge", () => {
   it("composes runtime paths, SQLite, App Server compatibility, groups, SDK sender, and IPC without network", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-production-"));
     directories.push(root);
-    const appServer = { stop: vi.fn() };
+    const appServer = { stop: vi.fn(), onNotification: vi.fn(() => () => undefined) };
     const createClient = vi.fn(() => ({ im: {}, cardkit: {} }));
     const bridge = await startProductionBridge({
       installationNonce: "0123456789abcdef0123456789abcdef",
       ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
       credentials: { appId: "app-id", appSecret: "app-secret" },
       paths: {
         applicationSupportDirectory: root,
@@ -36,6 +37,48 @@ describe("startProductionBridge", () => {
 
     await bridge.close();
     expect(createClient).toHaveBeenCalledWith({ appId: "app-id", appSecret: "app-secret" });
+    expect(appServer.stop).toHaveBeenCalledOnce();
+  });
+
+  it("wires admitted Channel messages, bot-leave freeze, App Server notifications, and close lifecycle without network", async () => {
+    // Break caught: production composing the desktop outbound half only, leaving Task 6 ingress and inbound streaming disconnected.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-production-inbound-"));
+    directories.push(root);
+    let messageHandler: ((message: { eventId: string; messageId: string; chatId: string; senderOpenId: string; text: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
+    let botLeaveHandler: ((event: { chatId: string }) => Promise<void>) | undefined;
+    const channel = { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
+    const unsubscribe = vi.fn();
+    const appServer = {
+      stop: vi.fn(),
+      onNotification: vi.fn(() => unsubscribe),
+      readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", name: null, preview: "", source: "vscode", status: { type: "idle" } } })),
+      listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
+      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
+      startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
+      interruptTurn: vi.fn(async () => ({})),
+    };
+    const createChannel = vi.fn((input: { handlers: { message(message: typeof messageHandler extends ((value: infer M) => unknown) ? M : never): Promise<void>; botLeave(event: typeof botLeaveHandler extends ((value: infer M) => unknown) ? M : never): Promise<void> } }) => {
+      messageHandler = input.handlers.message as never;
+      botLeaveHandler = input.handlers.botLeave as never;
+      return channel;
+    });
+    const bridgeClose = vi.fn(async () => undefined);
+    const bridge = await startProductionBridge({
+      installationNonce: "0123456789abcdef0123456789abcdef", ownerOpenId: "ou-owner", botOpenId: "ou-bot",
+      credentials: { appId: "app-id", appSecret: "app-secret" },
+      paths: { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: root },
+      startAppServer: async () => appServer as never, probeCompatibility: async () => ({ mode: "full" }), createClient: (() => ({ im: {}, cardkit: {} })) as never,
+      createChannel: createChannel as never,
+      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: {}, close: async () => { await bridgeClose(); await input.onClose?.(); } })) as never,
+    });
+
+    expect(channel.connect).toHaveBeenCalledOnce();
+    expect(appServer.onNotification).toHaveBeenCalledOnce();
+    await botLeaveHandler?.({ chatId: "oc-unknown" });
+    await bridge.close();
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(channel.close).toHaveBeenCalledOnce();
+    expect(bridgeClose).toHaveBeenCalledOnce();
     expect(appServer.stop).toHaveBeenCalledOnce();
   });
 });

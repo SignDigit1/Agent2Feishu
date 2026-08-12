@@ -1,6 +1,8 @@
 import type { InboundFeishuAttachment, InboundFeishuMessage } from "@codex-feishu/core/contracts";
 import type { AccessMode } from "@codex-feishu/core/contracts";
+import { redactForFeishu } from "@codex-feishu/core/redaction";
 import type { OutboundIntent, SyncStore } from "@codex-feishu/core/store";
+import { randomUUID } from "node:crypto";
 
 import type { DesktopOutboundSender, DesktopReplyStream } from "./orchestrator.js";
 
@@ -25,16 +27,17 @@ export interface InboundCodexFacade {
 
 type InboundStore = Pick<
   SyncStore,
-  | "claimInboundMessage"
+  | "bindInboundTurnAttempt"
+  | "claimOutboundIntentAttempt"
+  | "completeInboundQueueAttempt"
   | "completeOutboundIntent"
-  | "enqueueInput"
   | "findActiveThreadByChatId"
   | "findOutboundIntent"
   | "findPendingOutboundIntents"
   | "findProjectPolicy"
-  | "markOutboundIntentNeedsConfirmation"
-  | "recordOutboundIntent"
-  | "updatePendingOutboundIntentPayload"
+  | "markOutboundIntentAttemptNeedsConfirmation"
+  | "resetOutboundIntentAttempt"
+  | "updatePendingOutboundIntentAttemptPayload"
   | "appendAuditEvent"
 >;
 
@@ -51,24 +54,27 @@ export interface InboundRunnerOptions {
   compatibility: { mode: "full" | "outbound-only" };
   sender: Pick<DesktopOutboundSender, "createReplyStream">;
   notice?(notice: InboundRunnerNotice): void;
+  now?(): number;
 }
 
 export type InboundMessageResult =
   | { accepted: true; state: "started" | "queued"; threadId: string; turnId?: string }
-  | { accepted: false; reason: "duplicate" | "outbound_only" | "unmapped_or_inactive" | "needs_confirmation" };
+  | { accepted: false; reason: "duplicate" | "outbound_only" | "unmapped_or_inactive" | "needs_confirmation" | "missing_policy" | "missing_cwd" };
 
 export type StopResult =
   | { interrupted: true; turnId: string }
-  | { interrupted: false; reason: "not_bridge_owned" };
+  | { interrupted: false; reason: "not_bridge_owned" | "stale_turn" };
 
 interface TurnIntentPayload {
-  phase: "starting" | "running";
+  phase: "starting" | "stream_reserved" | "running" | "queued";
   messageId: string;
   threadId: string;
   chatId: string;
   projectKey: string;
   text: string;
   attachments: InboundFeishuAttachment[];
+  continuation: string;
+  clientUserMessageId: string;
   turnId?: string;
 }
 
@@ -76,6 +82,11 @@ interface ActiveFeishuTurn {
   intentKey: string;
   stream: DesktopReplyStream;
   threadId: string;
+}
+
+interface ProvisionalFeishuTurn extends ActiveFeishuTurn {
+  ownerToken: string;
+  payload: TurnIntentPayload;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -86,7 +97,7 @@ function turnIntentFrom(intent: OutboundIntent): TurnIntentPayload | null {
   if (intent.kind !== "feishu-turn" || !isRecord(intent.payload)) return null;
   const payload = intent.payload;
   if (
-    (payload.phase !== "starting" && payload.phase !== "running") ||
+    (payload.phase !== "starting" && payload.phase !== "stream_reserved" && payload.phase !== "running" && payload.phase !== "queued") ||
     typeof payload.messageId !== "string" ||
     typeof payload.threadId !== "string" ||
     typeof payload.chatId !== "string" ||
@@ -104,6 +115,8 @@ function turnIntentFrom(intent: OutboundIntent): TurnIntentPayload | null {
     projectKey: payload.projectKey,
     text: payload.text,
     attachments: payload.attachments as InboundFeishuAttachment[],
+    continuation: typeof payload.continuation === "string" ? payload.continuation : payload.text,
+    clientUserMessageId: typeof payload.clientUserMessageId === "string" ? payload.clientUserMessageId : `feishu:${payload.messageId}`,
     ...(typeof payload.turnId === "string" ? { turnId: payload.turnId } : {}),
   };
 }
@@ -113,16 +126,36 @@ function textInput(text: string): { type: "text"; text: string; text_elements: [
 }
 
 function attachmentDescriptor(attachment: InboundFeishuAttachment): string {
-  const parts = [attachment.name];
-  if (attachment.mimeType !== null) parts.push(attachment.mimeType);
+  const parts = [attachment.name || "file"];
+  if (attachment.mimeType !== null) parts.push(attachment.mimeType || "application/octet-stream");
   if (attachment.sizeBytes !== null) parts.push(`${attachment.sizeBytes} bytes`);
   return `附件（尚未下载）：${parts.join(" · ")}`;
 }
 
+function normalizedAttachment(attachment: InboundFeishuAttachment): InboundFeishuAttachment {
+  const normalize = (value: string): string => redactForFeishu(value.split(/[\r\n\u0000-\u001f]/u, 1)[0]!.trim()).slice(0, 180);
+  return {
+    ...attachment,
+    name: normalize(attachment.name) || "file",
+    mimeType: attachment.mimeType === null ? null : normalize(attachment.mimeType) || "application/octet-stream",
+  };
+}
+
 function inputFor(message: InboundFeishuMessage): Array<{ type: "text"; text: string; text_elements: [] }> {
   const input = [textInput(message.text)];
-  for (const attachment of message.attachments) input.push(textInput(attachmentDescriptor(attachment)));
+  for (const attachment of message.attachments.map(normalizedAttachment)) input.push(textInput(attachmentDescriptor(attachment)));
   return input;
+}
+
+/** The exact durable safe-point prompt; attachment-only messages stay non-empty. */
+function continuationFor(message: InboundFeishuMessage): string {
+  return [message.text.trim(), ...message.attachments.map(normalizedAttachment).map(attachmentDescriptor)].filter((part) => part.length > 0).join("\n\n");
+}
+
+function isDefiniteStartRejection(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  if (typeof error.status === "number" && error.status >= 400 && error.status < 500) return true;
+  return typeof error.code === "string" && /invalid|reject|denied|unsupported|not.?found/i.test(error.code);
 }
 
 function policyFor(accessMode: AccessMode, cwd: string): Pick<Parameters<InboundCodexFacade["startTurn"]>[0], "approvalPolicy" | "sandboxPolicy"> {
@@ -156,8 +189,11 @@ export class InboundRunner {
   readonly #compatibility: InboundRunnerOptions["compatibility"];
   readonly #sender: InboundRunnerOptions["sender"];
   readonly #notice: (notice: InboundRunnerNotice) => void;
+  readonly #now: () => number;
+  readonly #ownerToken = randomUUID();
   readonly #threadTails = new Map<string, Promise<unknown>>();
   readonly #activeTurns = new Map<string, ActiveFeishuTurn>();
+  readonly #provisionals = new Map<string, ProvisionalFeishuTurn>();
 
   constructor(options: InboundRunnerOptions) {
     this.#store = options.store;
@@ -165,6 +201,7 @@ export class InboundRunner {
     this.#compatibility = options.compatibility;
     this.#sender = options.sender;
     this.#notice = options.notice ?? (() => undefined);
+    this.#now = options.now ?? (() => Date.now());
     this.recover();
   }
 
@@ -173,8 +210,17 @@ export class InboundRunner {
     for (const intent of this.#store.findPendingOutboundIntents("feishu-turn")) {
       const payload = turnIntentFrom(intent);
       const lifecyclePayload = isRecord(intent.payload) ? intent.payload : null;
-      if (lifecyclePayload?.phase !== "starting" && lifecyclePayload?.phase !== "running") continue;
-      this.#store.markOutboundIntentNeedsConfirmation(intent.idempotencyKey);
+      if (lifecyclePayload?.phase !== "starting" && lifecyclePayload?.phase !== "stream_reserved" && lifecyclePayload?.phase !== "running") continue;
+      const claim = this.#store.claimOutboundIntentAttempt({
+        intent: { idempotencyKey: intent.idempotencyKey, kind: intent.kind, payload: intent.payload, createdAt: intent.createdAt },
+        ownerToken: this.#ownerToken,
+        now: this.#now(),
+        leaseExpiresAt: this.#now() + 30_000,
+      });
+      // A live runner owns the lease: never let a second constructor turn its
+      // active request into needs_confirmation.
+      if (!claim.acquired) continue;
+      this.#store.markOutboundIntentAttemptNeedsConfirmation(intent.idempotencyKey, this.#ownerToken);
       if (payload !== null) {
         this.#store.appendAuditEvent({
           kind: "feishu_inbound_needs_confirmation",
@@ -209,20 +255,18 @@ export class InboundRunner {
       this.#notice({ kind: "inbound_rejected", reason: "outbound_only", threadId: mapping.threadId, chatId: mapping.chatId });
       return { accepted: false, reason: "outbound_only" };
     }
-    const knownTurn = this.#store.findOutboundIntent(`feishu-turn:${message.messageId}`);
-    if (knownTurn?.state === "needs_confirmation") return { accepted: false, reason: "needs_confirmation" };
-    if (knownTurn !== null) return { accepted: false, reason: "duplicate" };
-    if (!this.#store.claimInboundMessage({ eventId: message.eventId, messageId: message.messageId })) {
-      return { accepted: false, reason: "duplicate" };
-    }
+    if (this.#store.findProjectPolicy(mapping.projectKey) === null) return { accepted: false, reason: "missing_policy" };
+    if (typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return { accepted: false, reason: "missing_cwd" };
     return this.#serialize(mapping.threadId, async () => this.#route(message));
   }
 
-  async stop(threadId: string): Promise<StopResult> {
+  async stop(threadId: string, expectedTurnId: string): Promise<StopResult> {
     const active = this.#activeTurns.get(threadId);
     if (active === undefined) return { interrupted: false, reason: "not_bridge_owned" };
-    await this.#codex.interruptTurn(threadId, this.#turnIdFor(active.intentKey));
-    return { interrupted: true, turnId: this.#turnIdFor(active.intentKey) };
+    const turnId = this.#turnIdFor(active.intentKey);
+    if (expectedTurnId !== turnId) return { interrupted: false, reason: "stale_turn" };
+    await this.#codex.interruptTurn(threadId, turnId);
+    return { interrupted: true, turnId };
   }
 
   async onNotification(notification: unknown): Promise<void> {
@@ -230,19 +274,37 @@ export class InboundRunner {
     const params = notification.params;
     if (notification.method === "item/agentMessage/delta") {
       if (typeof params.turnId !== "string" || typeof params.delta !== "string") return;
-      await this.#activeTurns.get(params.turnId)?.stream.append(params.delta);
+      const active = this.#activeForNotification(params.turnId, typeof params.threadId === "string" ? params.threadId : undefined);
+      await active?.stream.append(params.delta);
       return;
     }
-    if (notification.method !== "turn/completed" || !isRecord(params.turn) || typeof params.turn.id !== "string") return;
-    const origin = this.#store.findOutboundIntent(`feishu-origin:${params.turn.id}`);
+    const turn = params.turn;
+    if (notification.method !== "turn/completed" || !isRecord(turn) || typeof turn.id !== "string") return;
+    const threadId = typeof turn.threadId === "string" ? turn.threadId : typeof params.threadId === "string" ? params.threadId : undefined;
+    const active = this.#activeForNotification(turn.id, threadId);
+    const origin = this.#store.findOutboundIntent(`feishu-origin:${turn.id}`);
     if (origin === null || origin.kind !== "feishu-origin" || !isRecord(origin.payload) || typeof origin.payload.intentKey !== "string") return;
-    const active = this.#activeTurns.get(params.turn.id);
     if (active !== undefined) {
       await active.stream.finish();
-      this.#activeTurns.delete(params.turn.id);
+      this.#activeTurns.delete(turn.id);
       this.#activeTurns.delete(active.threadId);
     }
-    this.#store.completeOutboundIntent(origin.payload.intentKey, { terminal: "turn/completed", turnId: params.turn.id });
+    this.#store.completeOutboundIntent(origin.payload.intentKey, { terminal: "turn/completed", turnId: turn.id });
+  }
+
+  /**
+   * Codex can emit a notification before turn/start resolves. There is at
+   * most one provisional start per serialized thread; bind it before exposing
+   * the chunk so Hook origin de-duplication is already durable.
+   */
+  #activeForNotification(turnId: string, threadId?: string): ActiveFeishuTurn | undefined {
+    const known = this.#activeTurns.get(turnId);
+    if (known !== undefined) return known;
+    const candidate = threadId === undefined
+      ? (this.#provisionals.size === 1 ? [...this.#provisionals.keys()][0] : undefined)
+      : threadId;
+    if (candidate === undefined || !this.#bindProvisional(candidate, turnId)) return undefined;
+    return this.#activeTurns.get(turnId);
   }
 
   async #route(message: InboundFeishuMessage): Promise<InboundMessageResult> {
@@ -251,20 +313,10 @@ export class InboundRunner {
       this.#notice({ kind: "inbound_rejected", reason: "unmapped_or_inactive", chatId: message.chatId });
       return { accepted: false, reason: "unmapped_or_inactive" };
     }
-    const observed = await this.#codex.readThread(mapping.threadId);
-    if (observed.thread.id !== mapping.threadId) throw new Error("App Server returned a different thread");
-    if (observed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) {
-      this.#store.enqueueInput({
-        threadId: mapping.threadId,
-        messageId: message.messageId,
-        createdAt: message.createdAt,
-        text: message.text,
-        attachments: message.attachments,
-      });
-      return { accepted: true, state: "queued", threadId: mapping.threadId };
-    }
-
+    if (this.#store.findProjectPolicy(mapping.projectKey) === null) return { accepted: false, reason: "missing_policy" };
+    if (typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return { accepted: false, reason: "missing_cwd" };
     const intentKey = `feishu-turn:${message.messageId}`;
+    const attachments = message.attachments.map(normalizedAttachment);
     const intent: TurnIntentPayload = {
       phase: "starting",
       messageId: message.messageId,
@@ -272,55 +324,123 @@ export class InboundRunner {
       chatId: mapping.chatId,
       projectKey: mapping.projectKey,
       text: message.text,
-      attachments: message.attachments,
+      attachments,
+      continuation: continuationFor(message),
+      clientUserMessageId: `feishu:${message.messageId}`,
     };
-    const existing = this.#store.recordOutboundIntent({ idempotencyKey: intentKey, kind: "feishu-turn", payload: intent });
-    if (existing.state === "needs_confirmation") return { accepted: false, reason: "needs_confirmation" };
-    if (existing.state === "completed") return { accepted: false, reason: "duplicate" };
-
+    const claim = this.#store.claimOutboundIntentAttempt({
+      intent: { idempotencyKey: intentKey, kind: "feishu-turn", payload: intent, createdAt: message.createdAt },
+      ownerToken: this.#ownerToken,
+      now: this.#now(),
+      leaseExpiresAt: this.#now() + 30_000,
+    });
+    if (claim.intent.state === "needs_confirmation") return { accepted: false, reason: "needs_confirmation" };
+    if (!claim.acquired || !claim.isNew) return { accepted: false, reason: "duplicate" };
     try {
-      // The durable starting intent is now visible before this control-plane
-      // operation, so a crash can only require confirmation, never replay it.
+      const observed = await this.#codex.readThread(mapping.threadId);
+      if (observed.thread.id !== mapping.threadId) throw new Error("App Server returned a different thread");
+      if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
+      if (observed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) return this.#queueClaim(intentKey, intent, mapping, message);
+
       const resumed = await this.#codex.resumeThread({ threadId: mapping.threadId });
       if (resumed.thread.id !== mapping.threadId) throw new Error("App Server resumed a different thread");
+      if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
+      if (resumed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) return this.#queueClaim(intentKey, intent, mapping, message);
+
       const stream = await this.#sender.createReplyStream({
         chatId: mapping.chatId,
         turnId: `feishu:${message.messageId}`,
         sourceMessageId: message.messageId,
         idempotencyKey: `feishu-reply:${message.messageId}`,
       });
-      const policy = policyFor(this.#store.findProjectPolicy(mapping.projectKey)?.accessMode ?? "workspace-write", resumed.thread.cwd);
-      const started = await this.#codex.startTurn({
-        threadId: mapping.threadId,
-        clientUserMessageId: `feishu:${message.messageId}`,
-        input: inputFor(message),
-        cwd: resumed.thread.cwd,
-        ...policy,
-      });
-      if (typeof started.turn.id !== "string" || started.turn.id.length === 0) throw new Error("App Server turn/start returned no turn ID");
-      const running = { ...intent, phase: "running" as const, turnId: started.turn.id };
-      this.#store.updatePendingOutboundIntentPayload(intentKey, running);
-      this.#store.recordOutboundIntent({
-        idempotencyKey: `feishu-origin:${started.turn.id}`,
-        kind: "feishu-origin",
-        payload: { intentKey, threadId: mapping.threadId, messageId: message.messageId },
-      });
-      this.#store.completeOutboundIntent(`feishu-origin:${started.turn.id}`);
-      this.#activeTurns.set(started.turn.id, { intentKey, stream, threadId: mapping.threadId });
-      this.#activeTurns.set(mapping.threadId, { intentKey, stream, threadId: mapping.threadId });
-      return { accepted: true, state: "started", threadId: mapping.threadId, turnId: started.turn.id };
+      // Fence again after the last local I/O and before issuing the sole
+      // externally-effective operation.
+      if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
+      const policy = this.#store.findProjectPolicy(mapping.projectKey);
+      if (policy === null || typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
+      const reserved = { ...intent, phase: "stream_reserved" as const };
+      if (!this.#store.updatePendingOutboundIntentAttemptPayload(intentKey, this.#ownerToken, reserved)) return { accepted: false, reason: "duplicate" };
+      this.#provisionals.set(mapping.threadId, { intentKey, stream, threadId: mapping.threadId, ownerToken: this.#ownerToken, payload: reserved });
+      let startIssued = false;
+      try {
+        startIssued = true;
+        const started = await this.#codex.startTurn({
+          threadId: mapping.threadId,
+          clientUserMessageId: reserved.clientUserMessageId,
+          input: inputFor(message),
+          cwd: mapping.cwd,
+          ...policyFor(policy.accessMode, mapping.cwd),
+        });
+        if (typeof started.turn.id !== "string" || started.turn.id.length === 0) {
+          this.#store.resetOutboundIntentAttempt(intentKey, this.#ownerToken);
+          throw new Error("App Server turn/start returned no turn ID");
+        }
+        const bound = this.#bindProvisional(mapping.threadId, started.turn.id);
+        // A delta/completion may have bound and even completed the same
+        // provisional association while this RPC response was in flight.
+        if (!bound && this.#turnIdFor(intentKey) !== started.turn.id) throw new Error("Lost inbound turn reservation after turn/start");
+        return { accepted: true, state: "started", threadId: mapping.threadId, turnId: started.turn.id };
+      } catch (error) {
+        this.#provisionals.delete(mapping.threadId);
+        if (!startIssued || isDefiniteStartRejection(error)) {
+          this.#store.resetOutboundIntentAttempt(intentKey, this.#ownerToken);
+        } else {
+          this.#needsConfirmation(intentKey, mapping, intent);
+        }
+        throw error;
+      }
     } catch (error) {
-      this.#store.markOutboundIntentNeedsConfirmation(intentKey);
-      this.#store.appendAuditEvent({
-        kind: "feishu_inbound_needs_confirmation",
-        threadId: mapping.threadId,
-        chatId: mapping.chatId,
-        projectKey: mapping.projectKey,
-        details: { messageId: message.messageId, phase: "starting" },
-      });
-      this.#notice({ kind: "inbound_needs_confirmation", reason: "ambiguous_start", threadId: mapping.threadId, chatId: mapping.chatId });
+      // Read/resume/stream failures are definitely pre-start and release the
+      // reservation. The nested start block handles ambiguity itself.
+      this.#store.resetOutboundIntentAttempt(intentKey, this.#ownerToken);
       throw error;
     }
+  }
+
+  #sameActiveMapping(mapping: { threadId: string; chatId: string; projectKey: string; cwd?: string | null }): boolean {
+    const current = this.#store.findActiveThreadByChatId(mapping.chatId);
+    return current !== null && current.threadId === mapping.threadId && current.chatId === mapping.chatId && current.projectKey === mapping.projectKey && current.cwd === mapping.cwd;
+  }
+
+  #resetAndReject(intentKey: string, mapping: { threadId: string; chatId: string; projectKey: string }, reason: "unmapped_or_inactive"): InboundMessageResult {
+    this.#store.resetOutboundIntentAttempt(intentKey, this.#ownerToken);
+    this.#notice({ kind: "inbound_rejected", reason, threadId: mapping.threadId, chatId: mapping.chatId });
+    return { accepted: false, reason };
+  }
+
+  #queueClaim(intentKey: string, intent: TurnIntentPayload, mapping: { threadId: string }, message: InboundFeishuMessage): InboundMessageResult {
+    const queued = { ...intent, phase: "queued" as const };
+    const completed = this.#store.completeInboundQueueAttempt({
+      idempotencyKey: intentKey,
+      ownerToken: this.#ownerToken,
+      payload: queued,
+      input: { threadId: mapping.threadId, messageId: message.messageId, createdAt: message.createdAt, text: intent.continuation, attachments: intent.attachments },
+    });
+    return completed ? { accepted: true, state: "queued", threadId: mapping.threadId } : { accepted: false, reason: "duplicate" };
+  }
+
+  #bindProvisional(threadId: string, turnId: string): boolean {
+    const provisional = this.#provisionals.get(threadId);
+    if (provisional === undefined) return false;
+    const running = { ...provisional.payload, phase: "running" as const, turnId };
+    if (!this.#store.bindInboundTurnAttempt({
+      idempotencyKey: provisional.intentKey,
+      ownerToken: provisional.ownerToken,
+      payload: running,
+      turnId,
+      originPayload: { intentKey: provisional.intentKey, threadId, messageId: running.messageId },
+    })) return false;
+    this.#provisionals.delete(threadId);
+    const active = { intentKey: provisional.intentKey, stream: provisional.stream, threadId };
+    this.#activeTurns.set(turnId, active);
+    this.#activeTurns.set(threadId, active);
+    return true;
+  }
+
+  #needsConfirmation(intentKey: string, mapping: { threadId: string; chatId: string; projectKey: string }, intent: TurnIntentPayload): void {
+    if (!this.#store.markOutboundIntentAttemptNeedsConfirmation(intentKey, this.#ownerToken).marked) return;
+    this.#store.appendAuditEvent({ kind: "feishu_inbound_needs_confirmation", threadId: mapping.threadId, chatId: mapping.chatId, projectKey: mapping.projectKey, details: { messageId: intent.messageId, phase: "starting" } });
+    this.#notice({ kind: "inbound_needs_confirmation", reason: "ambiguous_start", threadId: mapping.threadId, chatId: mapping.chatId });
   }
 
   #turnIdFor(intentKey: string): string {

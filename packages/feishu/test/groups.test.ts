@@ -106,6 +106,7 @@ describe("FeishuGroups", () => {
       threadId: "thr-1",
       chatId: "oc-created",
       projectKey: "project-1",
+      cwd: "project-1",
       expectedName: "harness | 修复蓝牙",
       state: "active",
     });

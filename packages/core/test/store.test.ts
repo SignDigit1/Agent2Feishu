@@ -51,7 +51,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(7);
+    expect(raw.pragma("user_version", { simple: true })).toBe(8);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -554,6 +554,16 @@ describe("SyncStore", () => {
       projectKey: "p-1",
       details: { accessMode: "workspace-write" },
       createdAt: 20,
+    });
+  });
+
+  it("persists the trusted desktop cwd with the chat mapping", () => {
+    // Break caught: inbound routing trusting a mutable App Server resume cwd instead of the desktop mapping it is authorized for.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-cwd", chatId: "oc-cwd", projectKey: "p-cwd", cwd: "/trusted/project" });
+
+    expect(store.findActiveThreadByChatId("oc-cwd")).toEqual({
+      threadId: "thr-cwd", chatId: "oc-cwd", projectKey: "p-cwd", cwd: "/trusted/project",
     });
   });
 });

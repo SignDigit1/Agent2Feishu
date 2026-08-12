@@ -13,6 +13,7 @@ export interface ThreadChatBinding {
   threadId: string;
   chatId: string;
   projectKey: string;
+  cwd?: string | null;
   expectedName?: string | null;
   botIdentity?: string | null;
 }
@@ -25,6 +26,7 @@ export interface ThreadChatMapping {
   threadId: string;
   chatId: string;
   projectKey: string;
+  cwd?: string | null;
   expectedName: string | null;
   state: ThreadChatMappingState;
 }
@@ -69,11 +71,28 @@ export interface OutboundIntentAttemptConfirmation {
   marked: boolean;
 }
 
+export interface InboundQueueAttemptInput {
+  idempotencyKey: string;
+  ownerToken: string;
+  payload: unknown;
+  input: PendingInput;
+  completedAt?: number;
+}
+
+export interface InboundTurnAttemptBindingInput {
+  idempotencyKey: string;
+  ownerToken: string;
+  payload: unknown;
+  turnId: string;
+  originPayload: unknown;
+}
+
 export interface FinalizeChatCreationInput {
   idempotencyKey: string;
   expectedUuid: string;
   threadId: string;
   projectKey: string;
+  cwd: string;
   expectedName: string;
   chatId: string;
   completedAt?: number;
@@ -313,14 +332,15 @@ export class SyncStore {
   bindThreadChat(input: ThreadChatBinding): void {
     const bind = this.#db.transaction((binding: ThreadChatBinding) => {
       this.#db
-        .prepare<[string, string, number]>(`
-          INSERT INTO threads (thread_id, project_key, last_observed_at)
-          VALUES (?, ?, ?)
+        .prepare<[string, string, string | null, number]>(`
+          INSERT INTO threads (thread_id, project_key, cwd, last_observed_at)
+          VALUES (?, ?, ?, ?)
           ON CONFLICT(thread_id) DO UPDATE SET
             project_key = excluded.project_key,
+            cwd = COALESCE(excluded.cwd, threads.cwd),
             last_observed_at = excluded.last_observed_at
         `)
-        .run(binding.threadId, binding.projectKey, Date.now());
+        .run(binding.threadId, binding.projectKey, binding.cwd ?? null, Date.now());
 
       this.#db
         .prepare<[string, string, string | null, string | null]>(`
@@ -338,8 +358,8 @@ export class SyncStore {
 
   findActiveThreadByChatId(chatId: string): ActiveThreadChatMapping | null {
     const row = this.#db
-      .prepare<[string], { thread_id: string; chat_id: string; project_key: string }>(`
-        SELECT chats.thread_id, chats.chat_id, threads.project_key
+      .prepare<[string], { thread_id: string; chat_id: string; project_key: string; cwd: string | null }>(`
+        SELECT chats.thread_id, chats.chat_id, threads.project_key, threads.cwd
         FROM chats
         INNER JOIN threads ON threads.thread_id = chats.thread_id
         WHERE chats.chat_id = ? AND chats.state = 'active'
@@ -347,7 +367,7 @@ export class SyncStore {
       .get(chatId);
     return row === undefined
       ? null
-      : { threadId: row.thread_id, chatId: row.chat_id, projectKey: row.project_key };
+      : { threadId: row.thread_id, chatId: row.chat_id, projectKey: row.project_key, ...(row.cwd === null ? {} : { cwd: row.cwd }) };
   }
 
   findThreadChatMapping(threadId: string): ThreadChatMapping | null {
@@ -358,11 +378,12 @@ export class SyncStore {
           thread_id: string;
           chat_id: string;
           project_key: string;
+          cwd: string | null;
           expected_name: string | null;
           state: ThreadChatMappingState;
         }
       >(`
-        SELECT chats.thread_id, chats.chat_id, threads.project_key, chats.expected_name, chats.state
+        SELECT chats.thread_id, chats.chat_id, threads.project_key, threads.cwd, chats.expected_name, chats.state
         FROM chats
         INNER JOIN threads ON threads.thread_id = chats.thread_id
         WHERE chats.thread_id = ?
@@ -376,6 +397,7 @@ export class SyncStore {
           threadId: row.thread_id,
           chatId: row.chat_id,
           projectKey: row.project_key,
+          ...(row.cwd === null ? {} : { cwd: row.cwd }),
           expectedName: row.expected_name,
           state: row.state,
         };
@@ -389,11 +411,12 @@ export class SyncStore {
           thread_id: string;
           chat_id: string;
           project_key: string;
+          cwd: string | null;
           expected_name: string | null;
           state: ThreadChatMappingState;
         }
       >(`
-        SELECT chats.thread_id, chats.chat_id, threads.project_key, chats.expected_name, chats.state
+        SELECT chats.thread_id, chats.chat_id, threads.project_key, threads.cwd, chats.expected_name, chats.state
         FROM chats
         INNER JOIN threads ON threads.thread_id = chats.thread_id
         WHERE chats.chat_id = ?
@@ -407,6 +430,7 @@ export class SyncStore {
           threadId: row.thread_id,
           chatId: row.chat_id,
           projectKey: row.project_key,
+          ...(row.cwd === null ? {} : { cwd: row.cwd }),
           expectedName: row.expected_name,
           state: row.state,
         };
@@ -423,11 +447,12 @@ export class SyncStore {
           thread_id: string;
           chat_id: string;
           project_key: string;
+          cwd: string | null;
           expected_name: string | null;
           state: ThreadChatMappingState;
         }
       >(`
-        SELECT chats.thread_id, chats.chat_id, threads.project_key, chats.expected_name, chats.state
+        SELECT chats.thread_id, chats.chat_id, threads.project_key, threads.cwd, chats.expected_name, chats.state
         FROM chats
         INNER JOIN threads ON threads.thread_id = chats.thread_id
         WHERE chats.chat_id = ?
@@ -441,6 +466,7 @@ export class SyncStore {
           threadId: row.thread_id,
           chatId: row.chat_id,
           projectKey: row.project_key,
+          ...(row.cwd === null ? {} : { cwd: row.cwd }),
           expectedName: row.expected_name,
           state: row.state,
         };
@@ -829,6 +855,98 @@ export class SyncStore {
     return intent;
   }
 
+  /**
+   * Updates an unresolved intent only while the caller still owns its lease.
+   * This is deliberately boolean so callers cannot accidentally treat a lost
+   * ownership race as a successful state transition.
+   */
+  updatePendingOutboundIntentAttemptPayload(idempotencyKey: string, ownerToken: string, payload: unknown): boolean {
+    return (
+      this.#db
+        .prepare<[string, string, string]>(`
+          UPDATE outbound_intents
+          SET payload_json = ?
+          WHERE idempotency_key = ?
+            AND state = 'pending'
+            AND EXISTS (
+              SELECT 1 FROM outbound_intent_leases
+              WHERE outbound_intent_leases.idempotency_key = outbound_intents.idempotency_key
+                AND outbound_intent_leases.owner_token = ?
+            )
+        `)
+        .run(JSON.stringify(payload), idempotencyKey, ownerToken).changes === 1
+    );
+  }
+
+  /** Atomically persists a FIFO continuation and completes its inbound claim. */
+  completeInboundQueueAttempt(input: InboundQueueAttemptInput): boolean {
+    const complete = this.#db.transaction((value: InboundQueueAttemptInput) => {
+      const owned = this.#db
+        .prepare<[string, string], { idempotency_key: string }>(`
+          SELECT idempotency_key FROM outbound_intent_leases
+          WHERE idempotency_key = ? AND owner_token = ?
+        `)
+        .get(value.idempotencyKey, value.ownerToken);
+      if (owned === undefined) return false;
+      const updated = this.#db
+        .prepare<[string, string]>(`
+          UPDATE outbound_intents
+          SET payload_json = ?
+          WHERE idempotency_key = ? AND state = 'pending'
+        `)
+        .run(JSON.stringify(value.payload), value.idempotencyKey);
+      if (updated.changes !== 1) return false;
+      this.#queue.enqueue(value.input);
+      const completed = this.#db
+        .prepare<[string, number, string, string]>(`
+          UPDATE outbound_intents
+          SET state = 'completed', result_json = ?, completed_at = ?
+          WHERE idempotency_key = ? AND state = 'pending'
+            AND EXISTS (
+              SELECT 1 FROM outbound_intent_leases
+              WHERE outbound_intent_leases.idempotency_key = outbound_intents.idempotency_key
+                AND outbound_intent_leases.owner_token = ?
+            )
+        `)
+        .run(JSON.stringify({ queued: true }), value.completedAt ?? Date.now(), value.idempotencyKey, value.ownerToken);
+      if (completed.changes === 1) this.#db.prepare<[string]>("DELETE FROM outbound_intent_leases WHERE idempotency_key = ?").run(value.idempotencyKey);
+      return completed.changes === 1;
+    });
+    return complete.immediate(input);
+  }
+
+  /**
+   * Registers the exact returned turn and its Feishu origin in one SQLite
+   * transaction. Hooks can therefore classify the turn before any stream
+   * chunk is made visible.
+   */
+  bindInboundTurnAttempt(input: InboundTurnAttemptBindingInput): boolean {
+    const bind = this.#db.transaction((value: InboundTurnAttemptBindingInput) => {
+      const updated = this.#db
+        .prepare<[string, string, string]>(`
+          UPDATE outbound_intents
+          SET payload_json = ?
+          WHERE idempotency_key = ? AND state = 'pending'
+            AND EXISTS (
+              SELECT 1 FROM outbound_intent_leases
+              WHERE outbound_intent_leases.idempotency_key = outbound_intents.idempotency_key
+                AND outbound_intent_leases.owner_token = ?
+            )
+        `)
+        .run(JSON.stringify(value.payload), value.idempotencyKey, value.ownerToken);
+      if (updated.changes !== 1) return false;
+      this.#db
+        .prepare<[string, string, number]>(`
+          INSERT INTO outbound_intents (idempotency_key, kind, payload_json, state, created_at)
+          VALUES (?, 'feishu-origin', ?, 'completed', ?)
+          ON CONFLICT(idempotency_key) DO NOTHING
+        `)
+        .run(`feishu-origin:${value.turnId}`, JSON.stringify(value.originPayload), Date.now());
+      return true;
+    });
+    return bind.immediate(input);
+  }
+
   claimOutboundIntentAttempt(input: OutboundIntentAttemptClaimInput): OutboundIntentAttemptClaim {
     const claim = this.#db.transaction((claimInput: OutboundIntentAttemptClaimInput) => {
       let intent = this.findOutboundIntent(claimInput.intent.idempotencyKey);
@@ -983,6 +1101,7 @@ export class SyncStore {
         threadId: finalizeInput.threadId,
         chatId: finalizeInput.chatId,
         projectKey: finalizeInput.projectKey,
+        cwd: finalizeInput.cwd,
         expectedName: finalizeInput.expectedName,
       });
       const completed = this.findOutboundIntent(intent.idempotencyKey);
