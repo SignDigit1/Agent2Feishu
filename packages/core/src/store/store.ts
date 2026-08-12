@@ -38,6 +38,25 @@ export interface OutboundIntentInput {
   createdAt?: number;
 }
 
+export interface ApprovalIntentInput {
+  /** Fixed opaque SHA-256 request identity; never raw generation/request concatenation. */
+  requestRef: string;
+  /** Exact opaque SHA-256 identity for one App Server approval generation. */
+  approvalGenerationRef: string;
+  payload: unknown;
+  createdAt?: number;
+}
+
+export interface ApprovalIntentRecordResult {
+  intent: OutboundIntent;
+  inserted: boolean;
+}
+
+export interface ApprovalIntentCompletionResult {
+  intent: OutboundIntent;
+  completed: boolean;
+}
+
 export interface OutboundIntent {
   idempotencyKey: string;
   kind: string;
@@ -319,6 +338,12 @@ function outboundIntentFromRow(row: OutboundIntentRow): OutboundIntent {
     createdAt: row.created_at,
     completedAt: row.completed_at,
   };
+}
+
+function assertApprovalReference(label: string, value: string, prefix: string): void {
+  if (!new RegExp(`^${prefix}[a-f0-9]{64}$`, "u").test(value)) {
+    throw new TypeError(`${label} must be an opaque SHA-256 reference`);
+  }
 }
 
 function chatRenameOperationFromRow(row: ChatRenameOperationRow): ChatRenameOperation {
@@ -869,6 +894,35 @@ export class SyncStore {
     return outboundIntentFromRow(create(input));
   }
 
+  recordApprovalIntent(input: ApprovalIntentInput): ApprovalIntentRecordResult {
+    assertApprovalReference("requestRef", input.requestRef, "approval-request:");
+    assertApprovalReference("approvalGenerationRef", input.approvalGenerationRef, "approval-generation:");
+    const record = this.#db.transaction((value: ApprovalIntentInput) => {
+      const existingMetadata = this.#db.prepare<[string], { kind: string; approval_generation_ref: string | null }>(`
+        SELECT kind, approval_generation_ref
+        FROM outbound_intents
+        WHERE idempotency_key = ?
+      `).get(value.requestRef);
+      if (existingMetadata !== undefined) {
+        if (existingMetadata.kind !== "feishu-approval" || existingMetadata.approval_generation_ref !== value.approvalGenerationRef) {
+          throw new Error("Approval request reference belongs to a different generation or intent kind");
+        }
+        const existing = this.findApprovalIntent(value.requestRef, value.approvalGenerationRef);
+        if (existing === null) throw new Error("Failed to read persisted approval intent");
+        return { intent: existing, inserted: false };
+      }
+      this.#db.prepare<[string, string, number, string]>(`
+        INSERT INTO outbound_intents (
+          idempotency_key, kind, payload_json, state, created_at, approval_generation_ref
+        ) VALUES (?, 'feishu-approval', ?, 'pending', ?, ?)
+      `).run(value.requestRef, JSON.stringify(value.payload), value.createdAt ?? Date.now(), value.approvalGenerationRef);
+      const inserted = this.findApprovalIntent(value.requestRef, value.approvalGenerationRef);
+      if (inserted === null) throw new Error("Failed to persist approval intent");
+      return { intent: inserted, inserted: true };
+    });
+    return record.immediate(input);
+  }
+
   findOutboundIntent(idempotencyKey: string): OutboundIntent | null {
     const row = this.#db
       .prepare<[string], OutboundIntentRow>(`
@@ -878,6 +932,79 @@ export class SyncStore {
       `)
       .get(idempotencyKey);
     return row === undefined ? null : outboundIntentFromRow(row);
+  }
+
+  findApprovalIntent(requestRef: string, approvalGenerationRef: string): OutboundIntent | null {
+    const row = this.#db.prepare<[string, string], OutboundIntentRow>(`
+      SELECT idempotency_key, kind, payload_json, state, result_json, created_at, completed_at
+      FROM outbound_intents
+      WHERE idempotency_key = ? AND kind = 'feishu-approval' AND approval_generation_ref = ?
+    `).get(requestRef, approvalGenerationRef);
+    return row === undefined ? null : outboundIntentFromRow(row);
+  }
+
+  findPendingApprovalIntents(approvalGenerationRef: string): OutboundIntent[] {
+    return this.#db.prepare<[string], OutboundIntentRow>(`
+      SELECT idempotency_key, kind, payload_json, state, result_json, created_at, completed_at
+      FROM outbound_intents
+      WHERE kind = 'feishu-approval' AND approval_generation_ref = ? AND state = 'pending'
+      ORDER BY created_at ASC, idempotency_key COLLATE BINARY ASC
+    `).all(approvalGenerationRef).map(outboundIntentFromRow);
+  }
+
+  markPendingApprovalGenerationNeedsConfirmation(approvalGenerationRef: string): number {
+    const mark = this.#db.transaction((generationRef: string) => {
+      this.#db.prepare<[string]>(`
+        DELETE FROM outbound_intent_leases
+        WHERE idempotency_key IN (
+          SELECT idempotency_key FROM outbound_intents
+          WHERE kind = 'feishu-approval' AND approval_generation_ref = ? AND state = 'pending'
+        )
+      `).run(generationRef);
+      return this.#db.prepare<[string]>(`
+        UPDATE outbound_intents
+        SET state = 'needs_confirmation'
+        WHERE kind = 'feishu-approval' AND approval_generation_ref = ? AND state = 'pending'
+      `).run(generationRef).changes;
+    });
+    return mark.immediate(approvalGenerationRef);
+  }
+
+  markApprovalIntentNeedsConfirmation(requestRef: string, approvalGenerationRef: string): OutboundIntent {
+    const mark = this.#db.transaction(() => {
+      const changed = this.#db.prepare<[string, string]>(`
+        UPDATE outbound_intents
+        SET state = 'needs_confirmation'
+        WHERE idempotency_key = ? AND kind = 'feishu-approval'
+          AND approval_generation_ref = ? AND state = 'pending'
+      `).run(requestRef, approvalGenerationRef).changes;
+      if (changed === 1) this.#db.prepare<[string]>("DELETE FROM outbound_intent_leases WHERE idempotency_key = ?").run(requestRef);
+      return this.findApprovalIntent(requestRef, approvalGenerationRef);
+    });
+    const intent = mark.immediate();
+    if (intent === null) throw new Error(`Unknown approval intent: ${requestRef}`);
+    return intent;
+  }
+
+  completeApprovalIntent(
+    requestRef: string,
+    approvalGenerationRef: string,
+    result: unknown = null,
+    completedAt = Date.now(),
+  ): ApprovalIntentCompletionResult {
+    const complete = this.#db.transaction(() => {
+      const changed = this.#db.prepare<[string, number, string, string]>(`
+        UPDATE outbound_intents
+        SET state = 'completed', result_json = ?, completed_at = ?
+        WHERE idempotency_key = ? AND kind = 'feishu-approval'
+          AND approval_generation_ref = ? AND state = 'pending'
+      `).run(JSON.stringify(result), completedAt, requestRef, approvalGenerationRef).changes;
+      if (changed === 1) this.#db.prepare<[string]>("DELETE FROM outbound_intent_leases WHERE idempotency_key = ?").run(requestRef);
+      return { intent: this.findApprovalIntent(requestRef, approvalGenerationRef), completed: changed === 1 };
+    });
+    const completed = complete.immediate();
+    if (completed.intent === null) throw new Error(`Unknown approval intent: ${requestRef}`);
+    return { intent: completed.intent, completed: completed.completed };
   }
 
   /** Returns only unresolved intents so callers can conservatively recover external operations after a restart. */

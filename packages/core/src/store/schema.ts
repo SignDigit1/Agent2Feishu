@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
+
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -243,11 +245,46 @@ const SCHEMA_V12 = `
   );
 `;
 
+const SCHEMA_V13 = `
+  ALTER TABLE outbound_intents ADD COLUMN approval_generation_ref TEXT COLLATE BINARY;
+
+  UPDATE outbound_intents
+  SET state = 'needs_confirmation'
+  WHERE kind = 'feishu-approval' AND state = 'pending';
+
+  CREATE INDEX outbound_intents_pending_approval_generation
+  ON outbound_intents(approval_generation_ref, state)
+  WHERE kind = 'feishu-approval';
+`;
+
 function hasTable(db: Database.Database, name: string): boolean {
   return (
     db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
     undefined
   );
+}
+
+function rewriteLegacyApprovalKeys(db: Database.Database): void {
+  const rows = db.prepare<[], { id: number; idempotency_key: string }>(`
+    SELECT id, idempotency_key FROM outbound_intents
+    WHERE kind = 'feishu-approval' ORDER BY id ASC
+  `).all();
+  const collision = db.prepare<[string, number], { found: number }>(`
+    SELECT 1 AS found FROM outbound_intents WHERE idempotency_key = ? AND id <> ?
+  `);
+  const update = db.prepare<[string, number]>("UPDATE outbound_intents SET idempotency_key = ? WHERE id = ?");
+  for (const row of rows) {
+    let salt = 0;
+    let candidate: string;
+    do {
+      const digest = createHash("sha256")
+        .update(JSON.stringify(["legacy-feishu-approval-intent-v1", row.id, row.idempotency_key, salt]))
+        .digest("hex");
+      candidate = `feishu-approval:legacy:${digest}`;
+      salt += 1;
+    } while (collision.get(candidate, row.id) !== undefined);
+    update.run(candidate, row.id);
+  }
 }
 
 export function migrateSchema(db: Database.Database): void {
@@ -326,6 +363,34 @@ export function migrateSchema(db: Database.Database): void {
     db.transaction(() => {
       if (hasTable(db, "approval_rules")) db.exec(SCHEMA_V12);
       db.pragma("user_version = 12");
+    })();
+  }
+  if (version < 13) {
+    db.transaction(() => {
+      if (hasTable(db, "outbound_intents")) {
+        // Legacy keys concatenated a raw generation and typed request id. They
+        // cannot be parsed unambiguously, so fail closed and erase that raw
+        // identity instead of attempting a lossy backfill.
+        if (hasTable(db, "outbound_intent_leases")) {
+          db.exec(`
+            DELETE FROM outbound_intent_leases
+            WHERE idempotency_key IN (
+              SELECT idempotency_key FROM outbound_intents WHERE kind = 'feishu-approval'
+            );
+          `);
+        }
+        if (hasTable(db, "inbound_message_aliases")) {
+          db.exec(`
+            DELETE FROM inbound_message_aliases
+            WHERE idempotency_key IN (
+              SELECT idempotency_key FROM outbound_intents WHERE kind = 'feishu-approval'
+            );
+          `);
+        }
+        db.exec(SCHEMA_V13);
+        rewriteLegacyApprovalKeys(db);
+      }
+      db.pragma("user_version = 13");
     })();
   }
 }

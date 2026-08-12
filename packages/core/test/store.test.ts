@@ -51,7 +51,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(12);
+    expect(raw.pragma("user_version", { simple: true })).toBe(13);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -62,6 +62,101 @@ describe("SyncStore", () => {
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'project_mode_challenges'").get(),
     ).toEqual({ name: "project_mode_challenges" });
     raw.close();
+  });
+
+  it("migrates legacy approval intents without retaining raw generation keys", () => {
+    // Break caught: schema v12 approval rows retaining delimiter-ambiguous raw
+    // generations or remaining eligible for automatic recovery after upgrade.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-schema-v12-approval-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const legacy = new Database(path);
+    legacy.exec(`
+      CREATE TABLE pending_inputs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL,
+        message_id TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        attachments_json TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending',
+        claimed_at INTEGER
+      );
+      CREATE TABLE outbound_intents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'needs_confirmation')),
+        result_json TEXT,
+        created_at INTEGER NOT NULL,
+        completed_at INTEGER
+      );
+      INSERT INTO outbound_intents (idempotency_key, kind, payload_json, state, created_at)
+      VALUES
+        ('feishu-approval:raw-generation:string:req', 'feishu-approval', '{}', 'pending', 1),
+        ('feishu-approval:legacy:0000000000000001', 'send-message', '{}', 'pending', 2),
+        ('ordinary-pending', 'send-message', '{}', 'pending', 3);
+    `);
+    legacy.pragma("user_version = 12");
+    legacy.close();
+
+    const migrated = openStore(path);
+    migrated.close();
+    openStores.splice(openStores.indexOf(migrated), 1);
+
+    const raw = new Database(path, { readonly: true });
+    const approval = raw.prepare(`
+      SELECT idempotency_key, approval_generation_ref, state
+      FROM outbound_intents WHERE kind = 'feishu-approval'
+    `).get() as { idempotency_key: string; approval_generation_ref: string | null; state: string };
+    expect(approval.idempotency_key).not.toContain("raw-generation");
+    expect(approval.approval_generation_ref).toBeNull();
+    expect(approval.state).toBe("needs_confirmation");
+    expect(raw.prepare("SELECT kind FROM outbound_intents WHERE idempotency_key = 'feishu-approval:legacy:0000000000000001'").get()).toEqual({ kind: "send-message" });
+    expect(raw.prepare("SELECT state FROM outbound_intents WHERE idempotency_key = 'ordinary-pending'").get()).toEqual({ state: "pending" });
+    raw.close();
+  });
+
+  it("queries and transitions pending approval intents by exact generation reference", () => {
+    // Break caught: prefix matching generation `g` also selecting `g:child`,
+    // or a close/recovery scan modifying another live manager's intent.
+    const store = openStore();
+    const parentRef = `approval-generation:${"1".repeat(64)}`;
+    const childRef = `approval-generation:${"2".repeat(64)}`;
+    const parentRequest = `approval-request:${"a".repeat(64)}`;
+    const childRequest = `approval-request:${"b".repeat(64)}`;
+    expect(store.recordApprovalIntent({ requestRef: parentRequest, approvalGenerationRef: parentRef, payload: { requestRef: parentRequest }, createdAt: 1 }).inserted).toBe(true);
+    expect(store.recordApprovalIntent({ requestRef: childRequest, approvalGenerationRef: childRef, payload: { requestRef: childRequest }, createdAt: 2 }).inserted).toBe(true);
+    expect(store.recordApprovalIntent({ requestRef: childRequest, approvalGenerationRef: childRef, payload: { requestRef: childRequest }, createdAt: 2 }).inserted).toBe(false);
+
+    expect(store.findPendingApprovalIntents(parentRef).map((intent) => intent.idempotencyKey)).toEqual([parentRequest]);
+    expect(store.markPendingApprovalGenerationNeedsConfirmation(parentRef)).toBe(1);
+    expect(store.findApprovalIntent(parentRequest, parentRef)?.state).toBe("needs_confirmation");
+    expect(store.findApprovalIntent(childRequest, childRef)?.state).toBe("pending");
+    expect(store.findApprovalIntent(childRequest, parentRef)).toBeNull();
+    expect(store.completeApprovalIntent(childRequest, childRef, { decision: "accept" }, 3).completed).toBe(true);
+    expect(store.completeApprovalIntent(childRequest, childRef, { decision: "accept" }, 4).completed).toBe(false);
+  });
+
+  it("leaves an approval request lease untouched when its generation does not match", () => {
+    // Break caught: exact-row UPDATE missing while a request-only cleanup
+    // still deleted another generation's lease before throwing.
+    const store = openStore();
+    const requestRef = `approval-request:${"c".repeat(64)}`;
+    const generationRef = `approval-generation:${"3".repeat(64)}`;
+    const wrongGenerationRef = `approval-generation:${"4".repeat(64)}`;
+    store.recordApprovalIntent({ requestRef, approvalGenerationRef: generationRef, payload: {}, createdAt: 1 });
+    expect(store.claimOutboundIntentAttempt({
+      intent: { idempotencyKey: requestRef, kind: "feishu-approval", payload: {} },
+      ownerToken: "lease-owner", now: 1, leaseExpiresAt: 100,
+    }).acquired).toBe(true);
+
+    expect(() => store.markApprovalIntentNeedsConfirmation(requestRef, wrongGenerationRef)).toThrow(/Unknown approval intent/u);
+    expect(store.renewOutboundIntentAttempt(requestRef, "lease-owner", 101)).toBe(true);
+    expect(() => store.completeApprovalIntent(requestRef, wrongGenerationRef, {}, 2)).toThrow(/Unknown approval intent/u);
+    expect(store.renewOutboundIntentAttempt(requestRef, "lease-owner", 102)).toBe(true);
+    expect(store.findApprovalIntent(requestRef, generationRef)?.state).toBe("pending");
   });
 
   it("claims an inbound event or message only once", () => {

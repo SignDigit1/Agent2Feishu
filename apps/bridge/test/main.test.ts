@@ -7,6 +7,7 @@ import { SyncStore } from "@codex-feishu/core/store";
 import { sendHookWithin } from "../../hook-client/src/main.js";
 
 import { InboundRunner } from "../src/inbound-runner.js";
+import { approvalGenerationRef } from "../src/approvals.js";
 import { startBridge, startProductionBridge } from "../src/main.js";
 
 const directories: string[] = [];
@@ -145,8 +146,11 @@ describe("startProductionBridge", () => {
     await second.close();
 
     const inspect = SyncStore.open(databasePath);
-    expect(inspect.findOutboundIntent("feishu-approval:production-generation-old:string:reused-id")?.state).toBe("needs_confirmation");
-    expect(inspect.findOutboundIntent("feishu-approval:production-generation-new:string:reused-id")?.state).toBe("completed");
+    const oldIntent = inspect.findApprovalIntent(staleAction?.requestId as string, approvalGenerationRef("production-generation-old"));
+    const newIntent = inspect.findApprovalIntent(currentAction?.requestId as string, approvalGenerationRef("production-generation-new"));
+    expect(oldIntent?.state).toBe("needs_confirmation");
+    expect(newIntent?.state).toBe("completed");
+    expect(JSON.stringify([oldIntent, newIntent])).not.toContain("production-generation-");
     inspect.close();
   });
 

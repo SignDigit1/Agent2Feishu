@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { realpath as filesystemRealpath } from "node:fs/promises";
 import { posix, win32 } from "node:path";
 
 import { JsonRpcWriteAmbiguousError } from "@codex-feishu/codex/json-rpc-client";
@@ -43,7 +44,7 @@ export function requireSecondConfirmation(current: AccessMode, target: AccessMod
   return current !== "full-access" && target === "full-access";
 }
 
-type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordOutboundIntent" | "findOutboundIntent" | "completeOutboundIntent" | "findPendingOutboundIntents" | "markOutboundIntentNeedsConfirmation" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "saveApprovalRule" | "findApprovalRule">;
+type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "saveApprovalRule" | "findApprovalRule">;
 type RequestId = string | number;
 type ApprovalResponse = Record<string, unknown>;
 
@@ -63,6 +64,10 @@ export interface ApprovalManagerOptions {
   sendCard: ApprovalCardSender["sendApprovalCard"];
   /** Opaque identity for one Codex App Server process/connection. */
   approvalConnectionId?: string;
+  /** Explicit authority to fail-close one known disconnected generation. */
+  recoverApprovalConnectionId?: string;
+  /** Filesystem canonicalization boundary; injectable for deterministic tests. */
+  realpath?: ApprovalCwdRealpath;
   now?: () => number;
   randomId?: () => string;
   approvalTtlMs?: number;
@@ -71,7 +76,7 @@ export interface ApprovalManagerOptions {
 export type ApprovalActionResult = { accepted: true } | { accepted: false; reason: "malformed" | "not_owner" | "unmapped_chat" | "mismatch" | "expired" | "unresolved" | "unsupported" };
 
 interface PendingApproval {
-  approvalConnectionId: string;
+  approvalGenerationRef: string;
   requestId: RequestId;
   requestIdKey: string;
   requestRef: string;
@@ -88,20 +93,31 @@ interface PendingApproval {
   requestedPermissions: Record<string, unknown> | null;
   operation: ExactOperation | null;
   expiresAt: number;
-  state: "pending" | "resolving" | "resolved" | "responded_needs_repair" | "expired" | "needs_confirmation";
+  state: "preparing" | "pending" | "validating" | "resolving" | "resolved" | "responded_needs_repair" | "expired" | "needs_confirmation";
 }
 
 interface ExactOperation {
   command: string[];
   /** Only held in short-lived memory; persistence receives its SHA-256 digest. */
-  cwd: string;
+  cwd: TrustedCanonicalCwd;
+  cwdSource: { kind: "request"; value: string } | { kind: "mapping" };
 }
+
+export interface TrustedCanonicalCwd {
+  readonly path: string;
+}
+
+export type ApprovalCwdRealpath = (cwd: string) => Promise<string>;
+
+const trustedCanonicalCwds = new WeakSet<TrustedCanonicalCwd>();
 
 type ResponseFinalization =
   | { state: "responded" }
   | { state: "retryable" | "ambiguous"; error: unknown };
 
 interface PersistedPendingApproval {
+  approvalGenerationRef: string;
+  requestRef: string;
   requestId: RequestId;
   requestIdKey: string;
   nonce: string;
@@ -110,7 +126,7 @@ interface PersistedPendingApproval {
   projectRef: string;
   threadId: string;
   turnId: string;
-  kind: Exclude<ApprovalCardKind, "permissions">;
+  kind: ApprovalCardKind;
   method: string;
   availableDecisions: string[];
   expiresAt: number;
@@ -146,8 +162,20 @@ function requestIdKey(value: RequestId): string {
   return `${typeof value}:${value}`;
 }
 
-function approvalRequestRef(approvalConnectionId: string, typedRequestId: string): string {
-  return `approval:${createHash("sha256").update(JSON.stringify([approvalConnectionId, typedRequestId])).digest("hex")}`;
+function validatedApprovalGeneration(value: string): string {
+  if (!/^[\x21-\x7e]{1,256}$/u.test(value)) {
+    throw new TypeError("approvalConnectionId must be 1-256 visible ASCII characters");
+  }
+  return value;
+}
+
+export function approvalGenerationRef(approvalConnectionId: string): string {
+  const generation = validatedApprovalGeneration(approvalConnectionId);
+  return `approval-generation:${createHash("sha256").update(JSON.stringify(["codex-app-server-approval-generation-v1", generation])).digest("hex")}`;
+}
+
+function approvalRequestRef(generationRef: string, typedRequestId: string): string {
+  return `approval-request:${createHash("sha256").update(JSON.stringify(["codex-app-server-approval-request-v1", generationRef, typedRequestId])).digest("hex")}`;
 }
 
 function projectRef(projectKey: string): string {
@@ -181,21 +209,47 @@ function canonicalAbsoluteCwd(value: unknown): string | null {
   return posix.normalize(value);
 }
 
-function normalizedCwdFingerprint(cwd: string): string {
-  // Never resolve relative paths against the bridge process or synthesize an
-  // identity for unknown cwd. Exact rules require an explicit canonical root.
-  const canonical = canonicalAbsoluteCwd(cwd);
-  if (canonical === null) throw new TypeError("Exact approval rules require an absolute cwd");
-  return createHash("sha256").update(canonical).digest("hex");
+function canonicalRealpathResult(value: unknown): string | null {
+  const canonical = canonicalAbsoluteCwd(value);
+  if (canonical === null || typeof value !== "string") return null;
+  const spelling = process.platform === "win32" ? value.replace(/\\/gu, "/") : value;
+  return canonical === spelling ? canonical : null;
+}
+
+/**
+ * Resolves one request/mapping cwd at the filesystem boundary. Failures and
+ * non-native/non-canonical resolver results deliberately disable local rules.
+ */
+export async function resolveTrustedCanonicalCwd(
+  value: unknown,
+  realpath: ApprovalCwdRealpath = filesystemRealpath,
+): Promise<TrustedCanonicalCwd | null> {
+  if (canonicalAbsoluteCwd(value) === null || typeof value !== "string") return null;
+  try {
+    const canonical = canonicalRealpathResult(await realpath(value));
+    if (canonical === null) return null;
+    const trusted = Object.freeze({ path: canonical });
+    trustedCanonicalCwds.add(trusted);
+    return trusted;
+  } catch {
+    return null;
+  }
+}
+
+function normalizedCwdFingerprint(cwd: TrustedCanonicalCwd): string {
+  if (!trustedCanonicalCwds.has(cwd)) {
+    throw new TypeError("Exact approval rules require a trusted canonical cwd");
+  }
+  return createHash("sha256").update(cwd.path).digest("hex");
 }
 
 /** Exact, scope-bound fallback-rule key; never use it as an App Server decision. */
-export function normalizedOperationFingerprint(input: { projectKey: string; scope: "project" | "session"; cwd: string; command: readonly string[]; method?: string }): string {
-  const canonical = JSON.stringify({ project: projectRef(input.projectKey), scope: input.scope, method: input.method ?? "command", cwd: `cwd:${normalizedCwdFingerprint(input.cwd)}`, command: input.command.map(tokenFingerprint) });
+export function normalizedOperationFingerprint(input: { projectKey: string; scope: "project" | "session"; cwd: TrustedCanonicalCwd; command: readonly string[]; method?: string }): string {
+  const canonical = JSON.stringify({ identity: "filesystem-realpath-v1", project: projectRef(input.projectKey), scope: input.scope, method: input.method ?? "command", cwd: `cwd:${normalizedCwdFingerprint(input.cwd)}`, command: input.command.map(tokenFingerprint) });
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-export function matchesOperationFingerprint(stored: string, input: { projectKey: string; scope: "project" | "session"; cwd: string; command: readonly string[]; method?: string }): boolean {
+export function matchesOperationFingerprint(stored: string, input: { projectKey: string; scope: "project" | "session"; cwd: TrustedCanonicalCwd; command: readonly string[]; method?: string }): boolean {
   return stored === normalizedOperationFingerprint(input);
 }
 
@@ -291,7 +345,15 @@ function grantedPermissions(requested: Record<string, unknown> | null): Record<s
   return requested === null ? {} : Object.fromEntries(Object.entries(requested).filter(([, value]) => value !== null));
 }
 
-function operationFor(method: string, params: Record<string, unknown>, mappedCwd: string | null): ExactOperation | null {
+async function operationFor(
+  method: string,
+  params: Record<string, unknown>,
+  mappedCwd: string | null,
+  realpath: ApprovalCwdRealpath,
+): Promise<ExactOperation | null> {
+  // A cwd belonging to a container/remote execution environment is not a
+  // bridge-host filesystem identity and cannot authorize a host-local rule.
+  if (method === "item/commandExecution/requestApproval" && params.environmentId != null) return null;
   const command = method === "item/commandExecution/requestApproval" && typeof params.command === "string" && params.command.length > 0
     ? [params.command]
     : method === "execCommandApproval" && Array.isArray(params.command) && params.command.every((entry) => typeof entry === "string")
@@ -301,9 +363,23 @@ function operationFor(method: string, params: Record<string, unknown>, mappedCwd
   // Optional/null generated cwd may use the exact active mapping persisted for
   // this request thread. A present but invalid cwd is untrusted and must not be
   // silently replaced by the mapping.
-  const candidate = params.cwd === undefined || params.cwd === null ? mappedCwd : params.cwd;
-  const cwd = canonicalAbsoluteCwd(candidate);
-  return cwd === null ? null : { command, cwd };
+  let candidate: unknown;
+  let cwdSource: ExactOperation["cwdSource"];
+  if (params.cwd === undefined || params.cwd === null) {
+    candidate = mappedCwd;
+    cwdSource = { kind: "mapping" };
+  } else {
+    if (typeof params.cwd !== "string") return null;
+    candidate = params.cwd;
+    cwdSource = { kind: "request", value: params.cwd };
+  }
+  const cwd = await resolveTrustedCanonicalCwd(candidate, realpath);
+  if (cwd === null) return null;
+  return {
+    command,
+    cwd,
+    cwdSource,
+  };
 }
 
 function exactRuleFingerprint(pending: PendingApproval): string | null {
@@ -324,7 +400,8 @@ export class ApprovalManager {
   readonly #ownerOpenId: string;
   readonly #codex: ApprovalCodexFacade;
   readonly #sendCard: ApprovalCardSender["sendApprovalCard"];
-  readonly #approvalConnectionId: string;
+  readonly #approvalGenerationRef: string;
+  readonly #realpath: ApprovalCwdRealpath;
   readonly #now: () => number;
   readonly #randomId: () => string;
   readonly #approvalTtlMs: number;
@@ -337,12 +414,14 @@ export class ApprovalManager {
     this.#ownerOpenId = options.ownerOpenId;
     this.#codex = options.codex;
     this.#sendCard = options.sendCard;
-    this.#approvalConnectionId = options.approvalConnectionId ?? randomUUID();
-    if (this.#approvalConnectionId.length === 0) throw new TypeError("approvalConnectionId must be non-empty");
+    this.#approvalGenerationRef = approvalGenerationRef(options.approvalConnectionId ?? randomUUID());
+    this.#realpath = options.realpath ?? filesystemRealpath;
     this.#now = options.now ?? Date.now;
     this.#randomId = options.randomId ?? randomUUID;
     this.#approvalTtlMs = options.approvalTtlMs ?? 60_000;
-    this.#recoverPending();
+    if (options.recoverApprovalConnectionId !== undefined) {
+      this.#store.markPendingApprovalGenerationNeedsConfirmation(approvalGenerationRef(options.recoverApprovalConnectionId));
+    }
   }
 
   async onNotification(notification: unknown): Promise<void> {
@@ -350,8 +429,8 @@ export class ApprovalManager {
     if (notification.method === "serverRequest/resolved") {
       const rawRequestId = notification.params.requestId;
       if (typeof rawRequestId === "string" || typeof rawRequestId === "number") {
-        const pending = this.#pending.get(approvalRequestRef(this.#approvalConnectionId, requestIdKey(rawRequestId)));
-        if (pending?.state === "pending") pending.state = "resolved";
+        const pending = this.#pending.get(approvalRequestRef(this.#approvalGenerationRef, requestIdKey(rawRequestId)));
+        if (pending?.state === "preparing" || pending?.state === "pending" || pending?.state === "validating" || pending?.state === "resolving") pending.state = "resolved";
       }
       return;
     }
@@ -365,37 +444,74 @@ export class ApprovalManager {
     const bound = this.#mappingForThread(threadId);
     if (bound === null) return;
     const key = requestIdKey(notification.id);
-    const requestRef = approvalRequestRef(this.#approvalConnectionId, key);
+    const requestRef = approvalRequestRef(this.#approvalGenerationRef, key);
     if (this.#pending.has(requestRef)) return;
-    // A restart converts durable incomplete writes to needs_confirmation. A
-    // repeated App Server notification with the same id must never revive it
-    // into an authorization path or emit a second response.
-    if (kind !== "permissions" && this.#store.findOutboundIntent(`feishu-approval:${this.#approvalConnectionId}:${key}`) !== null) return;
+    // Any existing durable row owns or previously owned this exact request.
+    // A repeated notification must never revive it into an authorization path
+    // or emit a second response.
+    if (this.#store.findApprovalIntent(requestRef, this.#approvalGenerationRef) !== null) return;
     const expiresAt = this.#now() + this.#approvalTtlMs;
     const proposedExecpolicyAmendment = params.proposedExecpolicyAmendment ?? null;
-    const operation = operationFor(notification.method, params, bound.cwd);
     const pending: PendingApproval = {
-      approvalConnectionId: this.#approvalConnectionId, requestId: notification.id, requestIdKey: key, requestRef,
+      approvalGenerationRef: this.#approvalGenerationRef, requestId: notification.id, requestIdKey: key, requestRef,
       nonce: this.#randomId(), ownerOpenId: this.#ownerOpenId,
       chatId: bound.chatId, projectKey: bound.projectKey, threadId, turnId, kind, method: notification.method,
       availableDecisions: availableDecisions(params, notification.method, kind, proposedExecpolicyAmendment), proposedExecpolicyAmendment,
       requestedPermissions: kind === "permissions" && isRecord(params.permissions) ? params.permissions : null,
-      operation,
-      expiresAt, state: "pending",
+      operation: null,
+      expiresAt, state: "preparing",
     };
+    // Reserve before filesystem I/O so duplicate notifications and
+    // serverRequest/resolved share one authorization lifecycle.
     this.#pending.set(requestRef, pending);
-    this.#persistPending(pending);
+    pending.operation = await operationFor(notification.method, params, bound.cwd, this.#realpath);
+    if (pending.state !== "preparing") return;
+    if (this.#now() >= expiresAt) {
+      pending.state = "expired";
+      return;
+    }
+    const currentMapping = this.#mappingForThread(threadId);
+    if (currentMapping === null || currentMapping.chatId !== bound.chatId ||
+      currentMapping.projectKey !== bound.projectKey || currentMapping.cwd !== bound.cwd) {
+      pending.state = "resolved";
+      return;
+    }
+    pending.state = "pending";
+    if (pending.operation !== null) {
+      const matches = await this.#operationSnapshotMatches(pending);
+      if (pending.state !== "pending") return;
+      if (!matches) pending.operation = null;
+    }
+    if (!this.#persistPending(pending)) {
+      pending.state = "resolved";
+      return;
+    }
     if (pending.kind === "command" && pending.operation !== null && pending.proposedExecpolicyAmendment == null) {
       const fingerprint = exactRuleFingerprint(pending);
       const rule = fingerprint === null ? null : this.#store.findApprovalRule(projectRef(pending.projectKey), fingerprint);
       if (fingerprint !== null && hasOnceCapability(pending) && rule?.decision === "allow" && rule.protocolMethod === pending.method && rule.decisionFamily === "once") {
-        const finalized = await this.#respondAndFinalize(
-          pending,
-          { decision: pending.method === "execCommandApproval" ? "approved" : "accept" },
-          "always-allow-exact-auto",
-        );
-        if (finalized.state === "responded" || finalized.state === "ambiguous") return;
+        const matches = await this.#operationSnapshotMatches(pending);
+        if (pending.state !== "pending") return;
+        if (this.#now() >= pending.expiresAt) {
+          pending.state = "expired";
+          return;
+        }
+        if (matches) {
+          const finalized = await this.#respondAndFinalize(
+            pending,
+            { decision: pending.method === "execCommandApproval" ? "approved" : "accept" },
+            "always-allow-exact-auto",
+          );
+          if (finalized.state === "responded" || finalized.state === "ambiguous") return;
+        } else {
+          pending.operation = null;
+        }
       }
+    }
+    if (pending.operation !== null) {
+      const matches = await this.#operationSnapshotMatches(pending);
+      if (pending.state !== "pending") return;
+      if (!matches) pending.operation = null;
     }
     try {
       await this.#sendApprovalCard(pending, params);
@@ -437,6 +553,19 @@ export class ApprovalManager {
     if (pending.kind === "permissions" && input.action.permissions !== undefined && !requestedPermissionSubset(input.action.permissions, pending.requestedPermissions)) {
       return { accepted: false, reason: "unsupported" };
     }
+    if (decision === "always-allow-exact") {
+      // Claim before filesystem I/O so concurrent button deliveries cannot
+      // both cross the final authorization fence.
+      pending.state = "validating";
+      const matches = await this.#operationSnapshotMatches(pending);
+      if (pending.state !== "validating") return { accepted: false, reason: "unresolved" };
+      if (!matches || this.#now() >= pending.expiresAt) {
+        pending.operation = null;
+        pending.state = this.#now() < pending.expiresAt ? "pending" : "expired";
+        return { accepted: false, reason: matches ? "expired" : "unsupported" };
+      }
+      pending.state = "pending";
+    }
     const response = responseFor(pending, decision);
     if (response === null) return { accepted: false, reason: "unsupported" };
     const finalized = await this.#respondAndFinalize(pending, response, decision);
@@ -466,19 +595,12 @@ export class ApprovalManager {
   close(): void {
     const failures: unknown[] = [];
     try {
-      for (const intent of this.#store.findPendingOutboundIntents("feishu-approval")) {
-        if (!intent.idempotencyKey.startsWith(this.#intentPrefix())) continue;
-        try {
-          this.#store.markOutboundIntentNeedsConfirmation(intent.idempotencyKey);
-        } catch (error) {
-          failures.push(error);
-        }
-      }
+      this.#store.markPendingApprovalGenerationNeedsConfirmation(this.#approvalGenerationRef);
     } catch (error) {
       failures.push(error);
     }
     for (const pending of this.#pending.values()) {
-      if (pending.state === "pending") {
+      if (pending.state === "preparing" || pending.state === "pending" || pending.state === "validating" || pending.state === "resolving") {
         pending.state = "expired";
         try {
           this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey } });
@@ -517,6 +639,19 @@ export class ApprovalManager {
     this.#codex.respondToApproval(requestId, response);
   }
 
+  async #operationSnapshotMatches(pending: PendingApproval): Promise<boolean> {
+    const operation = pending.operation;
+    if (operation === null) return false;
+    const mappingBefore = this.#mappingForThread(pending.threadId);
+    if (mappingBefore === null || mappingBefore.chatId !== pending.chatId || mappingBefore.projectKey !== pending.projectKey) return false;
+    const source = operation.cwdSource.kind === "request" ? operation.cwdSource.value : mappingBefore.cwd;
+    const current = await resolveTrustedCanonicalCwd(source, this.#realpath);
+    const mappingAfter = this.#mappingForThread(pending.threadId);
+    return current !== null && current.path === operation.cwd.path &&
+      mappingAfter !== null && mappingAfter.chatId === mappingBefore.chatId &&
+      mappingAfter.projectKey === mappingBefore.projectKey && mappingAfter.cwd === mappingBefore.cwd;
+  }
+
   /** One authorization state machine for manual callbacks and exact-rule auto decisions. */
   async #respondAndFinalize(pending: PendingApproval, response: ApprovalResponse, decision: ApprovalCardButton | "always-allow-exact-auto"): Promise<ResponseFinalization> {
     // Claim before the async transport boundary: a concurrent callback sees
@@ -525,10 +660,13 @@ export class ApprovalManager {
     try {
       await this.#respond(pending.requestId, response);
     } catch (error) {
+      // Server resolution or shutdown can win while the transport write is
+      // pending. A later deterministic rejection must not revive that card.
+      if (pending.state !== "resolving") return { state: "retryable", error };
       if (ambiguousResponseWrite(error)) {
         pending.state = "needs_confirmation";
         try {
-          if (pending.kind !== "permissions") this.#store.markOutboundIntentNeedsConfirmation(this.#intentKey(pending));
+          this.#store.markApprovalIntentNeedsConfirmation(pending.requestRef, pending.approvalGenerationRef);
           this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey, phase: "response_write" } });
         } catch {
           // The in-memory terminal state is still the safety boundary.
@@ -545,20 +683,25 @@ export class ApprovalManager {
       return { state: "retryable", error };
     }
 
+    const responseFence = pending.state;
+    if (responseFence !== "resolving" && responseFence !== "resolved") return { state: "responded" };
+
     // Callback success is the authorization boundary. Bookkeeping can be
     // repaired, but can never place this request back into `pending`.
     pending.state = "responded_needs_repair";
     try {
       this.#completePending(pending, { decision });
-      if (decision === "always-allow-exact" && pending.operation !== null) {
+      // A server resolution racing a successful write completes bookkeeping,
+      // but only an uninterrupted local callback may create durable authority.
+      if (responseFence === "resolving" && decision === "always-allow-exact" && pending.operation !== null && await this.#operationSnapshotMatches(pending)) {
         const fingerprint = exactRuleFingerprint(pending);
         if (fingerprint !== null) this.#store.saveApprovalRule({ projectRef: projectRef(pending.projectKey), fingerprint, decision: "allow", protocolMethod: pending.method, decisionFamily: "once", createdAt: this.#now() });
       }
       this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey, decision } });
       pending.state = "resolved";
     } catch {
-      // Restart recovery converts the persisted incomplete intent to
-      // needs_confirmation; do not write to App Server a second time.
+      // Close or explicit disconnected-generation recovery can convert the
+      // persisted remainder to needs_confirmation; never write a second time.
     }
     return { state: "responded" };
   }
@@ -574,37 +717,21 @@ export class ApprovalManager {
     });
   }
 
-  #intentKey(pending: Pick<PendingApproval, "approvalConnectionId" | "requestIdKey">): string {
-    return `feishu-approval:${pending.approvalConnectionId}:${pending.requestIdKey}`;
-  }
-
-  #intentPrefix(): string {
-    return `feishu-approval:${this.#approvalConnectionId}:`;
-  }
-
-  #persistPending(pending: PendingApproval): void {
-    // Permission profiles may carry filesystem roots. They are intentionally
-    // not persisted; a restart treats them as confirmation-required instead
-    // of retaining raw paths solely to retry a grant.
-    if (pending.kind === "permissions") return;
+  #persistPending(pending: PendingApproval): boolean {
+    // Only capability metadata is durable. Requested permission profiles and
+    // their filesystem roots remain process-local.
     const payload: PersistedPendingApproval = {
+      approvalGenerationRef: pending.approvalGenerationRef, requestRef: pending.requestRef,
       requestId: pending.requestId, requestIdKey: pending.requestIdKey, nonce: pending.nonce, ownerOpenId: pending.ownerOpenId,
       chatId: pending.chatId, projectRef: projectRef(pending.projectKey), threadId: pending.threadId, turnId: pending.turnId,
       kind: pending.kind, method: pending.method, availableDecisions: pending.availableDecisions, expiresAt: pending.expiresAt,
     };
-    this.#store.recordOutboundIntent({ idempotencyKey: this.#intentKey(pending), kind: "feishu-approval", payload });
+    return this.#store.recordApprovalIntent({ requestRef: pending.requestRef, approvalGenerationRef: pending.approvalGenerationRef, payload }).inserted;
   }
 
   #completePending(pending: PendingApproval, result: unknown): void {
-    if (pending.kind !== "permissions") this.#store.completeOutboundIntent(this.#intentKey(pending), result, this.#now());
-  }
-
-  #recoverPending(): void {
-    for (const intent of this.#store.findPendingOutboundIntents("feishu-approval")) {
-      // A restarted process cannot know whether the App Server still accepts
-      // its old server request. Preserve no authorization across that gap.
-      this.#store.markOutboundIntentNeedsConfirmation(intent.idempotencyKey);
-    }
+    const completed = this.#store.completeApprovalIntent(pending.requestRef, pending.approvalGenerationRef, result, this.#now());
+    if (!completed.completed) throw new Error("Approval intent lost its pending transition");
   }
 
   #revokeProjectChallenge(projectKey: string): void {
