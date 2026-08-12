@@ -536,6 +536,12 @@ describe("SyncStore", () => {
       accessMode: "workspace-write",
       updatedAt: 20,
     });
+    expect(store.findProjectPolicy("p-1")).toEqual({
+      projectKey: "p-1",
+      accessMode: "workspace-write",
+      updatedAt: 20,
+    });
+    expect(store.findProjectPolicy("missing-project")).toBeNull();
     expect(
       store.appendAuditEvent({
         kind: "policy-updated",

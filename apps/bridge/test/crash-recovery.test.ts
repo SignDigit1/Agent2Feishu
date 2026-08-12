@@ -1,0 +1,87 @@
+import type { InboundFeishuMessage } from "@codex-feishu/core/contracts";
+import { SyncStore } from "@codex-feishu/core/store";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { InboundRunner } from "../src/inbound-runner.js";
+
+const stores: SyncStore[] = [];
+
+function message(): InboundFeishuMessage {
+  return {
+    eventId: "evt-1",
+    messageId: "om-1",
+    chatId: "oc-1",
+    senderOpenId: "ou-owner",
+    text: "resume after crash",
+    mentionedBot: true,
+    createdAt: 100,
+    attachments: [],
+  };
+}
+
+function openStore(): SyncStore {
+  const store = SyncStore.open(":memory:");
+  stores.push(store);
+  store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1" });
+  return store;
+}
+
+afterEach(() => {
+  for (const store of stores.splice(0)) store.close();
+});
+
+describe("InboundRunner recovery", () => {
+  it("marks a starting/running Feishu turn as needs_confirmation on restart and never calls turn/start again", async () => {
+    // Break caught: replaying a possibly accepted App Server start after process restart.
+    const store = openStore();
+    store.recordOutboundIntent({
+      idempotencyKey: "feishu-turn:om-1",
+      kind: "feishu-turn",
+      payload: { phase: "running", messageId: "om-1", threadId: "thr-1", turnId: "turn-1" },
+    });
+    const codex = {
+      readThread: vi.fn(),
+      resumeThread: vi.fn(),
+      startTurn: vi.fn(),
+      interruptTurn: vi.fn(),
+    };
+    const runner = new InboundRunner({
+      store,
+      codex,
+      compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn() },
+    });
+
+    expect(store.findOutboundIntent("feishu-turn:om-1")?.state).toBe("needs_confirmation");
+    expect(runner.recover()).toEqual({ needsConfirmation: 0 });
+    await expect(runner.onMessage(message())).resolves.toEqual({ accepted: false, reason: "needs_confirmation" });
+    expect(codex.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("finishes the bridge-owned reply stream and terminal intent from the App Server completion notification", async () => {
+    // Break caught: leaving the card in streaming mode or treating a completed Feishu turn as restart-ambiguous.
+    const store = openStore();
+    const stream = { append: vi.fn(async () => undefined), finish: vi.fn(async () => undefined) };
+    const codex = {
+      readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
+      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
+      startTurn: vi.fn(async () => ({ turn: { id: "turn-1", status: "inProgress" } })),
+      interruptTurn: vi.fn(async () => ({})),
+    };
+    const runner = new InboundRunner({
+      store,
+      codex,
+      compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn(async () => stream) },
+    });
+
+    await runner.onMessage(message());
+    await runner.onNotification({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-1", delta: "done" } });
+    await runner.onNotification({ method: "turn/completed", params: { threadId: "thr-1", turn: { id: "turn-1" } } });
+
+    expect(stream.append).toHaveBeenCalledWith("done");
+    expect(stream.finish).toHaveBeenCalledOnce();
+    expect(store.findOutboundIntent("feishu-turn:om-1")?.state).toBe("completed");
+    expect(runner.recover()).toEqual({ needsConfirmation: 0 });
+  });
+});

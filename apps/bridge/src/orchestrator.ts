@@ -203,6 +203,12 @@ export class DesktopOutboundOrchestrator {
   }
 
   async #handleHook(event: HookEnvelope): Promise<{ continuationPrompt: string | null }> {
+    // The App Server stream already owns Feishu-origin turns. Hooks still
+    // reach IPC so its Stop safe-point transaction can release one queued
+    // continuation, but they must not render a duplicate prompt/reply.
+    if (event.turnId !== null && this.#store.findOutboundIntent(`feishu-origin:${event.turnId}`) !== null) {
+      return { continuationPrompt: null };
+    }
     switch (event.event) {
       case "UserPromptSubmit":
         await this.#recordPrompt(event);

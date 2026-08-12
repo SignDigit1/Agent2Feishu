@@ -802,6 +802,33 @@ export class SyncStore {
     return row === undefined ? null : outboundIntentFromRow(row);
   }
 
+  /** Returns only unresolved intents so callers can conservatively recover external operations after a restart. */
+  findPendingOutboundIntents(kind: string): OutboundIntent[] {
+    return this.#db
+      .prepare<[string], OutboundIntentRow>(`
+        SELECT idempotency_key, kind, payload_json, state, result_json, created_at, completed_at
+        FROM outbound_intents
+        WHERE kind = ? AND state = 'pending'
+        ORDER BY created_at ASC, idempotency_key COLLATE BINARY ASC
+      `)
+      .all(kind)
+      .map(outboundIntentFromRow);
+  }
+
+  /** Updates durable lifecycle metadata without falsely declaring the external operation complete. */
+  updatePendingOutboundIntentPayload(idempotencyKey: string, payload: unknown): OutboundIntent {
+    this.#db
+      .prepare<[string, string]>(`
+        UPDATE outbound_intents
+        SET payload_json = ?
+        WHERE idempotency_key = ? AND state = 'pending'
+      `)
+      .run(JSON.stringify(payload), idempotencyKey);
+    const intent = this.findOutboundIntent(idempotencyKey);
+    if (intent === null) throw new Error(`Unknown outbound intent: ${idempotencyKey}`);
+    return intent;
+  }
+
   claimOutboundIntentAttempt(input: OutboundIntentAttemptClaimInput): OutboundIntentAttemptClaim {
     const claim = this.#db.transaction((claimInput: OutboundIntentAttemptClaimInput) => {
       let intent = this.findOutboundIntent(claimInput.intent.idempotencyKey);
@@ -1239,6 +1266,19 @@ export class SyncStore {
       `)
       .run(input.projectKey, input.accessMode, updatedAt);
     return { projectKey: input.projectKey, accessMode: input.accessMode, updatedAt };
+  }
+
+  findProjectPolicy(projectKey: string): ProjectPolicy | null {
+    const row = this.#db
+      .prepare<[string], { project_key: string; access_mode: AccessMode; updated_at: number }>(`
+        SELECT project_key, access_mode, updated_at
+        FROM project_policies
+        WHERE project_key = ?
+      `)
+      .get(projectKey);
+    return row === undefined
+      ? null
+      : { projectKey: row.project_key, accessMode: row.access_mode, updatedAt: row.updated_at };
   }
 
   appendAuditEvent(input: AuditEventInput): AuditEvent {
