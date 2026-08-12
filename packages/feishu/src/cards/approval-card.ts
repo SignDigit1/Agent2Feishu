@@ -1,0 +1,135 @@
+export type ApprovalCardKind = "command" | "file" | "permissions";
+export type ApprovalCardButton = "allow-once" | "allow-session" | "always-allow" | "deny" | "cancel";
+
+export interface ApprovalDecisionCapabilities {
+  kind: ApprovalCardKind;
+  availableDecisions: readonly string[];
+  proposedExecpolicyAmendment?: unknown;
+}
+
+export interface ApprovalCallbackValue {
+  action: "approval";
+  decision: ApprovalCardButton;
+  requestId: string;
+  nonce: string;
+  threadId: string;
+  turnId: string;
+}
+
+export interface ApprovalCardInput extends ApprovalDecisionCapabilities {
+  requestId: string;
+  nonce: string;
+  threadId: string;
+  turnId: string;
+  expiresAt: number;
+  summary: string;
+}
+
+export interface ApprovalCard {
+  schema: "2.0";
+  config: { update_multi: true };
+  header: { template: "orange"; title: { tag: "plain_text"; content: string } };
+  body: { elements: Array<Record<string, unknown>> };
+}
+
+const labels: Record<ApprovalCardButton, string> = {
+  "allow-once": "允许一次",
+  "allow-session": "本会话允许",
+  "always-allow": "始终允许",
+  deny: "拒绝",
+  cancel: "取消",
+};
+
+/** Returns only protocol capabilities; the UI never invents a persistent grant. */
+export function decisionButtons(input: ApprovalDecisionCapabilities): ApprovalCardButton[] {
+  const available = new Set(input.availableDecisions);
+  const buttons: ApprovalCardButton[] = [];
+  if (available.has("accept")) buttons.push("allow-once");
+  if (input.kind === "command" && input.proposedExecpolicyAmendment != null && available.has("acceptWithExecpolicyAmendment")) {
+    buttons.push("always-allow");
+  } else if (available.has("acceptForSession")) {
+    buttons.push("allow-session");
+  }
+  if (available.has("decline")) buttons.push("deny");
+  if (available.has("cancel")) buttons.push("cancel");
+  return buttons;
+}
+
+export function renderApprovalCard(input: ApprovalCardInput): ApprovalCard {
+  const actions = decisionButtons(input).map((decision) => ({
+    tag: "button",
+    type: decision === "deny" || decision === "cancel" ? "danger" : "primary",
+    text: { tag: "plain_text", content: labels[decision] },
+    value: {
+      action: "approval",
+      decision,
+      requestId: input.requestId,
+      nonce: input.nonce,
+      threadId: input.threadId,
+      turnId: input.turnId,
+    } satisfies ApprovalCallbackValue,
+  }));
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: { template: "orange", title: { tag: "plain_text", content: "等待 Codex 授权" } },
+    body: {
+      elements: [
+        { tag: "markdown", content: input.summary },
+        { tag: "note", elements: [{ tag: "plain_text", content: `请求将在 ${input.expiresAt} 失效` }] },
+        ...(actions.length === 0 ? [] : [{ tag: "action", actions }]),
+      ],
+    },
+  };
+}
+
+export interface ProjectModeConfirmationCardInput {
+  challengeId: string;
+  nonce: string;
+  threadId: string;
+  projectKey: string;
+  targetMode: "full-access";
+  expiresAt: number;
+}
+
+export function renderProjectModeConfirmationCard(input: ProjectModeConfirmationCardInput): ApprovalCard {
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: { template: "orange", title: { tag: "plain_text", content: "确认开启完全访问" } },
+    body: { elements: [
+      { tag: "markdown", content: "完全访问将允许 Codex 在本机以非沙箱方式执行操作。请再次确认。" },
+      { tag: "action", actions: [{
+        tag: "button",
+        type: "danger",
+        text: { tag: "plain_text", content: "确认开启完全访问" },
+        value: {
+          action: "project-mode-confirm",
+          challengeId: input.challengeId,
+          nonce: input.nonce,
+          threadId: input.threadId,
+          projectKey: input.projectKey,
+          targetMode: input.targetMode,
+          expiresAt: input.expiresAt,
+        },
+      }] },
+    ] },
+  };
+}
+
+export function renderProjectModeCard(input: { threadId: string; projectKey: string; currentMode: string }): ApprovalCard {
+  const modes = ["read-only", "workspace-write", "full-access"] as const;
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: { template: "orange", title: { tag: "plain_text", content: "项目权限模式" } },
+    body: { elements: [
+      { tag: "markdown", content: `当前权限：${input.currentMode}` },
+      { tag: "action", actions: modes.map((targetMode) => ({
+        tag: "button", type: targetMode === "full-access" ? "danger" : "default",
+        text: { tag: "plain_text", content: targetMode },
+        value: { action: "project-mode-request", threadId: input.threadId, projectKey: input.projectKey, targetMode },
+      })) },
+    ] },
+  };
+}

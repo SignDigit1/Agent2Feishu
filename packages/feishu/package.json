@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./cards/reply-card": "./src/cards/reply-card.ts",
+    "./cards/approval-card": "./src/cards/approval-card.ts",
     "./cards/stream-controller": "./src/cards/stream-controller.ts",
     "./channel": "./src/channel.ts",
     "./groups": "./src/groups.ts",

@@ -1,0 +1,41 @@
+import { describe, expect, it } from "vitest";
+
+import { decisionButtons, renderApprovalCard } from "../src/cards/approval-card.js";
+
+describe("approval cards", () => {
+  it("only renders protocol decisions that this request supports", () => {
+    // Break caught: a card claiming a durable approval that the App Server did not offer.
+    expect(decisionButtons({
+      kind: "command",
+      availableDecisions: ["accept", "decline"],
+      proposedExecpolicyAmendment: ["pnpm", "test"],
+    })).toEqual(["allow-once", "deny"]);
+
+    expect(decisionButtons({
+      kind: "command",
+      availableDecisions: ["accept", "acceptForSession", "decline"],
+    })).toEqual(["allow-once", "allow-session", "deny"]);
+  });
+
+  it("uses Card JSON 2.0 callback values bound to the approval identity", () => {
+    // Break caught: action payloads that cannot be bound to the displayed approval request.
+    const card = renderApprovalCard({
+      requestId: "req-1",
+      nonce: "nonce-1",
+      threadId: "thr-1",
+      turnId: "turn-1",
+      kind: "file",
+      availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
+      expiresAt: 1_000,
+      summary: "需要写入文件",
+    });
+
+    expect(card.schema).toBe("2.0");
+    expect(card.body.elements.flatMap((element) => "actions" in element ? element.actions : [])).toEqual(expect.arrayContaining([
+      expect.objectContaining({ value: expect.objectContaining({ action: "approval", decision: "allow-once", requestId: "req-1", nonce: "nonce-1", threadId: "thr-1", turnId: "turn-1" }) }),
+      expect.objectContaining({ value: expect.objectContaining({ action: "approval", decision: "allow-session" }) }),
+      expect.objectContaining({ value: expect.objectContaining({ action: "approval", decision: "deny" }) }),
+      expect.objectContaining({ value: expect.objectContaining({ action: "approval", decision: "cancel" }) }),
+    ]));
+  });
+});

@@ -4,6 +4,7 @@ import {
   ReplyStream,
   createOfficialReplyTransport,
 } from "@codex-feishu/feishu/cards/stream-controller";
+import type { ApprovalCard } from "@codex-feishu/feishu/cards/approval-card";
 import type { SyncStore } from "@codex-feishu/core/store";
 import type { Client } from "@larksuiteoapi/node-sdk";
 
@@ -22,6 +23,33 @@ function messageId(response: unknown): string {
     throw new Error("im.v1.message.create returned no message ID");
   }
   return value.data.message_id;
+}
+
+function cardId(response: unknown): string {
+  const value = response as { code?: unknown; msg?: unknown; data?: { card_id?: unknown } };
+  if (typeof value?.code === "number" && value.code !== 0) {
+    throw new Error(`cardkit.v1.card.create failed (${value.code}): ${typeof value.msg === "string" ? value.msg : "unknown error"}`);
+  }
+  if (typeof value?.data?.card_id !== "string" || value.data.card_id.length === 0) throw new Error("cardkit.v1.card.create returned no card ID");
+  return value.data.card_id;
+}
+
+/** Sends a standalone Card JSON 2.0 approval card into a mapped chat. */
+export function createOfficialApprovalCardSender(client: Pick<Client, "im" | "cardkit">): (input: { chatId: string; card: ApprovalCard; idempotencyKey: string }) => Promise<void> {
+  return async (input) => {
+    const created = await client.cardkit.v1.card.create({ data: { type: "card_json", data: JSON.stringify(input.card) } });
+    const id = cardId(created);
+    const response = await client.im.v1.message.create({
+      data: {
+        receive_id: input.chatId,
+        msg_type: "interactive",
+        content: JSON.stringify({ type: "card", data: { card_id: id } }),
+        uuid: uuid(`approval:${input.idempotencyKey}`),
+      },
+      params: { receive_id_type: "chat_id" },
+    });
+    messageId(response);
+  };
 }
 
 /** SDK-backed outbound boundary. Every visible request/reply gets a stable Feishu UUID. */

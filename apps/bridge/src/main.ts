@@ -7,7 +7,8 @@ import { FeishuGroups, createOfficialFeishuGroupApi } from "@codex-feishu/feishu
 import { FeishuChannelAdapter } from "@codex-feishu/feishu/channel";
 import { Client } from "@larksuiteoapi/node-sdk";
 
-import { createOfficialDesktopOutboundSender } from "./feishu-outbound.js";
+import { createOfficialApprovalCardSender, createOfficialDesktopOutboundSender } from "./feishu-outbound.js";
+import { ApprovalManager } from "./approvals.js";
 import { InboundRunner } from "./inbound-runner.js";
 import { createHookIpcServer, type HookIpcServer } from "./ipc/server.js";
 import { DesktopOutboundOrchestrator, type DesktopOutboundOrchestratorOptions, type DesktopThreadReader } from "./orchestrator.js";
@@ -90,6 +91,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   let channel: Pick<FeishuChannelAdapter, "connect" | "close"> | undefined;
   let running: RunningBridge | undefined;
   let acceptingNotifications = true;
+  let approvalManager: ApprovalManager | undefined;
   const notificationHandlers = new Set<Promise<void>>();
   const notificationFailures: unknown[] = [];
   let cleanup: Promise<void> | undefined;
@@ -106,6 +108,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       acceptingNotifications = false;
       await collect(() => unsubscribe?.());
       await Promise.allSettled([...notificationHandlers]);
+      await collect(() => approvalManager?.close());
       failures.push(...notificationFailures);
       await collect(() => appServer?.stop());
       await collect(() => store.close());
@@ -141,6 +144,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       ownerOpenId: options.ownerOpenId,
     });
     const sender = createOfficialDesktopOutboundSender(client, store);
+    const sendApprovalCard = createOfficialApprovalCardSender(client);
     // Acquire/start the process-singleton Hook IPC first. Inbound recovery
     // below then has the same lifetime boundary as the owning bridge process.
     running = await (options.startBridge ?? startBridge)({
@@ -158,9 +162,18 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       store, codex: appServer, compatibility, sender, recoveryAuthority: true,
       notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`),
     });
+    approvalManager = new ApprovalManager({
+      store,
+      ownerOpenId: options.ownerOpenId,
+      codex: appServer,
+      sendCard: sendApprovalCard,
+    });
     unsubscribe = appServer.onNotification((notification) => {
       if (!acceptingNotifications) return;
-      const handling = Promise.resolve().then(() => inboundRunner.onNotification(notification));
+      const handling = Promise.resolve().then(async () => {
+        await inboundRunner.onNotification(notification);
+        await approvalManager!.onNotification(notification);
+      });
       notificationHandlers.add(handling);
       void handling.then(
         () => { notificationHandlers.delete(handling); },
@@ -180,13 +193,16 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       handlers: {
         message: (message) => inboundRunner.onMessage(message).then(() => undefined),
         cardAction: async (action) => {
-          const mapping = store.findActiveThreadByChatId(action.chatId);
-          // Task 6 forwards the card value verbatim: { action: "stop",
-          // turnId }. Owner/chat admission was already checked by Channel;
-          // this active mapping supplies the only accepted thread identity.
           const value = action.action as { action?: unknown; turnId?: unknown };
-          if (mapping === null || value?.action !== "stop" || typeof value.turnId !== "string") return;
-          await inboundRunner.stop(mapping.threadId, value.turnId);
+          // Stop and approval cards have disjoint verbs. Never reinterpret an
+          // approval payload as a stop control (or vice versa).
+          if (value?.action === "approval" || value?.action === "project-mode-request" || value?.action === "project-mode-confirm") {
+            await approvalManager!.onCardAction({ operatorOpenId: action.operatorOpenId, chatId: action.chatId, action: action.action });
+            return;
+          }
+          if (value?.action !== "stop" || typeof value.turnId !== "string") return;
+          const mapping = store.findActiveThreadByChatId(action.chatId);
+          if (mapping !== null) await inboundRunner.stop(mapping.threadId, value.turnId);
         },
         botLeave: async (event) => { await groups.freezeChatMapping(event.chatId); },
       },

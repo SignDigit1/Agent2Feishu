@@ -3,6 +3,7 @@ import type { AccessMode } from "@codex-feishu/core/contracts";
 import { redactForFeishu } from "@codex-feishu/core/redaction";
 import type { OutboundIntent, SyncStore } from "@codex-feishu/core/store";
 import { randomUUID } from "node:crypto";
+import { toTurnPolicy } from "./approvals.js";
 
 import type { DesktopOutboundSender, DesktopReplyStream } from "./orchestrator.js";
 
@@ -173,23 +174,7 @@ function isDefiniteStartRejection(error: unknown): boolean {
 }
 
 function policyFor(accessMode: AccessMode, cwd: string): Pick<Parameters<InboundCodexFacade["startTurn"]>[0], "approvalPolicy" | "sandboxPolicy"> {
-  switch (accessMode) {
-    case "read-only":
-      return { approvalPolicy: "untrusted", sandboxPolicy: { type: "readOnly", networkAccess: false } };
-    case "full-access":
-      return { approvalPolicy: "on-request", sandboxPolicy: { type: "dangerFullAccess" } };
-    case "workspace-write":
-      return {
-        approvalPolicy: "on-request",
-        sandboxPolicy: {
-          type: "workspaceWrite",
-          writableRoots: [cwd],
-          networkAccess: false,
-          excludeTmpdirEnvVar: false,
-          excludeSlashTmp: false,
-        },
-      };
-  }
+  return toTurnPolicy(accessMode, cwd);
 }
 
 /**

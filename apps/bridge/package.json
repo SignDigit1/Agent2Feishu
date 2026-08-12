@@ -7,6 +7,7 @@
     "./main": "./src/main.ts",
     "./feishu-outbound": "./src/feishu-outbound.ts",
     "./inbound-runner": "./src/inbound-runner.ts",
+    "./approvals": "./src/approvals.ts",
     "./orchestrator": "./src/orchestrator.ts",
     "./runtime-paths": "./src/runtime-paths.ts",
     "./ipc/protocol": "./src/ipc/protocol.ts",

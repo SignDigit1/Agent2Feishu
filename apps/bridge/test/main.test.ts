@@ -21,6 +21,55 @@ function aggregateLeaves(error: unknown): unknown[] {
 }
 
 describe("startProductionBridge", () => {
+  it("routes admitted approval cards to the manager and writes the exact App Server response once", async () => {
+    // Break caught: production sending an approval card without its callback
+    // reaching the JSON-RPC request, or confusing approval actions with stop.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-production-approval-"));
+    directories.push(root);
+    let notificationHandler: ((notification: unknown) => void) | undefined;
+    let cardActionHandler: ((action: { operatorOpenId: string; chatId: string; action: unknown }) => Promise<void>) | undefined;
+    const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-approval-1" } }));
+    const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-approval-1" } }));
+    const appServer = {
+      stop: vi.fn(),
+      onNotification: vi.fn((handler: (notification: unknown) => void) => { notificationHandler = handler; return vi.fn(); }),
+      respondToApproval: vi.fn(),
+      readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", name: null, preview: "", source: "vscode", status: { type: "idle" } } })),
+      listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
+      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
+      startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
+      interruptTurn: vi.fn(async () => ({})),
+    };
+    const channel = { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
+    const bridge = await startProductionBridge({
+      installationNonce: "0123456789abcdef0123456789abcdef", ownerOpenId: "ou-owner", botOpenId: "ou-bot",
+      credentials: { appId: "app-id", appSecret: "app-secret" },
+      paths: { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: root },
+      startAppServer: async () => appServer as never, probeCompatibility: async () => ({ mode: "full" }),
+      createClient: (() => ({ im: { v1: { message: { create: messageCreate, reply: vi.fn() } } }, cardkit: { v1: { card: { create: cardCreate, update: vi.fn(), settings: vi.fn() }, cardElement: { content: vi.fn() } } } })) as never,
+      createChannel: ((input: { handlers: { cardAction(action: { operatorOpenId: string; chatId: string; action: unknown }): Promise<void> } }) => { cardActionHandler = input.handlers.cardAction; return channel; }) as never,
+      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: {}, close: async () => { await input.onClose?.(); } })) as never,
+    });
+    const peer = SyncStore.open(path.join(root, "sync.sqlite"));
+    peer.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    peer.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });
+    peer.close();
+
+    notificationHandler?.({ id: "approval-7", method: "item/fileChange/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1, reason: "need write",
+      availableDecisions: ["accept", "decline"],
+    } });
+    await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledOnce());
+    const card = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: unknown }> }> } };
+    const action = card.body.elements.flatMap((element) => element.actions ?? []).find((button) => (button.value as { decision?: string }).decision === "allow-once")?.value;
+    await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action });
+
+    expect(messageCreate).toHaveBeenCalledOnce();
+    expect(appServer.respondToApproval).toHaveBeenCalledTimes(1);
+    expect(appServer.respondToApproval).toHaveBeenCalledWith("approval-7", { decision: "accept" });
+    await bridge.close();
+  });
+
   it("gates new notifications and drains admitted append and finish handlers before App Server and Store", async () => {
     // Break caught: fire-and-forget App Server notifications outliving the
     // production resources used by ReplyStream append/finish.
