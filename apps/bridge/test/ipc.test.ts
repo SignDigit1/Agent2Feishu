@@ -410,7 +410,59 @@ describe("hook IPC server", () => {
     expect(nextTurn).toEqual({ continuationPrompt: "second requirement" });
   });
 
-  it("does not replay or consume queued input for legitimate Stop events without a turn ID", async () => {
+  it("retries a failed Stop handler in-process without consuming its continuation", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1" });
+    store.enqueueInput({ threadId: "thr-1", messageId: "msg-1", createdAt: 1, text: "retry me", attachments: [] });
+    let attempts = 0;
+    const server = await createHookIpcServer({
+      runDirectory: await makeRunDirectory(),
+      installationNonce,
+      syncStore: store,
+      onHook: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("first attempt failed");
+        return { continuationPrompt: null };
+      },
+    });
+    openServers.push(server);
+
+    expect(await exchange(server.socketPath, requestLine())).toBe("");
+    expect(JSON.parse(await exchange(server.socketPath, requestLine()))).toEqual({ continuationPrompt: "retry me" });
+    expect(attempts).toBe(2);
+  });
+
+  it("retries an uncommitted failed Stop after daemon restart", async () => {
+    const runDirectory = await makeRunDirectory();
+    const databasePath = path.join(path.dirname(runDirectory), "retry.sqlite");
+    const store = openStore(databasePath);
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1" });
+    store.enqueueInput({ threadId: "thr-1", messageId: "msg-1", createdAt: 1, text: "after restart", attachments: [] });
+    const failing = await createHookIpcServer({
+      runDirectory,
+      installationNonce,
+      syncStore: store,
+      onHook: async () => {
+        throw new Error("fail before completion");
+      },
+    });
+    expect(await exchange(failing.socketPath, requestLine())).toBe("");
+    await failing.close();
+    store.close();
+    openStores.splice(openStores.indexOf(store), 1);
+
+    const restartedStore = openStore(databasePath);
+    const restarted = await createHookIpcServer({
+      runDirectory,
+      installationNonce,
+      syncStore: restartedStore,
+      onHook: async () => ({ continuationPrompt: null }),
+    });
+    openServers.push(restarted);
+    expect(JSON.parse(await exchange(restarted.socketPath, requestLine()))).toEqual({ continuationPrompt: "after restart" });
+  });
+
+  it("commits exactly one safe-point continuation for a successful null-turn Stop", async () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1" });
     store.enqueueInput({
@@ -427,21 +479,21 @@ describe("hook IPC server", () => {
       syncStore: store,
       onHook: async () => {
         handled += 1;
-        return { continuationPrompt: "handler must not continue a null-turn Stop" };
+        return { continuationPrompt: "handler result is not the durable continuation" };
       },
     });
     openServers.push(server);
     const nullTurnStop = { ...stopHook, turnId: null };
 
     expect(JSON.parse(await exchange(server.socketPath, requestLine(nullTurnStop)))).toEqual({
-      continuationPrompt: null,
+      continuationPrompt: "still queued",
     });
     expect(JSON.parse(await exchange(server.socketPath, requestLine(nullTurnStop)))).toEqual({
-      continuationPrompt: null,
-    });
-    expect(handled).toBe(2);
-    expect(JSON.parse(await exchange(server.socketPath, requestLine(stopHook)))).toEqual({
       continuationPrompt: "still queued",
+    });
+    expect(handled).toBe(1);
+    expect(JSON.parse(await exchange(server.socketPath, requestLine(stopHook)))).toEqual({
+      continuationPrompt: null,
     });
   });
 

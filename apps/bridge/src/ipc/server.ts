@@ -44,7 +44,11 @@ const defaultPathOperations: HookIpcPathOperations = {
 
 type IpcLeaseStore = Pick<
   SyncStore,
-  "claimIpcEndpointLease" | "claimStopHookDelivery" | "readIpcEndpointLease" | "releaseIpcEndpointLease"
+  | "claimIpcEndpointLease"
+  | "completeStopHookDelivery"
+  | "readIpcEndpointLease"
+  | "readStopHookDelivery"
+  | "releaseIpcEndpointLease"
 >;
 
 export interface HookIpcServerOptions {
@@ -68,7 +72,7 @@ function nonceMatches(actual: string, expected: string): boolean {
 }
 
 function stopDeliveryKey(event: HookEnvelope): string {
-  return JSON.stringify([event.event, event.sessionId, event.turnId, event.stopHookActive]);
+  return JSON.stringify([event.event, event.sessionId, event.turnId]);
 }
 
 function isMissing(error: unknown): boolean {
@@ -189,6 +193,28 @@ async function acquireLease(
 }
 
 function createServer(options: HookIpcServerOptions, requestTimeoutMs: number, connections: Set<net.Socket>): net.Server {
+  const inFlightStops = new Map<string, Promise<HookIpcResponse>>();
+  const deliverStop = (event: HookEnvelope): Promise<HookIpcResponse> => {
+    const key = stopDeliveryKey(event);
+    const completed = options.syncStore.readStopHookDelivery(key);
+    if (completed !== null) return Promise.resolve({ continuationPrompt: completed.continuationPrompt });
+    const current = inFlightStops.get(key);
+    if (current !== undefined) return current;
+    const delivery = (async () => {
+      await options.onHook(event);
+      const settled = options.syncStore.completeStopHookDelivery({
+        idempotencyKey: key,
+        threadId: event.sessionId,
+        allowContinuation: !event.stopHookActive,
+      });
+      return { continuationPrompt: settled.continuationPrompt };
+    })();
+    inFlightStops.set(key, delivery);
+    void delivery.finally(() => {
+      if (inFlightStops.get(key) === delivery) inFlightStops.delete(key);
+    }).catch(() => undefined);
+    return delivery;
+  };
   return net.createServer({ allowHalfOpen: true }, (socket) => {
     connections.add(socket);
     const chunks: Buffer[] = [];
@@ -233,20 +259,11 @@ function createServer(options: HookIpcServerOptions, requestTimeoutMs: number, c
             return;
           }
           let response: HookIpcResponse;
-          if (request.payload.event === "Stop" && request.payload.turnId !== null) {
-            const delivery = options.syncStore.claimStopHookDelivery({
-              idempotencyKey: stopDeliveryKey(request.payload),
-              threadId: request.payload.sessionId,
-              allowContinuation: !request.payload.stopHookActive,
-            });
-            if (delivery.isNew) await options.onHook(request.payload);
-            response = { continuationPrompt: delivery.continuationPrompt };
+          if (request.payload.event === "Stop") {
+            response = await deliverStop(request.payload);
           } else {
             const handlerResponse = hookIpcResponseSchema.parse(await options.onHook(request.payload));
-            response =
-              request.payload.event === "Stop"
-                ? { continuationPrompt: null }
-                : handlerResponse;
+            response = handlerResponse;
           }
           socket.end(`${JSON.stringify(response)}\n`);
         } catch {

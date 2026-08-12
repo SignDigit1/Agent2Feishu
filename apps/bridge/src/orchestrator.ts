@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { randomUUID } from "node:crypto";
 
 import type { HookEnvelope } from "@codex-feishu/core/contracts";
 import { redactForFeishu } from "@codex-feishu/core/redaction";
@@ -15,7 +16,12 @@ export interface DesktopThread {
 
 export interface DesktopThreadReader {
   readThread(threadId: string): Promise<DesktopThread | { thread: DesktopThread }>;
-  listThreads(input: { archived: boolean }): Promise<DesktopThread[] | { data: DesktopThread[] }>;
+  listThreads(input: {
+    archived: boolean;
+    cursor?: string | null;
+    sourceKinds?: string[];
+    useStateDbOnly?: boolean;
+  }): Promise<DesktopThread[] | { data: DesktopThread[]; nextCursor?: string | null }>;
 }
 
 export interface DesktopGroupManager {
@@ -33,13 +39,13 @@ export interface DesktopOutboundSender {
     chatId: string;
     turnId: string;
     text: string;
-    idempotencyKey?: string;
+    idempotencyKey: string;
   }): Promise<{ messageId: string }>;
   createReplyStream(input: {
     chatId: string;
     turnId: string;
     sourceMessageId: string;
-    idempotencyKey?: string;
+    idempotencyKey: string;
   }): Promise<DesktopReplyStream>;
   updateStage?(input: { chatId: string; turnId: string; label: string }): Promise<void>;
 }
@@ -74,8 +80,11 @@ function normalizeThread(value: DesktopThread | { thread: DesktopThread }): Desk
   return "thread" in value ? value.thread : value;
 }
 
-function normalizeThreads(value: DesktopThread[] | { data: DesktopThread[] }): DesktopThread[] {
-  return Array.isArray(value) ? value : value.data;
+function normalizeThreads(value: DesktopThread[] | { data: DesktopThread[]; nextCursor?: string | null }): {
+  threads: DesktopThread[];
+  nextCursor: string | null;
+} {
+  return Array.isArray(value) ? { threads: value, nextCursor: null } : { threads: value.data, nextCursor: value.nextCursor ?? null };
 }
 
 function turnKey(event: HookEnvelope): string {
@@ -116,14 +125,14 @@ function stageLabel(toolName: string | null | undefined): string {
 
 function isRestrictedTranscript(value: string): boolean {
   const lines = value.split(/\r?\n/u);
-  const logLines = lines.filter((line) => /^(?:\[[^\]]+\]\s*)?(?:debug|info|warn(?:ing)?|error)\b/iu.test(line));
+  const logLine = /^(?:\[[^\]]+\]\s*)?(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?\s+)?(?:debug|info|warn(?:ing)?|error|trace)\b/imu;
   return (
     /^diff --git /mu.test(value) ||
     (/^@@ /mu.test(value) && /^(?:\+\+\+|---) /mu.test(value)) ||
     /^<system(?:\s|>)/imu.test(value) ||
-    /^You are (?:Codex|ChatGPT)\b/imu.test(value) ||
-    /^<(?:analysis|reasoning)(?:\s|>)/imu.test(value) ||
-    (lines.length > 24 && logLines.length >= 4)
+    /^You are (?:Codex|ChatGPT|an AI assistant)\b/imu.test(value) ||
+    /^(?:<(?:analysis|reasoning)(?:\s|>)|(?:analysis|reasoning)\s*:)/imu.test(value) ||
+    logLine.test(value)
   );
 }
 
@@ -153,8 +162,10 @@ export class DesktopOutboundOrchestrator {
   readonly #sender: DesktopOutboundSender;
   readonly #warn: (message: string) => void;
   readonly #timers: Required<DesktopOutboundOrchestratorOptions>["timers"];
-  readonly #stops = new Map<string, Promise<string | null>>();
+  readonly #outbound = new Map<string, Promise<unknown>>();
+  readonly #ownerToken = randomUUID();
   #reconciliationTimer: ReturnType<typeof setInterval> | undefined;
+  readonly #reconciliations = new Set<Promise<void>>();
 
   constructor(options: DesktopOutboundOrchestratorOptions) {
     this.#store = options.store;
@@ -176,9 +187,10 @@ export class DesktopOutboundOrchestrator {
         await this.#updateStage(event);
         return { continuationPrompt: null };
       case "Stop":
-        return { continuationPrompt: await this.#stop(event) };
+        await this.#completeStop(event);
+        return { continuationPrompt: null };
       case "SessionEnd":
-        void this.reconcileMappedThreads();
+        this.#scheduleReconciliation();
         return { continuationPrompt: null };
       case "SessionStart":
         return { continuationPrompt: null };
@@ -186,33 +198,58 @@ export class DesktopOutboundOrchestrator {
   }
 
   start(): void {
-    void this.reconcileMappedThreads();
+    this.#scheduleReconciliation();
     if (this.#reconciliationTimer !== undefined) return;
     this.#reconciliationTimer = this.#timers.setInterval(() => {
-      void this.reconcileMappedThreads();
+      this.#scheduleReconciliation();
     }, 60_000);
     unrefTimer(this.#reconciliationTimer);
   }
 
-  close(): void {
-    if (this.#reconciliationTimer === undefined) return;
-    this.#timers.clearInterval(this.#reconciliationTimer);
-    this.#reconciliationTimer = undefined;
+  async close(): Promise<void> {
+    if (this.#reconciliationTimer !== undefined) {
+      this.#timers.clearInterval(this.#reconciliationTimer);
+      this.#reconciliationTimer = undefined;
+    }
+    await Promise.all([...this.#reconciliations]);
+  }
+
+  #scheduleReconciliation(): void {
+    const reconciliation = this.reconcileMappedThreads().catch((error) => {
+      this.#warn(`Codex desktop thread reconciliation failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    });
+    this.#reconciliations.add(reconciliation);
+    void reconciliation.finally(() => this.#reconciliations.delete(reconciliation));
   }
 
   async reconcileMappedThreads(): Promise<void> {
     if (this.#compatibility.mode !== "full" || this.#threadReader === null) return;
-    try {
-      for (const archived of [false, true]) {
-        const listed = normalizeThreads(await this.#threadReader.listThreads({ archived }));
-        for (const thread of listed) {
+    await Promise.all([false, true].map((archived) => this.#reconcileThreads(archived)));
+  }
+
+  async #reconcileThreads(archived: boolean): Promise<void> {
+    let cursor: string | null = null;
+    const seen = new Set<string>();
+    for (let page = 0; page < 100; page += 1) {
+      try {
+        const listed = normalizeThreads(
+          await this.#threadReader!.listThreads({ archived, cursor, sourceKinds: ["vscode"], useStateDbOnly: true }),
+        );
+        for (const thread of listed.threads) {
           if (thread.source !== "vscode" || this.#store.findThreadChatMapping(thread.id) === null) continue;
           await this.#groups.reconcileChatName(threadSummary(thread, archived));
         }
+        if (listed.nextCursor === null || seen.has(listed.nextCursor)) return;
+        seen.add(listed.nextCursor);
+        cursor = listed.nextCursor;
+      } catch (error) {
+        this.#warn(
+          `Codex ${archived ? "archived" : "active"} desktop thread reconciliation failed: ${error instanceof Error ? error.message : "unknown error"}`,
+        );
+        return;
       }
-    } catch (error) {
-      this.#warn(`Codex desktop thread reconciliation failed: ${error instanceof Error ? error.message : "unknown error"}`);
     }
+    this.#warn(`Codex ${archived ? "archived" : "active"} desktop thread reconciliation stopped after 100 pages.`);
   }
 
   async #recordPrompt(event: HookEnvelope): Promise<void> {
@@ -236,22 +273,16 @@ export class DesktopOutboundOrchestrator {
     const prompt = promptFrom(this.#store.findOutboundIntent(promptIntentKey(event)));
     if (prompt === null) return null;
     const key = requestIntentKey(event);
-    const intent = this.#store.recordOutboundIntent({
-      idempotencyKey: key,
-      kind: "desktop-request",
-      payload: { chatId, text: prompt } satisfies RequestPayload,
-    });
-    const completedMessageId = messageIdFrom(intent);
-    if (completedMessageId !== null) return completedMessageId;
-    const sent = await this.#sender.sendDesktopRequest({
-      chatId,
-      turnId: turnKey(event),
-      text: safeOutboundText(prompt),
-      idempotencyKey: key,
-    });
-    if (sent.messageId.length === 0) throw new Error("Desktop request sender returned no message ID");
-    this.#store.completeOutboundIntent(key, { messageId: sent.messageId });
-    return sent.messageId;
+    return this.#runOutbound(key, "desktop-request", { chatId, text: prompt } satisfies RequestPayload, async () => {
+      const sent = await this.#sender.sendDesktopRequest({
+        chatId,
+        turnId: turnKey(event),
+        text: safeOutboundText(prompt),
+        idempotencyKey: key,
+      });
+      if (sent.messageId.length === 0) throw new Error("Desktop request sender returned no message ID");
+      return sent;
+    }).then((result) => result.messageId);
   }
 
   async #updateStage(event: HookEnvelope): Promise<void> {
@@ -260,23 +291,23 @@ export class DesktopOutboundOrchestrator {
     await this.#sender.updateStage({ chatId: mapping.chatId, turnId: turnKey(event), label: stageLabel(event.toolName) });
   }
 
-  #stop(event: HookEnvelope): Promise<string | null> {
-    const key = `${event.sessionId}:${turnKey(event)}`;
-    const existing = this.#stops.get(key);
-    if (existing !== undefined) return existing;
-    const stop = this.#completeStop(event).finally(() => undefined);
-    this.#stops.set(key, stop);
-    return stop;
-  }
-
-  async #completeStop(event: HookEnvelope): Promise<string | null> {
+  async #completeStop(event: HookEnvelope): Promise<void> {
+    if (event.lastAssistantMessage === null || event.lastAssistantMessage.trim().length === 0) return;
+    const assistantMessage = event.lastAssistantMessage;
     let chatId = this.#store.findThreadChatMapping(event.sessionId)?.state === "active"
       ? this.#store.findThreadChatMapping(event.sessionId)?.chatId ?? null
       : null;
 
     if (chatId === null && this.#compatibility.mode === "full" && this.#threadReader !== null) {
-      const thread = normalizeThread(await this.#threadReader.readThread(event.sessionId));
-      chatId = (await this.#groups.ensureChatForFirstReply(threadSummary(thread, false))).chatId;
+      try {
+        const thread = normalizeThread(await this.#threadReader.readThread(event.sessionId));
+        chatId = (await this.#groups.ensureChatForFirstReply(threadSummary(thread, false))).chatId;
+      } catch (error) {
+        const message = `Cannot read desktop thread metadata for first Feishu reply: ${error instanceof Error ? error.message : "unknown error"}`;
+        this.#warn(message);
+        this.#store.appendAuditEvent({ kind: "desktop_outbound_thread_read_failed", threadId: event.sessionId, details: { mode: this.#compatibility.mode } });
+        return;
+      }
     }
 
     if (chatId === null) {
@@ -287,34 +318,58 @@ export class DesktopOutboundOrchestrator {
         threadId: event.sessionId,
         details: { mode: this.#compatibility.mode, reason: "missing_thread_mapping" },
       });
-      return this.#claimSafePoint(event);
+      return;
     }
 
-    const sourceMessageId = await this.#sendDeferredRequest(event, chatId);
-    if (sourceMessageId !== null && event.lastAssistantMessage !== null) {
-      const key = replyIntentKey(event);
-      const intent = this.#store.recordOutboundIntent({
-        idempotencyKey: key,
-        kind: "desktop-reply",
-        payload: { chatId, sourceMessageId },
-      });
-      if (intent.state !== "completed") {
-        const stream = await this.#sender.createReplyStream({
+    const sourceMessageId = (await this.#sendDeferredRequest(event, chatId)) ?? (await this.#sendSyntheticRequest(event, chatId));
+    const key = replyIntentKey(event);
+    await this.#runOutbound(key, "desktop-reply", { chatId, sourceMessageId }, async () => {
+      const stream = await this.#sender.createReplyStream({
           chatId,
           turnId: turnKey(event),
           sourceMessageId,
           idempotencyKey: key,
-        });
-        await stream.append(safeOutboundText(event.lastAssistantMessage));
-        await stream.finish();
-        this.#store.completeOutboundIntent(key);
-      }
-    }
-    return this.#claimSafePoint(event);
+      });
+      await stream.append(safeOutboundText(assistantMessage));
+      await stream.finish();
+      return {};
+    });
   }
 
-  #claimSafePoint(event: HookEnvelope): string | null {
-    if (event.stopHookActive) return null;
-    return this.#store.claimNextInput(event.sessionId)?.text ?? null;
+  async #sendSyntheticRequest(event: HookEnvelope, chatId: string): Promise<string> {
+    const synthetic = { ...event, prompt: "Codex 已完成本轮任务。" };
+    await this.#recordPrompt(synthetic);
+    const messageId = await this.#sendDeferredRequest(synthetic, chatId);
+    if (messageId === null) throw new Error("Cannot create a source message for a desktop reply");
+    return messageId;
+  }
+
+  #runOutbound<T extends object>(key: string, kind: string, payload: unknown, operation: () => Promise<T>): Promise<T> {
+    const running = this.#outbound.get(key) as Promise<T> | undefined;
+    if (running !== undefined) return running;
+    const result = (async () => {
+      const claimed = this.#store.claimOutboundIntentAttempt({
+        intent: { idempotencyKey: key, kind, payload },
+        ownerToken: this.#ownerToken,
+        now: Date.now(),
+        leaseExpiresAt: Date.now() + 15_000,
+      });
+      const messageId = messageIdFrom(claimed.intent);
+      if (claimed.intent.state === "completed") return (messageId === null ? {} : { messageId }) as T;
+      if (!claimed.acquired) throw new Error(`Outbound ${kind} is already in progress`);
+      try {
+        const value = await operation();
+        this.#store.completeOutboundIntentAttempt(key, this.#ownerToken, value);
+        return value;
+      } catch (error) {
+        this.#store.resetOutboundIntentAttempt(key, this.#ownerToken);
+        throw error;
+      }
+    })();
+    this.#outbound.set(key, result);
+    void result.finally(() => {
+      if (this.#outbound.get(key) === result) this.#outbound.delete(key);
+    }).catch(() => undefined);
+    return result;
   }
 }

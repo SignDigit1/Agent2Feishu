@@ -47,6 +47,7 @@ interface MessageReplyEnvelope {
     msg_type: "interactive" | "post";
     content: string;
     reply_in_thread: false;
+    uuid?: string;
   };
 }
 
@@ -102,6 +103,7 @@ export interface ReplyStreamOptions {
   sourceMessageId: string;
   footer?: ReplyCardFooter;
   initialState?: ReplyState;
+  replyUuid?: string;
 }
 
 type TerminalReplyState = "completed" | "failed" | "interrupted";
@@ -189,18 +191,19 @@ function settingsEnvelope(cardId: string, summary: string, sequence: number): Ca
   };
 }
 
-function interactiveReplyEnvelope(sourceMessageId: string, cardId: string): MessageReplyEnvelope {
+function interactiveReplyEnvelope(sourceMessageId: string, cardId: string, replyUuid?: string): MessageReplyEnvelope {
   return {
     path: { message_id: sourceMessageId },
     data: {
       msg_type: "interactive",
       content: JSON.stringify({ type: "card", data: { card_id: cardId } }),
       reply_in_thread: false,
+      ...(replyUuid === undefined ? {} : { uuid: replyUuid }),
     },
   };
 }
 
-function postReplyEnvelope(sourceMessageId: string, title: string, markdown: string): MessageReplyEnvelope {
+function postReplyEnvelope(sourceMessageId: string, title: string, markdown: string, replyUuid?: string): MessageReplyEnvelope {
   return {
     path: { message_id: sourceMessageId },
     data: {
@@ -209,6 +212,7 @@ function postReplyEnvelope(sourceMessageId: string, title: string, markdown: str
         zh_cn: { title, content: [[{ tag: "md", text: markdown }]] },
       }),
       reply_in_thread: false,
+      ...(replyUuid === undefined ? {} : { uuid: replyUuid }),
     },
   };
 }
@@ -314,6 +318,7 @@ export function createOfficialReplyTransport(client: Pick<Client, "cardkit" | "i
 export class ReplyStream {
   readonly #transport: ReplyTransport;
   readonly #sourceMessageId: string;
+  readonly #replyUuid: string | undefined;
   #footer: ReplyCardFooter;
   #state: ReplyState;
   #rawBody = "";
@@ -333,6 +338,7 @@ export class ReplyStream {
   constructor(options: ReplyStreamOptions) {
     this.#transport = options.transport;
     this.#sourceMessageId = options.sourceMessageId;
+    this.#replyUuid = options.replyUuid;
     this.#footer = options.footer ?? {};
     this.#state = options.initialState ?? "processing";
   }
@@ -558,7 +564,7 @@ export class ReplyStream {
     if (created.cardId === undefined || created.cardId.length === 0) throw new Error("card.create returned no card ID");
     const replied = await this.#send({
       operation: "message.reply",
-      envelope: interactiveReplyEnvelope(this.#sourceMessageId, created.cardId),
+      envelope: interactiveReplyEnvelope(this.#sourceMessageId, created.cardId, this.#replyUuid),
     });
     if (replied.messageId === undefined || replied.messageId.length === 0) throw new Error("message.reply returned no message ID");
     this.#cards.push({ cardId: created.cardId, messageId: replied.messageId });
@@ -569,13 +575,13 @@ export class ReplyStream {
     this.#fallbackPosted = true;
     const safeBody = redactForFeishu(this.#rawBody) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
     const chunks = splitToFit(safeBody, (chunk, index, total) => {
-      const envelope = postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, total), chunk);
+      const envelope = postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, total), chunk, this.#replyUuid);
       return envelopeBytes(envelope) <= REPLY_TRANSPORT_BUDGET_BYTES;
     });
     for (let index = 0; index < chunks.length; index += 1) {
       await this.#send({
         operation: "message.reply",
-        envelope: postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, chunks.length), chunks[index]!),
+        envelope: postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, chunks.length), chunks[index]!, this.#replyUuid),
       });
     }
   }

@@ -1,7 +1,15 @@
-import type { SyncStore } from "@codex-feishu/core/store";
+import { mkdir } from "node:fs/promises";
 
+import { CodexAppServer } from "@codex-feishu/codex/app-server";
+import { probeCompatibility } from "@codex-feishu/codex/compatibility";
+import { SyncStore } from "@codex-feishu/core/store";
+import { FeishuGroups, createOfficialFeishuGroupApi } from "@codex-feishu/feishu/groups";
+import { Client } from "@larksuiteoapi/node-sdk";
+
+import { createOfficialDesktopOutboundSender } from "./feishu-outbound.js";
 import { createHookIpcServer, type HookIpcServer } from "./ipc/server.js";
-import { DesktopOutboundOrchestrator, type DesktopOutboundOrchestratorOptions } from "./orchestrator.js";
+import { DesktopOutboundOrchestrator, type DesktopOutboundOrchestratorOptions, type DesktopThreadReader } from "./orchestrator.js";
+import { bridgeRuntimePaths, type BridgeRuntimePaths } from "./runtime-paths.js";
 
 export interface StartBridgeOptions extends DesktopOutboundOrchestratorOptions {
   installationNonce: string;
@@ -30,7 +38,7 @@ export async function startBridge(options: StartBridgeOptions): Promise<RunningB
     orchestrator,
     close() {
       closing ??= (async () => {
-        orchestrator.close();
+        await orchestrator.close();
         await closeIpc(ipc);
         await options.onClose?.();
       })();
@@ -41,4 +49,89 @@ export async function startBridge(options: StartBridgeOptions): Promise<RunningB
 
 async function closeIpc(ipc: HookIpcServer): Promise<void> {
   await ipc.close();
+}
+
+export interface ProductionBridgeOptions {
+  installationNonce: string;
+  ownerOpenId: string;
+  credentials: { appId: string; appSecret: string };
+  paths?: BridgeRuntimePaths;
+  createClient?(credentials: { appId: string; appSecret: string }): Pick<Client, "im" | "cardkit">;
+  startAppServer?(): Promise<CodexAppServer>;
+  probeCompatibility?(appServer: CodexAppServer): Promise<{ mode: "full" | "outbound-only" }>;
+  warn?(message: string): void;
+}
+
+/**
+ * Production composition for components available through Task 9. Credentials
+ * stay injected so later Keychain wiring remains outside this task.
+ */
+export async function startProductionBridge(options: ProductionBridgeOptions): Promise<RunningBridge> {
+  const paths = options.paths ?? bridgeRuntimePaths();
+  await mkdir(paths.applicationSupportDirectory, { recursive: true, mode: 0o700 });
+  const store = SyncStore.open(paths.databasePath);
+  let appServer: CodexAppServer | undefined;
+  try {
+    appServer = await (options.startAppServer ?? (() => CodexAppServer.start()))();
+    const compatibility = await (options.probeCompatibility ?? ((server) => probeCompatibility({ appServer: server })))(appServer);
+    const reader: DesktopThreadReader | null =
+      compatibility.mode === "full"
+        ? {
+            readThread: async (threadId) => {
+              const response = await appServer!.readThread(threadId);
+              return { thread: desktopThread(response.thread) };
+            },
+            listThreads: async (input) => {
+              const response = await appServer!.listThreads({
+                archived: input.archived,
+                cursor: input.cursor,
+                sourceKinds: ["vscode"],
+                useStateDbOnly: true,
+              });
+              return { data: response.data.map(desktopThread), nextCursor: response.nextCursor };
+            },
+          }
+        : null;
+    const client = (options.createClient ?? ((credentials) => new Client(credentials)))(options.credentials);
+    const groups = new FeishuGroups({
+      store,
+      api: createOfficialFeishuGroupApi(client),
+      ownerOpenId: options.ownerOpenId,
+    });
+    const bridge = await startBridge({
+      store,
+      threadReader: reader,
+      compatibility,
+      groups,
+      sender: createOfficialDesktopOutboundSender(client),
+      installationNonce: options.installationNonce,
+      runDirectory: paths.runDirectory,
+      warn: options.warn,
+      onClose: () => {
+        appServer?.stop();
+        store.close();
+      },
+    });
+    return bridge;
+  } catch (error) {
+    appServer?.stop();
+    store.close();
+    throw error;
+  }
+}
+
+function desktopThread(thread: {
+  id: string;
+  cwd: string;
+  name: string | null;
+  preview: string;
+  source: unknown;
+}): { id: string; cwd: string; name: string | null; preview: string; source: string } {
+  return {
+    id: thread.id,
+    cwd: thread.cwd,
+    name: thread.name,
+    preview: thread.preview,
+    source: thread.source === "vscode" ? "vscode" : "unknown",
+  };
 }

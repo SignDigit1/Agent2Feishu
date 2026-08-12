@@ -1067,6 +1067,14 @@ export class SyncStore {
   }
 
   claimStopHookDelivery(input: StopHookDeliveryInput): StopHookDeliveryResult {
+    return this.completeStopHookDelivery(input);
+  }
+
+  /**
+   * Persists a completed Stop delivery and claims its safe-point input in one
+   * SQLite transaction. Call this only after the hook's outbound work succeeds.
+   */
+  completeStopHookDelivery(input: StopHookDeliveryInput): StopHookDeliveryResult {
     const find = this.#db.prepare<[string], StopHookDeliveryRow>(`
       SELECT continuation_prompt
       FROM hook_deliveries
@@ -1090,6 +1098,17 @@ export class SyncStore {
       return { isNew: true, continuationPrompt };
     });
     return claim.immediate(input);
+  }
+
+  readStopHookDelivery(idempotencyKey: string): StopHookDeliveryResult | null {
+    const row = this.#db
+      .prepare<[string], StopHookDeliveryRow>(`
+        SELECT continuation_prompt
+        FROM hook_deliveries
+        WHERE idempotency_key = ?
+      `)
+      .get(idempotencyKey);
+    return row === undefined ? null : { isNew: false, continuationPrompt: row.continuation_prompt };
   }
 
   readIpcEndpointLease(name: string): IpcEndpointLease | null {

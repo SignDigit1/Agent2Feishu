@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./main": "./src/main.ts",
+    "./feishu-outbound": "./src/feishu-outbound.ts",
     "./orchestrator": "./src/orchestrator.ts",
     "./runtime-paths": "./src/runtime-paths.ts",
     "./ipc/protocol": "./src/ipc/protocol.ts",
@@ -18,6 +19,7 @@
     "@codex-feishu/codex": "workspace:*",
     "@codex-feishu/core": "workspace:*",
     "@codex-feishu/feishu": "workspace:*",
+    "@larksuiteoapi/node-sdk": "1.73.0",
     "zod": "4.4.3"
   }
 }
