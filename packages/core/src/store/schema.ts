@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -164,6 +164,14 @@ const SCHEMA_V4_OUTBOUND_INTENTS = `
   DROP TABLE outbound_intents_v3;
 `;
 
+const SCHEMA_V5 = `
+  CREATE TABLE outbound_intent_leases (
+    idempotency_key TEXT PRIMARY KEY REFERENCES outbound_intents(idempotency_key) ON DELETE CASCADE,
+    owner_token TEXT NOT NULL,
+    lease_expires_at INTEGER NOT NULL
+  );
+`;
+
 function hasTable(db: Database.Database, name: string): boolean {
   return (
     db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
@@ -199,6 +207,12 @@ export function migrateSchema(db: Database.Database): void {
       if (hasTable(db, "chats")) db.exec(SCHEMA_V4_CHATS);
       if (hasTable(db, "outbound_intents")) db.exec(SCHEMA_V4_OUTBOUND_INTENTS);
       db.pragma("user_version = 4");
+    })();
+  }
+  if (version < 5) {
+    db.transaction(() => {
+      db.exec(SCHEMA_V5);
+      db.pragma("user_version = 5");
     })();
   }
 }

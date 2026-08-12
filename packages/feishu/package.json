@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./channel": "./src/channel.ts",
+    "./groups": "./src/groups.ts",
     "./policy": "./src/policy.ts"
   },
   "scripts": {

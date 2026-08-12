@@ -46,6 +46,29 @@ export interface OutboundIntent {
   completedAt: number | null;
 }
 
+export interface OutboundIntentAttemptClaimInput {
+  intent: OutboundIntentInput;
+  ownerToken: string;
+  now: number;
+  leaseExpiresAt: number;
+}
+
+export interface OutboundIntentAttemptClaim {
+  intent: OutboundIntent;
+  acquired: boolean;
+  isNew: boolean;
+}
+
+export interface OutboundIntentAttemptCompletion {
+  intent: OutboundIntent;
+  completed: boolean;
+}
+
+export interface OutboundIntentAttemptConfirmation {
+  intent: OutboundIntent;
+  marked: boolean;
+}
+
 export interface ProjectPolicyInput {
   projectKey: string;
   accessMode: AccessMode;
@@ -116,6 +139,11 @@ interface OutboundIntentRow {
   result_json: string | null;
   created_at: number;
   completed_at: number | null;
+}
+
+interface OutboundIntentLeaseRow {
+  owner_token: string;
+  lease_expires_at: number;
 }
 
 function outboundIntentFromRow(row: OutboundIntentRow): OutboundIntent {
@@ -281,6 +309,40 @@ export class SyncStore {
         };
   }
 
+  freezeChatMapping(chatId: string): ThreadChatMapping | null {
+    this.#db
+      .prepare<[string]>("UPDATE chats SET state = 'frozen' WHERE chat_id = ? AND state IN ('active', 'inactive')")
+      .run(chatId);
+    const row = this.#db
+      .prepare<
+        [string],
+        {
+          thread_id: string;
+          chat_id: string;
+          project_key: string;
+          expected_name: string | null;
+          state: ThreadChatMappingState;
+        }
+      >(`
+        SELECT chats.thread_id, chats.chat_id, threads.project_key, chats.expected_name, chats.state
+        FROM chats
+        INNER JOIN threads ON threads.thread_id = chats.thread_id
+        WHERE chats.chat_id = ?
+        ORDER BY chats.id DESC
+        LIMIT 1
+      `)
+      .get(chatId);
+    return row === undefined
+      ? null
+      : {
+          threadId: row.thread_id,
+          chatId: row.chat_id,
+          projectKey: row.project_key,
+          expectedName: row.expected_name,
+          state: row.state,
+        };
+  }
+
   updateChatExpectedName(chatId: string, expectedName: string): boolean {
     return (
       this.#db
@@ -336,15 +398,129 @@ export class SyncStore {
     return row === undefined ? null : outboundIntentFromRow(row);
   }
 
+  claimOutboundIntentAttempt(input: OutboundIntentAttemptClaimInput): OutboundIntentAttemptClaim {
+    const claim = this.#db.transaction((claimInput: OutboundIntentAttemptClaimInput) => {
+      let intent = this.findOutboundIntent(claimInput.intent.idempotencyKey);
+      let isNew = false;
+      if (intent === null) {
+        this.#db
+          .prepare<[string, string, string, number]>(`
+            INSERT INTO outbound_intents (
+              idempotency_key, kind, payload_json, state, created_at
+            ) VALUES (?, ?, ?, 'pending', ?)
+          `)
+          .run(
+            claimInput.intent.idempotencyKey,
+            claimInput.intent.kind,
+            JSON.stringify(claimInput.intent.payload),
+            claimInput.intent.createdAt ?? claimInput.now,
+          );
+        intent = this.findOutboundIntent(claimInput.intent.idempotencyKey);
+        if (intent === null) throw new Error("Failed to persist outbound intent");
+        isNew = true;
+      }
+      if (intent.state !== "pending") return { intent, acquired: false, isNew };
+
+      const existingLease = this.#db
+        .prepare<[string], OutboundIntentLeaseRow>(`
+          SELECT owner_token, lease_expires_at
+          FROM outbound_intent_leases
+          WHERE idempotency_key = ?
+        `)
+        .get(intent.idempotencyKey);
+      if (
+        existingLease !== undefined &&
+        existingLease.owner_token !== claimInput.ownerToken &&
+        existingLease.lease_expires_at > claimInput.now
+      ) {
+        return { intent, acquired: false, isNew };
+      }
+
+      this.#db
+        .prepare<[string, string, number]>(`
+          INSERT INTO outbound_intent_leases (idempotency_key, owner_token, lease_expires_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(idempotency_key) DO UPDATE SET
+            owner_token = excluded.owner_token,
+            lease_expires_at = excluded.lease_expires_at
+        `)
+        .run(intent.idempotencyKey, claimInput.ownerToken, claimInput.leaseExpiresAt);
+      return { intent, acquired: true, isNew };
+    });
+    return claim.immediate(input);
+  }
+
+  completeOutboundIntentAttempt(
+    idempotencyKey: string,
+    ownerToken: string,
+    result: unknown = null,
+    completedAt = Date.now(),
+  ): OutboundIntentAttemptCompletion {
+    const complete = this.#db.transaction(() => {
+      const updated = this.#db
+        .prepare<[string, number, string, string]>(`
+          UPDATE outbound_intents
+          SET state = 'completed', result_json = ?, completed_at = ?
+          WHERE idempotency_key = ?
+            AND state = 'pending'
+            AND EXISTS (
+              SELECT 1 FROM outbound_intent_leases
+              WHERE outbound_intent_leases.idempotency_key = outbound_intents.idempotency_key
+                AND outbound_intent_leases.owner_token = ?
+            )
+        `)
+        .run(JSON.stringify(result), completedAt, idempotencyKey, ownerToken);
+      if (updated.changes === 1) {
+        this.#db.prepare<[string]>("DELETE FROM outbound_intent_leases WHERE idempotency_key = ?").run(idempotencyKey);
+      }
+      const intent = this.findOutboundIntent(idempotencyKey);
+      if (intent === null) throw new Error(`Unknown outbound intent: ${idempotencyKey}`);
+      return { intent, completed: updated.changes === 1 };
+    });
+    return complete.immediate();
+  }
+
+  markOutboundIntentAttemptNeedsConfirmation(
+    idempotencyKey: string,
+    ownerToken: string,
+  ): OutboundIntentAttemptConfirmation {
+    const mark = this.#db.transaction(() => {
+      const updated = this.#db
+        .prepare<[string, string]>(`
+          UPDATE outbound_intents
+          SET state = 'needs_confirmation'
+          WHERE idempotency_key = ?
+            AND state = 'pending'
+            AND EXISTS (
+              SELECT 1 FROM outbound_intent_leases
+              WHERE outbound_intent_leases.idempotency_key = outbound_intents.idempotency_key
+                AND outbound_intent_leases.owner_token = ?
+            )
+        `)
+        .run(idempotencyKey, ownerToken);
+      if (updated.changes === 1) {
+        this.#db.prepare<[string]>("DELETE FROM outbound_intent_leases WHERE idempotency_key = ?").run(idempotencyKey);
+      }
+      const intent = this.findOutboundIntent(idempotencyKey);
+      if (intent === null) throw new Error(`Unknown outbound intent: ${idempotencyKey}`);
+      return { intent, marked: updated.changes === 1 };
+    });
+    return mark.immediate();
+  }
+
   markOutboundIntentNeedsConfirmation(idempotencyKey: string): OutboundIntent {
-    this.#db
-      .prepare<[string]>(`
-        UPDATE outbound_intents
-        SET state = 'needs_confirmation'
-        WHERE idempotency_key = ? AND state = 'pending'
-      `)
-      .run(idempotencyKey);
-    const intent = this.findOutboundIntent(idempotencyKey);
+    const mark = this.#db.transaction(() => {
+      this.#db
+        .prepare<[string]>(`
+          UPDATE outbound_intents
+          SET state = 'needs_confirmation'
+          WHERE idempotency_key = ? AND state = 'pending'
+        `)
+        .run(idempotencyKey);
+      this.#db.prepare<[string]>("DELETE FROM outbound_intent_leases WHERE idempotency_key = ?").run(idempotencyKey);
+      return this.findOutboundIntent(idempotencyKey);
+    });
+    const intent = mark();
     if (intent === null) throw new Error(`Unknown outbound intent: ${idempotencyKey}`);
     return intent;
   }
@@ -358,6 +534,7 @@ export class SyncStore {
           WHERE idempotency_key = ? AND state = 'pending'
         `)
         .run(JSON.stringify(result), completedAt, idempotencyKey);
+      this.#db.prepare<[string]>("DELETE FROM outbound_intent_leases WHERE idempotency_key = ?").run(idempotencyKey);
       const row = this.#db
         .prepare<[string], OutboundIntentRow>(`
           SELECT idempotency_key, kind, payload_json, state, result_json, created_at, completed_at

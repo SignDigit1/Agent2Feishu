@@ -51,7 +51,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(4);
+    expect(raw.pragma("user_version", { simple: true })).toBe(5);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -230,6 +230,51 @@ describe("SyncStore", () => {
     store.bindThreadChat({ threadId: "thr-2", chatId: "oc-2", projectKey: "p-2" });
     expect(store.markChatMappingState("oc-2", "inactive")?.state).toBe("inactive");
     expect(store.findActiveThreadByChatId("oc-2")).toBeNull();
+  });
+
+  it("claims one persisted outbound attempt lease and transfers it only after expiry", () => {
+    // Break caught: two bridge processes both own and execute the same pending external mutation.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-outbound-lease-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const first = openStore(path);
+    const second = openStore(path);
+    const intent = {
+      idempotencyKey: "create-chat-lease",
+      kind: "create-chat",
+      payload: { expectedName: "project | title" },
+      createdAt: 100,
+    };
+
+    expect(
+      first.claimOutboundIntentAttempt({ intent, ownerToken: "owner-1", now: 100, leaseExpiresAt: 1_100 }),
+    ).toMatchObject({ acquired: true, isNew: true });
+    expect(
+      second.claimOutboundIntentAttempt({ intent, ownerToken: "owner-2", now: 101, leaseExpiresAt: 1_101 }),
+    ).toMatchObject({ acquired: false, isNew: false });
+    expect(
+      second.claimOutboundIntentAttempt({ intent, ownerToken: "owner-2", now: 1_101, leaseExpiresAt: 2_101 }),
+    ).toMatchObject({ acquired: true, isNew: false });
+
+    expect(first.completeOutboundIntentAttempt("create-chat-lease", "owner-1", { chatId: "stale" }, 1_102)).toMatchObject({
+      completed: false,
+      intent: { state: "pending" },
+    });
+    expect(second.completeOutboundIntentAttempt("create-chat-lease", "owner-2", { chatId: "fresh" }, 1_103)).toMatchObject({
+      completed: true,
+      intent: { state: "completed", result: { chatId: "fresh" } },
+    });
+  });
+
+  it("freezes either an active or inactive mapping terminally", () => {
+    // Break caught: bot-leave racing a not-found transition leaves replacement creation enabled.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-active", chatId: "oc-active", projectKey: "p" });
+    store.bindThreadChat({ threadId: "thr-inactive", chatId: "oc-inactive", projectKey: "p" });
+    store.markChatMappingState("oc-inactive", "inactive");
+
+    expect(store.freezeChatMapping("oc-active")?.state).toBe("frozen");
+    expect(store.freezeChatMapping("oc-inactive")?.state).toBe("frozen");
   });
 
   it("atomically caches the exact Stop continuation while leaving the next input queued", () => {
