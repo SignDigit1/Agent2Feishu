@@ -63,6 +63,22 @@ export interface AuditEvent {
   createdAt: number;
 }
 
+export interface StopHookDeliveryInput {
+  idempotencyKey: string;
+  threadId: string;
+  allowContinuation: boolean;
+  createdAt?: number;
+}
+
+export interface StopHookDeliveryResult {
+  isNew: boolean;
+  continuationPrompt: string | null;
+}
+
+interface StopHookDeliveryRow {
+  continuation_prompt: string | null;
+}
+
 interface OutboundIntentRow {
   idempotency_key: string;
   kind: string;
@@ -217,6 +233,32 @@ export class SyncStore {
 
   claimNextInput(threadId: string): PendingInput | null {
     return this.#queue.claimNext(threadId);
+  }
+
+  claimStopHookDelivery(input: StopHookDeliveryInput): StopHookDeliveryResult {
+    const find = this.#db.prepare<[string], StopHookDeliveryRow>(`
+      SELECT continuation_prompt
+      FROM hook_deliveries
+      WHERE idempotency_key = ?
+    `);
+    const claim = this.#db.transaction((deliveryInput: StopHookDeliveryInput) => {
+      const existing = find.get(deliveryInput.idempotencyKey);
+      if (existing !== undefined) {
+        return { isNew: false, continuationPrompt: existing.continuation_prompt };
+      }
+
+      const continuationPrompt = deliveryInput.allowContinuation
+        ? this.#queue.claimNext(deliveryInput.threadId)?.text ?? null
+        : null;
+      this.#db
+        .prepare<[string, string | null, number]>(`
+          INSERT INTO hook_deliveries (idempotency_key, continuation_prompt, created_at)
+          VALUES (?, ?, ?)
+        `)
+        .run(deliveryInput.idempotencyKey, continuationPrompt, deliveryInput.createdAt ?? Date.now());
+      return { isNew: true, continuationPrompt };
+    });
+    return claim.immediate(input);
   }
 
   saveProjectPolicy(input: ProjectPolicyInput): ProjectPolicy {

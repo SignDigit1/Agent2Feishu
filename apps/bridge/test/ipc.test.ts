@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { chmod, lstat, mkdtemp, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, rm, unlink } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +14,7 @@ import { createHookIpcServer, type HookIpcServer } from "../src/ipc/server.js";
 const installationNonce = "0123456789abcdef0123456789abcdef";
 const tempDirectories: string[] = [];
 const openServers: HookIpcServer[] = [];
+const openStores: SyncStore[] = [];
 
 const stopHook = {
   sessionId: "thr-1",
@@ -32,6 +33,12 @@ async function makeRunDirectory(): Promise<string> {
   return path.join(root, "run");
 }
 
+function openStore(databasePath = ":memory:"): SyncStore {
+  const store = SyncStore.open(databasePath);
+  openStores.push(store);
+  return store;
+}
+
 function exchange(socketPath: string, line: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath);
@@ -44,6 +51,33 @@ function exchange(socketPath: string, line: string): Promise<string> {
     socket.on("end", () => resolve(response));
     socket.on("error", reject);
   });
+}
+
+async function listen(server: net.Server, socketPath: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+}
+
+async function closeNetServer(server: net.Server): Promise<void> {
+  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+}
+
+function connectPartialPeer(socketPath: string, content: string): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(socketPath);
+    socket.once("connect", () => {
+      socket.write(content);
+      resolve(socket);
+    });
+    socket.once("error", reject);
+  });
+}
+
+function waitForSocketClose(socket: net.Socket): Promise<void> {
+  if (socket.destroyed) return Promise.resolve();
+  return new Promise((resolve) => socket.once("close", () => resolve()));
 }
 
 function requestLine(payload = stopHook, nonce = installationNonce): string {
@@ -79,6 +113,7 @@ function runHookClient(input: string, socketPath: string): Promise<{ stdout: str
 
 afterEach(async () => {
   await Promise.all(openServers.splice(0).map((server) => server.close()));
+  for (const store of openStores.splice(0)) store.close();
   await Promise.all(tempDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
@@ -88,6 +123,7 @@ describe("hook IPC server", () => {
     const server = await createHookIpcServer({
       runDirectory,
       installationNonce,
+      syncStore: openStore(),
       onHook: async () => ({ continuationPrompt: null }),
     });
     openServers.push(server);
@@ -96,8 +132,89 @@ describe("hook IPC server", () => {
     expect((await lstat(server.socketPath)).mode & 0o777).toBe(0o600);
   });
 
-  it("authenticates hook requests and returns one queued continuation across duplicate Stop delivery", async () => {
-    const store = SyncStore.open(":memory:");
+  it("refuses to unlink and replace a live Unix-socket endpoint", async () => {
+    const runDirectory = await makeRunDirectory();
+    await chmod(path.dirname(runDirectory), 0o700);
+    await mkdir(runDirectory, { mode: 0o700 });
+    const socketPath = path.join(runDirectory, "bridge.sock");
+    const liveServer = net.createServer((socket) => socket.end());
+    await listen(liveServer, socketPath);
+
+    await expect(
+      createHookIpcServer({
+        runDirectory,
+        installationNonce,
+        syncStore: openStore(),
+        onHook: async () => ({ continuationPrompt: null }),
+      }),
+    ).rejects.toThrow(/already in use|live/i);
+    expect((await lstat(socketPath)).isSocket()).toBe(true);
+
+    await closeNetServer(liveServer);
+  });
+
+  it("does not unlink a replacement socket when an older server closes", async () => {
+    const runDirectory = await makeRunDirectory();
+    const oldServer = await createHookIpcServer({
+      runDirectory,
+      installationNonce,
+      syncStore: openStore(),
+      onHook: async () => ({ continuationPrompt: null }),
+    });
+    await unlink(oldServer.socketPath);
+    const replacement = await createHookIpcServer({
+      runDirectory,
+      installationNonce,
+      syncStore: openStore(),
+      onHook: async () => ({ continuationPrompt: null }),
+    });
+    openServers.push(replacement);
+
+    await oldServer.close();
+
+    expect((await lstat(replacement.socketPath)).isSocket()).toBe(true);
+    expect(JSON.parse(await exchange(replacement.socketPath, requestLine()))).toEqual({ continuationPrompt: null });
+  });
+
+  it("expires a partial JSONL peer that never sends a newline", async () => {
+    const server = await createHookIpcServer({
+      runDirectory: await makeRunDirectory(),
+      installationNonce,
+      syncStore: openStore(),
+      requestTimeoutMs: 50,
+      onHook: async () => ({ continuationPrompt: null }),
+    });
+    openServers.push(server);
+    const socket = await connectPartialPeer(server.socketPath, "{\"nonce\":");
+
+    const startedAt = performance.now();
+    await waitForSocketClose(socket);
+
+    expect(performance.now() - startedAt).toBeLessThan(500);
+  });
+
+  it("destroys an idle peer so server close stays bounded", async () => {
+    const server = await createHookIpcServer({
+      runDirectory: await makeRunDirectory(),
+      installationNonce,
+      syncStore: openStore(),
+      requestTimeoutMs: 5_000,
+      onHook: async () => ({ continuationPrompt: null }),
+    });
+    const socket = await connectPartialPeer(server.socketPath, "{");
+    const peerClosed = waitForSocketClose(socket);
+
+    const startedAt = performance.now();
+    await server.close();
+    await peerClosed;
+
+    expect(performance.now() - startedAt).toBeLessThan(500);
+  });
+
+  it("returns the exact first continuation for duplicate Stop delivery across daemon restart", async () => {
+    const runDirectory = await makeRunDirectory();
+    const databasePath = path.join(path.dirname(runDirectory), "sync.sqlite");
+    const store = openStore(databasePath);
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1" });
     store.enqueueInput({
       threadId: "thr-1",
@@ -106,22 +223,71 @@ describe("hook IPC server", () => {
       text: "next requirement",
       attachments: [],
     });
+    store.enqueueInput({
+      threadId: "thr-1",
+      messageId: "msg-2",
+      createdAt: 2,
+      text: "second requirement",
+      attachments: [],
+    });
     const server = await createHookIpcServer({
-      runDirectory: await makeRunDirectory(),
+      runDirectory,
       installationNonce,
-      onHook: async (event) => ({
-        continuationPrompt:
-          event.event === "Stop" && !event.stopHookActive ? store.claimNextInput(event.sessionId)?.text ?? null : null,
-      }),
+      syncStore: store,
+      onHook: async () => ({ continuationPrompt: null }),
     });
     openServers.push(server);
 
     const first = JSON.parse(await exchange(server.socketPath, requestLine())) as HookIpcResponse;
     const duplicate = JSON.parse(await exchange(server.socketPath, requestLine())) as HookIpcResponse;
-
     expect(first).toEqual({ continuationPrompt: "next requirement" });
-    expect(duplicate).toEqual({ continuationPrompt: null });
+    expect(duplicate).toEqual(first);
+
+    await server.close();
     store.close();
+    openStores.splice(openStores.indexOf(store), 1);
+
+    const reopenedStore = openStore(databasePath);
+    const restartedServer = await createHookIpcServer({
+      runDirectory,
+      installationNonce,
+      syncStore: reopenedStore,
+      onHook: async () => ({ continuationPrompt: null }),
+    });
+    openServers.push(restartedServer);
+
+    const duplicateAfterRestart = JSON.parse(
+      await exchange(restartedServer.socketPath, requestLine()),
+    ) as HookIpcResponse;
+    const nextTurn = JSON.parse(
+      await exchange(restartedServer.socketPath, requestLine({ ...stopHook, turnId: "turn-2" })),
+    ) as HookIpcResponse;
+    expect(duplicateAfterRestart).toEqual(first);
+    expect(nextTurn).toEqual({ continuationPrompt: "second requirement" });
+  });
+
+  it("delivers repeated PostToolUse events without applying Stop idempotency", async () => {
+    let handled = 0;
+    const server = await createHookIpcServer({
+      runDirectory: await makeRunDirectory(),
+      installationNonce,
+      syncStore: openStore(),
+      onHook: async () => {
+        handled += 1;
+        return { continuationPrompt: null };
+      },
+    });
+    openServers.push(server);
+    const postToolUse = {
+      ...stopHook,
+      event: "PostToolUse" as const,
+      lastAssistantMessage: null,
+    };
+
+    await exchange(server.socketPath, requestLine(postToolUse));
+    await exchange(server.socketPath, requestLine(postToolUse));
+
+    expect(handled).toBe(2);
   });
 
   it("rejects a missing or incorrect installation nonce before invoking the hook handler", async () => {
@@ -129,6 +295,7 @@ describe("hook IPC server", () => {
     const server = await createHookIpcServer({
       runDirectory: await makeRunDirectory(),
       installationNonce,
+      syncStore: openStore(),
       onHook: async () => {
         handled += 1;
         return { continuationPrompt: null };
@@ -147,6 +314,7 @@ describe("hook IPC server", () => {
     const server = await createHookIpcServer({
       runDirectory: await makeRunDirectory(),
       installationNonce,
+      syncStore: openStore(),
       onHook: async () => {
         handled += 1;
         return { continuationPrompt: null };
@@ -165,6 +333,7 @@ describe("hook IPC server", () => {
     const server = await createHookIpcServer({
       runDirectory: await makeRunDirectory(),
       installationNonce,
+      syncStore: openStore(),
       onHook: async () => ({ continuationPrompt: null }),
     });
     openServers.push(server);

@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -100,17 +100,29 @@ const SCHEMA_V1 = `
   );
 `;
 
+const SCHEMA_V2 = `
+  CREATE TABLE hook_deliveries (
+    idempotency_key TEXT PRIMARY KEY,
+    continuation_prompt TEXT,
+    created_at INTEGER NOT NULL
+  );
+`;
+
 export function migrateSchema(db: Database.Database): void {
   const version = db.pragma("user_version", { simple: true }) as number;
   if (version > SCHEMA_VERSION) {
     throw new Error(`Unsupported database schema version ${version}`);
   }
-  if (version === SCHEMA_VERSION) {
-    return;
+  if (version < 1) {
+    db.transaction(() => {
+      db.exec(SCHEMA_V1);
+      db.pragma("user_version = 1");
+    })();
   }
-
-  db.transaction(() => {
-    db.exec(SCHEMA_V1);
-    db.pragma(`user_version = ${SCHEMA_VERSION}`);
-  })();
+  if (version < 2) {
+    db.transaction(() => {
+      db.exec(SCHEMA_V2);
+      db.pragma("user_version = 2");
+    })();
+  }
 }

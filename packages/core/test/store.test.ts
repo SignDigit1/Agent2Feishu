@@ -25,6 +25,39 @@ afterEach(() => {
 });
 
 describe("SyncStore", () => {
+  it("migrates an existing schema-v1 database to persistent hook deliveries", () => {
+    // Break caught: bumping the fresh schema without upgrading databases already installed at version 1.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-schema-v1-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const legacy = new Database(path);
+    legacy.exec(`
+      CREATE TABLE pending_inputs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL,
+        message_id TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        attachments_json TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending',
+        claimed_at INTEGER
+      )
+    `);
+    legacy.pragma("user_version = 1");
+    legacy.close();
+
+    const migrated = openStore(path);
+    migrated.close();
+    openStores.splice(openStores.indexOf(migrated), 1);
+
+    const raw = new Database(path, { readonly: true });
+    expect(raw.pragma("user_version", { simple: true })).toBe(2);
+    expect(
+      raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
+    ).toEqual({ name: "hook_deliveries" });
+    raw.close();
+  });
+
   it("claims an inbound event or message only once", () => {
     // Break caught: retrying either a repeated Feishu event or the same message under a new event ID.
     const store = openStore();
@@ -127,6 +160,39 @@ describe("SyncStore", () => {
       result: null,
       completedAt: null,
     });
+  });
+
+  it("atomically caches the exact Stop continuation while leaving the next input queued", () => {
+    // Break caught: a replayed Stop claiming a second pending input instead of returning its persisted first result.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "p-1" });
+    store.enqueueInput({ threadId: "thr-1", messageId: "msg-1", createdAt: 1, text: "first", attachments: [] });
+    store.enqueueInput({ threadId: "thr-1", messageId: "msg-2", createdAt: 2, text: "second", attachments: [] });
+
+    expect(
+      store.claimStopHookDelivery({
+        idempotencyKey: "Stop\u0000thr-1\u0000turn-1\u00000",
+        threadId: "thr-1",
+        allowContinuation: true,
+        createdAt: 10,
+      }),
+    ).toEqual({ isNew: true, continuationPrompt: "first" });
+    expect(
+      store.claimStopHookDelivery({
+        idempotencyKey: "Stop\u0000thr-1\u0000turn-1\u00000",
+        threadId: "thr-1",
+        allowContinuation: true,
+        createdAt: 20,
+      }),
+    ).toEqual({ isNew: false, continuationPrompt: "first" });
+    expect(
+      store.claimStopHookDelivery({
+        idempotencyKey: "Stop\u0000thr-1\u0000turn-2\u00000",
+        threadId: "thr-1",
+        allowContinuation: true,
+        createdAt: 30,
+      }),
+    ).toEqual({ isNew: true, continuationPrompt: "second" });
   });
 
   it("upserts project policy and appends audit events", () => {
