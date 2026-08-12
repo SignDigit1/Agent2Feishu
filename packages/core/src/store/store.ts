@@ -275,6 +275,37 @@ export class SyncStore {
         };
   }
 
+  findChatMappingByChatId(chatId: string): ThreadChatMapping | null {
+    const row = this.#db
+      .prepare<
+        [string],
+        {
+          thread_id: string;
+          chat_id: string;
+          project_key: string;
+          expected_name: string | null;
+          state: ThreadChatMappingState;
+        }
+      >(`
+        SELECT chats.thread_id, chats.chat_id, threads.project_key, chats.expected_name, chats.state
+        FROM chats
+        INNER JOIN threads ON threads.thread_id = chats.thread_id
+        WHERE chats.chat_id = ?
+        ORDER BY chats.id DESC
+        LIMIT 1
+      `)
+      .get(chatId);
+    return row === undefined
+      ? null
+      : {
+          threadId: row.thread_id,
+          chatId: row.chat_id,
+          projectKey: row.project_key,
+          expectedName: row.expected_name,
+          state: row.state,
+        };
+  }
+
   markChatMappingState(chatId: string, state: ThreadChatMappingState): ThreadChatMapping | null {
     this.#db
       .prepare<[ThreadChatMappingState, string]>("UPDATE chats SET state = ? WHERE chat_id = ? AND state = 'active'")
@@ -311,36 +342,18 @@ export class SyncStore {
 
   freezeChatMapping(chatId: string): ThreadChatMapping | null {
     this.#db
-      .prepare<[string]>("UPDATE chats SET state = 'frozen' WHERE chat_id = ? AND state IN ('active', 'inactive')")
-      .run(chatId);
-    const row = this.#db
-      .prepare<
-        [string],
-        {
-          thread_id: string;
-          chat_id: string;
-          project_key: string;
-          expected_name: string | null;
-          state: ThreadChatMappingState;
-        }
-      >(`
-        SELECT chats.thread_id, chats.chat_id, threads.project_key, chats.expected_name, chats.state
-        FROM chats
-        INNER JOIN threads ON threads.thread_id = chats.thread_id
-        WHERE chats.chat_id = ?
-        ORDER BY chats.id DESC
-        LIMIT 1
+      .prepare<[string]>(`
+        UPDATE chats
+        SET state = 'frozen'
+        WHERE id = (
+          SELECT id FROM chats
+          WHERE chat_id = ? AND state IN ('active', 'inactive')
+          ORDER BY CASE state WHEN 'active' THEN 0 ELSE 1 END, id DESC
+          LIMIT 1
+        )
       `)
-      .get(chatId);
-    return row === undefined
-      ? null
-      : {
-          threadId: row.thread_id,
-          chatId: row.chat_id,
-          projectKey: row.project_key,
-          expectedName: row.expected_name,
-          state: row.state,
-        };
+      .run(chatId);
+    return this.findChatMappingByChatId(chatId);
   }
 
   updateChatExpectedName(chatId: string, expectedName: string): boolean {
@@ -448,6 +461,57 @@ export class SyncStore {
       return { intent, acquired: true, isNew };
     });
     return claim.immediate(input);
+  }
+
+  renewOutboundIntentAttempt(idempotencyKey: string, ownerToken: string, leaseExpiresAt: number): boolean {
+    return (
+      this.#db
+        .prepare<[number, string, string]>(`
+          UPDATE outbound_intent_leases
+          SET lease_expires_at = ?
+          WHERE idempotency_key = ?
+            AND owner_token = ?
+            AND EXISTS (
+              SELECT 1 FROM outbound_intents
+              WHERE outbound_intents.idempotency_key = outbound_intent_leases.idempotency_key
+                AND outbound_intents.state = 'pending'
+            )
+        `)
+        .run(leaseExpiresAt, idempotencyKey, ownerToken).changes === 1
+    );
+  }
+
+  releaseOutboundIntentAttempt(idempotencyKey: string, ownerToken: string): boolean {
+    return (
+      this.#db
+        .prepare<[string, string]>(`
+          DELETE FROM outbound_intent_leases
+          WHERE idempotency_key = ? AND owner_token = ?
+        `)
+        .run(idempotencyKey, ownerToken).changes === 1
+    );
+  }
+
+  resetOutboundIntentAttempt(idempotencyKey: string, ownerToken: string): boolean {
+    const reset = this.#db.transaction(() => {
+      const owned = this.#db
+        .prepare<[string, string], { idempotency_key: string }>(`
+          SELECT idempotency_key
+          FROM outbound_intent_leases
+          WHERE idempotency_key = ? AND owner_token = ?
+        `)
+        .get(idempotencyKey, ownerToken);
+      if (owned === undefined) return false;
+      return (
+        this.#db
+          .prepare<[string]>(`
+            DELETE FROM outbound_intents
+            WHERE idempotency_key = ? AND state = 'pending'
+          `)
+          .run(idempotencyKey).changes === 1
+      );
+    });
+    return reset.immediate();
   }
 
   completeOutboundIntentAttempt(

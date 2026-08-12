@@ -6,6 +6,7 @@ import type { Client } from "@larksuiteoapi/node-sdk";
 
 const CREATE_RECONCILIATION_WINDOW_MS = 60_000;
 const CREATE_ATTEMPT_LEASE_MS = 15_000;
+const CREATE_ATTEMPT_HEARTBEAT_MS = 5_000;
 const NAME_DEBOUNCE_MS = 5_000;
 const MAX_SEARCH_PAGES = 20;
 
@@ -78,12 +79,20 @@ interface RenameWaiter {
 }
 
 interface RenameJob {
+  chatId: string;
   version: number;
   summary: ThreadGroupSummary;
   waiters: RenameWaiter[];
   timer: ReturnType<typeof setTimeout> | undefined;
   running: boolean;
   ready: boolean;
+  freezeRequested: boolean;
+  settledWaiters: Array<() => void>;
+}
+
+export interface FeishuGroupTimers {
+  setInterval(callback: () => void, milliseconds: number): ReturnType<typeof setInterval>;
+  clearInterval(handle: ReturnType<typeof setInterval>): void;
 }
 
 interface FeishuGroupsOptions {
@@ -92,6 +101,7 @@ interface FeishuGroupsOptions {
   ownerOpenId: string;
   now?: () => number;
   ownerToken?: string;
+  timers?: FeishuGroupTimers;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -168,6 +178,7 @@ export class FeishuGroups {
   readonly #ownerOpenId: string;
   readonly #now: () => number;
   readonly #ownerToken: string;
+  readonly #timers: FeishuGroupTimers;
   readonly #creates = new Map<string, Promise<{ chatId: string }>>();
   readonly #renames = new Map<string, RenameJob>();
 
@@ -177,6 +188,7 @@ export class FeishuGroups {
     this.#ownerOpenId = options.ownerOpenId;
     this.#now = options.now ?? Date.now;
     this.#ownerToken = options.ownerToken ?? randomUUID();
+    this.#timers = options.timers ?? { setInterval, clearInterval };
   }
 
   ensureChatForFirstReply(summary: ThreadGroupSummary): Promise<{ chatId: string }> {
@@ -229,18 +241,40 @@ export class FeishuGroups {
       return { chatId };
     }
     if (!claim.acquired) throw new GroupCreationInProgressError(summary.threadId);
-    if (!claim.isNew) return this.#reconcilePendingCreation(summary, intent, payload);
+    if (!claim.isNew) {
+      return this.#withAttemptHeartbeat(intent.idempotencyKey, () =>
+        this.#reconcilePendingCreation(summary, intent, payload),
+      );
+    }
 
+    return this.#withAttemptHeartbeat(intent.idempotencyKey, async () => {
+      try {
+        const created = await this.#api.createChat({
+          name: payload.expectedName,
+          memberOpenIds: [this.#ownerOpenId],
+          uuid: payload.uuid,
+        });
+        return this.#completeAndBind(summary, intentKey, payload, created.chatId);
+      } catch (error) {
+        if (isAmbiguousMutationError(error)) return this.#reconcilePendingCreation(summary, intent, payload);
+        this.#store.resetOutboundIntentAttempt(intent.idempotencyKey, this.#ownerToken);
+        throw error;
+      }
+    });
+  }
+
+  async #withAttemptHeartbeat<T>(idempotencyKey: string, operation: () => Promise<T>): Promise<T> {
+    const heartbeat = this.#timers.setInterval(() => {
+      this.#store.renewOutboundIntentAttempt(
+        idempotencyKey,
+        this.#ownerToken,
+        this.#now() + CREATE_ATTEMPT_LEASE_MS,
+      );
+    }, CREATE_ATTEMPT_HEARTBEAT_MS);
     try {
-      const created = await this.#api.createChat({
-        name: payload.expectedName,
-        memberOpenIds: [this.#ownerOpenId],
-        uuid: payload.uuid,
-      });
-      return this.#completeAndBind(summary, intentKey, payload, created.chatId);
-    } catch (error) {
-      if (!isAmbiguousMutationError(error)) throw error;
-      return this.#reconcilePendingCreation(summary, intent, payload);
+      return await operation();
+    } finally {
+      this.#timers.clearInterval(heartbeat);
     }
   }
 
@@ -308,8 +342,37 @@ export class FeishuGroups {
     return new Promise<NameReconcileResult>((resolve, reject) => {
       let job = this.#renames.get(summary.threadId);
       if (job === undefined) {
-        job = { version: 0, summary, waiters: [], timer: undefined, running: false, ready: false };
+        job = {
+          chatId: mapping.chatId,
+          version: 0,
+          summary,
+          waiters: [],
+          timer: undefined,
+          running: false,
+          ready: false,
+          freezeRequested: false,
+          settledWaiters: [],
+        };
         this.#renames.set(summary.threadId, job);
+      }
+      if (job.chatId !== mapping.chatId) {
+        for (const waiter of job.waiters) waiter.resolve("inactive");
+        job = {
+          chatId: mapping.chatId,
+          version: 0,
+          summary,
+          waiters: [],
+          timer: undefined,
+          running: false,
+          ready: false,
+          freezeRequested: false,
+          settledWaiters: [],
+        };
+        this.#renames.set(summary.threadId, job);
+      }
+      if (job.freezeRequested) {
+        job.waiters.push({ resolve, reject });
+        return;
       }
       job.version += 1;
       job.summary = summary;
@@ -329,16 +392,26 @@ export class FeishuGroups {
     });
   }
 
-  freezeChatMapping(chatId: string): boolean {
-    const mapping = this.#store.freezeChatMapping(chatId);
+  async freezeChatMapping(chatId: string): Promise<boolean> {
+    const mapping = this.#store.findChatMappingByChatId(chatId);
     if (mapping === null) return false;
     const job = this.#renames.get(mapping.threadId);
-    if (job !== undefined) {
+    if (job !== undefined && job.chatId === chatId) {
       job.version += 1;
+      job.freezeRequested = true;
+      job.ready = false;
       if (job.timer !== undefined) clearTimeout(job.timer);
+      job.timer = undefined;
+      if (job.running) {
+        await new Promise<void>((resolve) => job.settledWaiters.push(resolve));
+      }
+    }
+    const frozen = this.#store.freezeChatMapping(chatId);
+    if (job !== undefined && job.chatId === chatId && this.#renames.get(mapping.threadId) === job) {
       this.#renames.delete(mapping.threadId);
       for (const waiter of job.waiters) waiter.resolve("frozen");
     }
+    if (frozen === null) return false;
     return true;
   }
 
@@ -354,6 +427,10 @@ export class FeishuGroups {
     } finally {
       if (this.#renames.get(threadId) !== job) return;
       job.running = false;
+      if (job.freezeRequested) {
+        for (const resolve of job.settledWaiters.splice(0)) resolve();
+        return;
+      }
       if (job.version === version && result !== "superseded") {
         this.#renames.delete(threadId);
         if (failure !== undefined) {
@@ -422,8 +499,10 @@ export class FeishuGroups {
 
 function successfulResponse(operation: string, response: unknown): Record<string, unknown> {
   if (!isRecord(response)) throw new FeishuApiResponseError(operation, "response is not an object");
-  if (typeof response.code !== "number") throw new FeishuApiResponseError(operation, "code is missing");
-  if (response.code !== 0) {
+  if (response.code !== undefined && typeof response.code !== "number") {
+    throw new FeishuApiResponseError(operation, "code is malformed");
+  }
+  if (typeof response.code === "number" && response.code !== 0) {
     throw new FeishuApiError(operation, response.code, typeof response.msg === "string" ? response.msg : "unknown error");
   }
   return response;

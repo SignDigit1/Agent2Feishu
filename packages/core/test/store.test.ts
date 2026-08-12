@@ -266,6 +266,46 @@ describe("SyncStore", () => {
     });
   });
 
+  it("renews and releases an outbound attempt lease only for its current owner", () => {
+    // Break caught: a live SDK request loses ownership, or a stale process extends/releases a transferred lease.
+    const store = openStore();
+    const intent = {
+      idempotencyKey: "create-chat-heartbeat",
+      kind: "create-chat",
+      payload: { expectedName: "project | title" },
+      createdAt: 100,
+    };
+    store.claimOutboundIntentAttempt({ intent, ownerToken: "owner-1", now: 100, leaseExpiresAt: 1_100 });
+
+    expect(store.renewOutboundIntentAttempt("create-chat-heartbeat", "owner-1", 2_100)).toBe(true);
+    expect(
+      store.claimOutboundIntentAttempt({ intent, ownerToken: "owner-2", now: 1_101, leaseExpiresAt: 2_101 }).acquired,
+    ).toBe(false);
+    expect(
+      store.claimOutboundIntentAttempt({ intent, ownerToken: "owner-2", now: 2_100, leaseExpiresAt: 3_100 }).acquired,
+    ).toBe(true);
+    expect(store.renewOutboundIntentAttempt("create-chat-heartbeat", "owner-1", 4_100)).toBe(false);
+    expect(store.releaseOutboundIntentAttempt("create-chat-heartbeat", "owner-1")).toBe(false);
+    expect(store.releaseOutboundIntentAttempt("create-chat-heartbeat", "owner-2")).toBe(true);
+  });
+
+  it("resets a definitively failed outbound attempt only for its current owner", () => {
+    // Break caught: a Feishu validation failure leaves a permanent pending lease or a stale owner deletes live work.
+    const store = openStore();
+    const intent = {
+      idempotencyKey: "create-chat-retry",
+      kind: "create-chat",
+      payload: { expectedName: "project | title" },
+      createdAt: 100,
+    };
+    store.claimOutboundIntentAttempt({ intent, ownerToken: "owner-1", now: 100, leaseExpiresAt: 1_100 });
+
+    expect(store.resetOutboundIntentAttempt("create-chat-retry", "wrong-owner")).toBe(false);
+    expect(store.findOutboundIntent("create-chat-retry")?.state).toBe("pending");
+    expect(store.resetOutboundIntentAttempt("create-chat-retry", "owner-1")).toBe(true);
+    expect(store.findOutboundIntent("create-chat-retry")).toBeNull();
+  });
+
   it("freezes either an active or inactive mapping terminally", () => {
     // Break caught: bot-leave racing a not-found transition leaves replacement creation enabled.
     const store = openStore();
@@ -275,6 +315,8 @@ describe("SyncStore", () => {
 
     expect(store.freezeChatMapping("oc-active")?.state).toBe("frozen");
     expect(store.freezeChatMapping("oc-inactive")?.state).toBe("frozen");
+    expect(store.findChatMappingByChatId("oc-active")?.state).toBe("frozen");
+    expect(store.findChatMappingByChatId("oc-inactive")?.state).toBe("frozen");
   });
 
   it("atomically caches the exact Stop continuation while leaving the next input queued", () => {
