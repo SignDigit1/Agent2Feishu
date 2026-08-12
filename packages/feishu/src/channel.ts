@@ -70,6 +70,7 @@ export interface FeishuChannelAdapterOptions {
   mappingLookup: ActiveChatMappingLookup;
   handlers?: FeishuChannelHandlers;
   now?: () => number;
+  normalizeMessage?: typeof normalize;
   transportFactory?: (credentials: { appId: string; appSecret: string }) => FeishuChannelTransport;
 }
 
@@ -193,7 +194,13 @@ class OfficialFeishuChannelTransport implements FeishuChannelTransport {
 
   /** SDK 1.73.0 exposes synchronous WSClient.close({ force? }). */
   stop(): void {
-    this.#client.close({});
+    // SDK close is best-effort after a failed/partial startup; adapter-level
+    // fake transports still surface close failures for aggregation tests.
+    try {
+      this.#client.close({});
+    } catch {
+      // The websocket is already no longer accepted by the adapter.
+    }
   }
 }
 
@@ -203,6 +210,7 @@ export class FeishuChannelAdapter {
   readonly #now: () => number;
   readonly #deliveryClaims = new Map<string, DeliveryClaim>();
   readonly #chatTails = new Map<string, Promise<void>>();
+  readonly #callbacks = new Set<Promise<void>>();
   #connectPromise: Promise<void> | undefined;
   #accepting = true;
   #closePromise: Promise<void> | undefined;
@@ -230,17 +238,23 @@ export class FeishuChannelAdapter {
     // Make callback delivery a no-op before closing the SDK socket, then
     // drain only work admitted before this point.
     this.#accepting = false;
+    let stop: Promise<void | undefined>;
     try {
-      await this.#transport.stop?.();
-    } finally {
-      await Promise.all([...this.#chatTails.values()].map((tail) => tail.catch(() => undefined)));
+      stop = Promise.resolve(this.#transport.stop?.());
+    } catch (error) {
+      stop = Promise.reject(error);
     }
+    // Callbacks are registered at transport entry, before asynchronous
+    // normalize. Keep draining until the fixed callback set settles.
+    const results = await Promise.allSettled([stop, ...this.#callbacks]);
+    const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+    if (failures.length > 0) throw new AggregateError(failures, "Feishu channel close failed");
   }
 
   async #connect(): Promise<void> {
-    this.#transport.register("message", (payload) => this.#onMessage(payload));
-    this.#transport.register("cardAction", (payload) => this.#onCardAction(payload));
-    this.#transport.register("botLeave", (payload) => this.#onBotLeave(payload));
+    this.#transport.register("message", (payload) => this.#trackCallback(() => this.#onMessage(payload)));
+    this.#transport.register("cardAction", (payload) => this.#trackCallback(() => this.#onCardAction(payload)));
+    this.#transport.register("botLeave", (payload) => this.#trackCallback(() => this.#onBotLeave(payload)));
     this.#transport.on("reconnecting", (payload) => {
       const attempt = isRecord(payload) && typeof payload.attempt === "number" ? payload.attempt : undefined;
       this.#options.handlers?.connectionStatus?.({ type: "reconnecting", attempt });
@@ -254,6 +268,14 @@ export class FeishuChannelAdapter {
     await this.#transport.start();
   }
 
+  #trackCallback(callback: () => Promise<void>): Promise<void> {
+    if (!this.#accepting) return Promise.resolve();
+    const work = callback();
+    this.#callbacks.add(work);
+    void work.finally(() => this.#callbacks.delete(work)).catch(() => undefined);
+    return work;
+  }
+
   async #onMessage(payload: unknown): Promise<void> {
     if (!this.#accepting) return;
     const raw = unwrapEvent(payload);
@@ -263,7 +285,7 @@ export class FeishuChannelAdapter {
 
     let normalized: NormalizedMessage;
     try {
-      normalized = await normalize(raw as unknown as RawMessageEvent, {
+      normalized = await (this.#options.normalizeMessage ?? normalize)(raw as unknown as RawMessageEvent, {
         botIdentity: { openId: this.#options.botOpenId, name: "Codex" },
         stripBotMentions: true,
       });

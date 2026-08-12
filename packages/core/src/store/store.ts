@@ -1013,6 +1013,27 @@ export class SyncStore {
   }
 
   /**
+   * Production-only recovery after the process singleton has been acquired.
+   * Taking over here is safe because the caller has proved the prior bridge
+   * process cannot still own Hook IPC; ordinary runners must use normal claim.
+   */
+  takeOverOutboundIntentAttempt(input: OutboundIntentAttemptClaimInput): OutboundIntentAttemptClaim {
+    const takeOver = this.#db.transaction((claimInput: OutboundIntentAttemptClaimInput) => {
+      const intent = this.findOutboundIntent(claimInput.intent.idempotencyKey);
+      if (intent === null || intent.state !== "pending") {
+        return { intent: intent ?? this.recordOutboundIntent(claimInput.intent), acquired: false, isNew: false };
+      }
+      this.#db.prepare<[string, string, number]>(`
+        INSERT INTO outbound_intent_leases (idempotency_key, owner_token, lease_expires_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(idempotency_key) DO UPDATE SET owner_token = excluded.owner_token, lease_expires_at = excluded.lease_expires_at
+      `).run(intent.idempotencyKey, claimInput.ownerToken, claimInput.leaseExpiresAt);
+      return { intent, acquired: true, isNew: false };
+    });
+    return takeOver.immediate(input);
+  }
+
+  /**
    * Atomically reserves both Feishu delivery aliases and the outbound intent
    * lease. Alias rows cascade away on token-owned reset, so a known pre-start
    * failure is safely retryable without a permanent message claim.

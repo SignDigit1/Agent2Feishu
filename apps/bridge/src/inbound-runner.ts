@@ -39,6 +39,7 @@ type InboundStore = Pick<
   | "markOutboundIntentAttemptNeedsConfirmation"
   | "renewOutboundIntentAttempt"
   | "resetOutboundIntentAttempt"
+  | "takeOverOutboundIntentAttempt"
   | "updatePendingOutboundIntentAttemptPayload"
   | "appendAuditEvent"
 >;
@@ -59,6 +60,8 @@ export interface InboundRunnerOptions {
   now?(): number;
   leaseMs?: number;
   heartbeatMs?: number;
+  /** Only production after acquiring the Hook IPC singleton may revoke a live lease. */
+  recoveryAuthority?: boolean;
 }
 
 export type InboundMessageResult =
@@ -203,6 +206,7 @@ export class InboundRunner {
   readonly #now: () => number;
   readonly #leaseMs: number;
   readonly #heartbeatMs: number;
+  readonly #recoveryAuthority: boolean;
   readonly #ownerToken = randomUUID();
   readonly #threadTails = new Map<string, Promise<unknown>>();
   readonly #activeTurns = new Map<string, ActiveFeishuTurn>();
@@ -219,6 +223,7 @@ export class InboundRunner {
     this.#now = options.now ?? (() => Date.now());
     this.#leaseMs = options.leaseMs ?? 30_000;
     this.#heartbeatMs = options.heartbeatMs ?? 10_000;
+    this.#recoveryAuthority = options.recoveryAuthority ?? false;
     this.recover();
   }
 
@@ -228,12 +233,15 @@ export class InboundRunner {
       const payload = turnIntentFrom(intent);
       const lifecyclePayload = isRecord(intent.payload) ? intent.payload : null;
       if (lifecyclePayload?.phase !== "starting" && lifecyclePayload?.phase !== "stream_reserved" && lifecyclePayload?.phase !== "running") continue;
-      const claim = this.#store.claimOutboundIntentAttempt({
+      const recoveryInput = {
         intent: { idempotencyKey: intent.idempotencyKey, kind: intent.kind, payload: intent.payload, createdAt: intent.createdAt },
         ownerToken: this.#ownerToken,
         now: this.#now(),
         leaseExpiresAt: this.#now() + this.#leaseMs,
-      });
+      };
+      const claim = this.#recoveryAuthority
+        ? this.#store.takeOverOutboundIntentAttempt(recoveryInput)
+        : this.#store.claimOutboundIntentAttempt(recoveryInput);
       // A live runner owns the lease: never let a second constructor turn its
       // active request into needs_confirmation.
       if (!claim.acquired) continue;
@@ -406,7 +414,9 @@ export class InboundRunner {
           ...policyFor(policy.accessMode, mapping.cwd),
         });
         if (typeof started.turn.id !== "string" || started.turn.id.length === 0) {
-          this.#store.resetOutboundIntentAttempt(intentKey, this.#ownerToken);
+          // The request was already issued. A malformed response cannot prove
+          // rejection, so preserve the aliases and force confirmation.
+          this.#needsConfirmation(intentKey, mapping, intent);
           throw new Error("App Server turn/start returned no turn ID");
         }
         const bound = this.#bindProvisional(mapping.threadId, started.turn.id);

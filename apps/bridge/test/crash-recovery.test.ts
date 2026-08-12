@@ -82,6 +82,21 @@ describe("InboundRunner recovery", () => {
     expect(runner.recover()).toEqual({ needsConfirmation: 0 });
   });
 
+  it("immediately takes over an unexpired crashed lease only with explicit production recovery authority", () => {
+    const store = openStore();
+    store.claimOutboundIntentAttempt({
+      intent: { idempotencyKey: "feishu-turn:restart", kind: "feishu-turn", payload: { phase: "starting", messageId: "restart", threadId: "thr-1", chatId: "oc-1", projectKey: "project-1", text: "x", attachments: [], continuation: "x", clientUserMessageId: "feishu:restart" } },
+      ownerToken: "dead-production", now: 1, leaseExpiresAt: 99_999,
+    });
+    const runner = new InboundRunner({
+      store, codex: { readThread: vi.fn(), resumeThread: vi.fn(), startTurn: vi.fn(), interruptTurn: vi.fn() },
+      compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn() }, now: () => 2, recoveryAuthority: true,
+    });
+
+    expect(store.findOutboundIntent("feishu-turn:restart")?.state).toBe("needs_confirmation");
+    expect(runner.recover()).toEqual({ needsConfirmation: 0 });
+  });
+
   it("recovers an expired running lease to needs_confirmation without replaying turn/start", () => {
     const store = openStore();
     store.claimOutboundIntentAttempt({

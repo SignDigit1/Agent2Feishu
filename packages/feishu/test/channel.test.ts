@@ -721,4 +721,29 @@ describe("FeishuChannelAdapter", () => {
     gate.resolve();
     await Promise.all([first, closing]);
   });
+
+  it("drains a callback already blocked in asynchronous normalize before close resolves", async () => {
+    // Break caught: close snapshots only chat serialization and returns while
+    // an already accepted SDK callback has not yet finished normalize.
+    const transport = new RecordedTransport();
+    let rejectNormalize!: (reason: unknown) => void;
+    const normalizePending = new Promise<never>((_resolve, reject) => { rejectNormalize = reject; });
+    const adapter = new FeishuChannelAdapter({
+      appId: "cli-redacted", appSecret: "secret-redacted", ownerOpenId: "ou-owner", botOpenId: "ou-bot",
+      mappingLookup: { findActiveThreadByChatId: () => ({ threadId: "thr", chatId: "oc-mapped", projectKey: "p" }) },
+      transportFactory: () => transport,
+      normalizeMessage: () => normalizePending,
+      handlers: { message: vi.fn() },
+    });
+    await adapter.connect();
+    const event = transport.emit("message", recordedMessage("evt-normalize", "om-normalize"));
+    const closing = adapter.close();
+    expect(transport.stop).toHaveBeenCalledOnce();
+    let settled = false;
+    void closing.then(() => { settled = true; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    rejectNormalize(new Error("normalize failed"));
+    await Promise.all([event, closing]);
+  });
 });

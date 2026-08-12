@@ -201,6 +201,20 @@ describe("InboundRunner", () => {
     expect(ambiguousStore.findOutboundIntent("feishu-turn:om-eof")?.state).toBe("needs_confirmation");
   });
 
+  it("keeps aliases and requires confirmation when an issued turn/start returns no usable turn id", async () => {
+    const store = openStore();
+    const codex = new FakeCodex();
+    codex.startTurn.mockResolvedValueOnce({ turn: { id: "" } });
+    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn(async () => ({ append: async () => undefined, finish: async () => undefined })) } });
+
+    await expect(runner.onMessage(message("om-missing-id", "ambiguous response"))).rejects.toThrow("no turn ID");
+    expect(store.findOutboundIntent("feishu-turn:om-missing-id")?.state).toBe("needs_confirmation");
+    await expect(runner.onMessage(message("om-missing-id", "ambiguous response"))).resolves.toEqual({ accepted: false, reason: "needs_confirmation" });
+    const restarted = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn() } });
+    await expect(restarted.onMessage(message("om-missing-id", "ambiguous response"))).resolves.toEqual({ accepted: false, reason: "needs_confirmation" });
+    expect(codex.startTurn).toHaveBeenCalledOnce();
+  });
+
   it("does not start an inbound turn when App Server compatibility is outbound-only", async () => {
     // Break caught: silently treating the outbound-only compatibility fallback as a writable Codex control plane.
     const store = openStore();

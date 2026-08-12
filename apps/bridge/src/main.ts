@@ -43,9 +43,16 @@ export async function startBridge(options: StartBridgeOptions): Promise<RunningB
       closing ??= (async () => {
         // Closing the listener first prevents newly accepted hooks from racing
         // shutdown; Hook IPC then drains accepted handlers before dependencies.
-        await closeIpc(ipc);
-        await orchestrator.close();
-        await options.onClose?.();
+        const failures: unknown[] = [];
+        for (const phase of [
+          () => closeIpc(ipc),
+          () => orchestrator.close(),
+          () => options.onClose?.(),
+        ]) {
+          const [result] = await Promise.allSettled([Promise.resolve().then(phase)]);
+          if (result?.status === "rejected") failures.push(result.reason);
+        }
+        if (failures.length > 0) throw new AggregateError(failures, "Bridge close failed");
       })();
       return closing;
     },
@@ -85,15 +92,18 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   let cleanup: Promise<void> | undefined;
   const closeDependencies = async (): Promise<void> => {
     cleanup ??= (async () => {
-      unsubscribe?.();
+      const failures: unknown[] = [];
+      const collect = async (operation: () => unknown | Promise<unknown>) => {
+        const [result] = await Promise.allSettled([Promise.resolve().then(operation)]);
+        if (result?.status === "rejected") failures.push(result.reason);
+      };
+      await collect(() => unsubscribe?.());
       // Keep App Server/Store teardown deterministic even if the official
       // WebSocket close reports an error after it has stopped acceptance.
-      await Promise.allSettled([channel?.close()]);
-      try {
-        appServer?.stop();
-      } finally {
-        store.close();
-      }
+      await collect(() => channel?.close());
+      await collect(() => appServer?.stop());
+      await collect(() => store.close());
+      if (failures.length > 0) throw new AggregateError(failures, "Production dependency close failed");
     })();
     return cleanup;
   };
@@ -138,7 +148,10 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       warn: options.warn,
       onClose: closeDependencies,
     });
-    const inboundRunner = new InboundRunner({ store, codex: appServer, compatibility, sender, notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`) });
+    const inboundRunner = new InboundRunner({
+      store, codex: appServer, compatibility, sender, recoveryAuthority: true,
+      notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`),
+    });
     unsubscribe = appServer.onNotification((notification) => {
       void inboundRunner.onNotification(notification).catch(() => options.warn?.("Feishu inbound notification handling failed"));
     });
@@ -163,7 +176,18 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       },
     });
     await channel.connect();
-    return { ...running, inboundRunner };
+    return {
+      ...running,
+      inboundRunner,
+      close: async () => {
+        // Let Hook IPC/orchestrator finish their ordered close before the
+        // fallback dependency cleanup; the latter still runs after failure.
+        const primary = await Promise.allSettled([running!.close()]);
+        const fallback = await Promise.allSettled([closeDependencies()]);
+        const failures = [...primary, ...fallback].flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+        if (failures.length > 0) throw new AggregateError(failures, "Production bridge close failed");
+      },
+    };
   } catch (error) {
     if (running !== undefined) await Promise.allSettled([running.close()]);
     await closeDependencies();
