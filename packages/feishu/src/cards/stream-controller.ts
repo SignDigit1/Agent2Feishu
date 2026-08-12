@@ -1,0 +1,528 @@
+import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
+
+import type { ReplyState } from "@codex-feishu/core/contracts";
+import { redactForFeishu } from "@codex-feishu/core/redaction";
+import { splitMarkdownByBudget } from "@codex-feishu/core/split-markdown";
+import type { Client } from "@larksuiteoapi/node-sdk";
+
+import {
+  REPLY_BODY_ELEMENT_ID,
+  renderReplyCard,
+  replySummary,
+  type ReplyCard,
+  type ReplyCardFooter,
+} from "./reply-card.js";
+
+export const REPLY_TRANSPORT_BUDGET_BYTES = 30_000;
+const UPDATE_INTERVAL_MS = 500;
+const INITIAL_MARKDOWN_BUDGET = 28_000;
+
+interface CardCreateEnvelope {
+  data: { type: "card_json"; data: string };
+}
+
+interface CardUpdateEnvelope {
+  path: { card_id: string };
+  data: {
+    card: { type: "card_json"; data: string };
+    sequence: number;
+    uuid: string;
+  };
+}
+
+interface CardContentEnvelope {
+  path: { card_id: string; element_id: string };
+  data: { content: string; sequence: number; uuid: string };
+}
+
+interface CardSettingsEnvelope {
+  path: { card_id: string };
+  data: { settings: string; sequence: number; uuid: string };
+}
+
+interface MessageReplyEnvelope {
+  path: { message_id: string };
+  data: {
+    msg_type: "interactive" | "post";
+    content: string;
+    reply_in_thread: false;
+  };
+}
+
+export type ReplyTransportRequest =
+  | { operation: "card.create"; envelope: CardCreateEnvelope }
+  | { operation: "card.update"; envelope: CardUpdateEnvelope }
+  | { operation: "cardElement.content"; envelope: CardContentEnvelope }
+  | { operation: "card.settings"; envelope: CardSettingsEnvelope }
+  | { operation: "message.reply"; envelope: MessageReplyEnvelope };
+
+export interface ReplyTransportResponse {
+  cardId?: string;
+  messageId?: string;
+}
+
+export interface ReplyTransport {
+  request(request: ReplyTransportRequest): Promise<ReplyTransportResponse>;
+}
+
+export type CardKitFallbackReason = "schema" | "permission" | "unsupported-client";
+
+export class CardKitFallbackError extends Error {
+  constructor(
+    readonly reason: CardKitFallbackReason,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "CardKitFallbackError";
+  }
+}
+
+export class ReplyTransportBudgetError extends Error {
+  constructor(readonly bytes: number) {
+    super(`Feishu transport envelope is ${bytes} bytes; limit is ${REPLY_TRANSPORT_BUDGET_BYTES}`);
+    this.name = "ReplyTransportBudgetError";
+  }
+}
+
+export class FeishuReplyApiError extends Error {
+  constructor(
+    readonly operation: ReplyTransportRequest["operation"],
+    readonly code: number,
+    message: string,
+  ) {
+    super(`${operation} failed (${code}): ${message}`);
+    this.name = "FeishuReplyApiError";
+  }
+}
+
+export interface ReplyStreamOptions {
+  transport: ReplyTransport;
+  sourceMessageId: string;
+  footer?: ReplyCardFooter;
+  initialState?: ReplyState;
+}
+
+interface CardSlot {
+  cardId: string;
+  messageId: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nestedProperty(value: unknown, path: string[]): unknown {
+  let current = value;
+  for (const key of path) current = isRecord(current) ? current[key] : undefined;
+  return current;
+}
+
+function fallbackReason(error: unknown): CardKitFallbackReason | null {
+  if (error instanceof CardKitFallbackError) return error.reason;
+  const explicit = isRecord(error) ? error.fallbackReason ?? error.reason : undefined;
+  if (explicit === "schema" || explicit === "permission" || explicit === "unsupported-client") return explicit;
+
+  const status = isRecord(error) ? error.status ?? nestedProperty(error, ["response", "status"]) : undefined;
+  const code = isRecord(error) ? error.code ?? nestedProperty(error, ["response", "data", "code"]) : undefined;
+  const message = error instanceof Error ? error.message : isRecord(error) && typeof error.msg === "string" ? error.msg : "";
+  if (status === 401 || status === 403 || code === 99991663 || /permission|forbidden|unauthori[sz]ed/iu.test(message)) {
+    return "permission";
+  }
+  if (/unsupported(?:-|\s)*client|client(?:-|\s)*(?:version|unsupported)/iu.test(message)) {
+    return "unsupported-client";
+  }
+  if (code === 230099 || /card(?:kit)?[^\n]*(?:schema|json)[^\n]*(?:invalid|error)|invalid[^\n]*(?:schema|card json)/iu.test(message)) {
+    return "schema";
+  }
+  return null;
+}
+
+function terminal(state: ReplyState): boolean {
+  return state === "completed" || state === "failed" || state === "interrupted";
+}
+
+function uuid(kind: string, cardId: string, sequence: number): string {
+  return createHash("sha256").update(`${kind}:${cardId}:${sequence}`).digest("hex").slice(0, 50);
+}
+
+function createEnvelope(card: ReplyCard): CardCreateEnvelope {
+  return { data: { type: "card_json", data: JSON.stringify(card) } };
+}
+
+function updateEnvelope(cardId: string, card: ReplyCard, sequence: number): CardUpdateEnvelope {
+  return {
+    path: { card_id: cardId },
+    data: {
+      card: { type: "card_json", data: JSON.stringify(card) },
+      sequence,
+      uuid: uuid("update", cardId, sequence),
+    },
+  };
+}
+
+function contentEnvelope(cardId: string, content: string, sequence: number): CardContentEnvelope {
+  return {
+    path: { card_id: cardId, element_id: REPLY_BODY_ELEMENT_ID },
+    data: { content, sequence, uuid: uuid("content", cardId, sequence) },
+  };
+}
+
+function settingsEnvelope(cardId: string, summary: string, sequence: number): CardSettingsEnvelope {
+  return {
+    path: { card_id: cardId },
+    data: {
+      settings: JSON.stringify({ config: { streaming_mode: false, summary: { content: summary } } }),
+      sequence,
+      uuid: uuid("settings", cardId, sequence),
+    },
+  };
+}
+
+function interactiveReplyEnvelope(sourceMessageId: string, cardId: string): MessageReplyEnvelope {
+  return {
+    path: { message_id: sourceMessageId },
+    data: {
+      msg_type: "interactive",
+      content: JSON.stringify({ type: "card", data: { card_id: cardId } }),
+      reply_in_thread: false,
+    },
+  };
+}
+
+function postReplyEnvelope(sourceMessageId: string, title: string, markdown: string): MessageReplyEnvelope {
+  return {
+    path: { message_id: sourceMessageId },
+    data: {
+      msg_type: "post",
+      content: JSON.stringify({
+        zh_cn: { title, content: [[{ tag: "md", text: markdown }]] },
+      }),
+      reply_in_thread: false,
+    },
+  };
+}
+
+function envelopeBytes(envelope: unknown): number {
+  return Buffer.byteLength(JSON.stringify(envelope));
+}
+
+function titleForChunk(index: number, total: number): string {
+  return total === 1 ? "Codex 回复" : `Codex 回复 ${index + 1}/${total}`;
+}
+
+function splitToFit(
+  markdown: string,
+  fits: (chunk: string, index: number, total: number) => boolean,
+): string[] {
+  if (markdown.length === 0) return [""];
+  let budget = Math.min(INITIAL_MARKDOWN_BUDGET, Math.max(1, Buffer.byteLength(markdown)));
+  while (budget > 0) {
+    const chunks = splitMarkdownByBudget(markdown, budget);
+    if (chunks.every((chunk, index) => fits(chunk, index, chunks.length))) return chunks;
+    const reduced = Math.floor(budget * 0.8);
+    budget = reduced < budget ? reduced : budget - 1;
+  }
+  throw new ReplyTransportBudgetError(Buffer.byteLength(markdown));
+}
+
+function successfulResponse(
+  operation: ReplyTransportRequest["operation"],
+  response: unknown,
+): Record<string, unknown> {
+  if (!isRecord(response)) throw new Error(`${operation} returned an invalid response`);
+  if (response.code !== undefined && typeof response.code !== "number") {
+    throw new Error(`${operation} returned a malformed code`);
+  }
+  if (typeof response.code === "number" && response.code !== 0) {
+    const message = typeof response.msg === "string" ? response.msg : "unknown error";
+    const apiError = new FeishuReplyApiError(operation, response.code, message);
+    if (operation.startsWith("card") || operation.startsWith("cardElement")) {
+      const reason = fallbackReason(apiError);
+      if (reason !== null) throw new CardKitFallbackError(reason, apiError.message, { cause: apiError });
+    }
+    throw apiError;
+  }
+  return response;
+}
+
+export function createOfficialReplyTransport(client: Pick<Client, "cardkit" | "im">): ReplyTransport {
+  return {
+    async request(request) {
+      switch (request.operation) {
+        case "card.create": {
+          const response = successfulResponse(request.operation, await client.cardkit.v1.card.create(request.envelope));
+          const cardId = isRecord(response.data) ? response.data.card_id : undefined;
+          if (typeof cardId !== "string" || cardId.length === 0) throw new Error("card.create returned no card_id");
+          return { cardId };
+        }
+        case "card.update":
+          successfulResponse(request.operation, await client.cardkit.v1.card.update(request.envelope));
+          return {};
+        case "cardElement.content":
+          successfulResponse(request.operation, await client.cardkit.v1.cardElement.content(request.envelope));
+          return {};
+        case "card.settings":
+          successfulResponse(request.operation, await client.cardkit.v1.card.settings(request.envelope));
+          return {};
+        case "message.reply": {
+          const response = successfulResponse(request.operation, await client.im.v1.message.reply(request.envelope));
+          const messageId = isRecord(response.data) ? response.data.message_id : undefined;
+          if (typeof messageId !== "string" || messageId.length === 0) {
+            throw new Error("message.reply returned no message_id");
+          }
+          return { messageId };
+        }
+      }
+    },
+  };
+}
+
+export class ReplyStream {
+  readonly #transport: ReplyTransport;
+  readonly #sourceMessageId: string;
+  #footer: ReplyCardFooter;
+  #state: ReplyState;
+  #rawBody = "";
+  #cards: CardSlot[] = [];
+  #chunks = [""];
+  #sequence = 0;
+  #tail: Promise<void> = Promise.resolve();
+  #startPromise: Promise<void> | undefined;
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  #dirty = false;
+  #fallback = false;
+  #fallbackPosted = false;
+  #finished = false;
+
+  constructor(options: ReplyStreamOptions) {
+    this.#transport = options.transport;
+    this.#sourceMessageId = options.sourceMessageId;
+    this.#footer = options.footer ?? {};
+    this.#state = options.initialState ?? "processing";
+  }
+
+  start(): Promise<void> {
+    this.#startPromise ??= this.#enqueue(async () => {
+      const card = renderReplyCard({ state: this.#state, body: "", footer: this.#footer, streamingMode: true });
+      try {
+        await this.#createAndReply(card);
+      } catch (error) {
+        if (fallbackReason(error) === null) throw error;
+        this.#fallback = true;
+      }
+    });
+    return this.#startPromise;
+  }
+
+  async append(delta: string): Promise<void> {
+    if (this.#finished) throw new Error("Reply stream is already finished");
+    await this.start();
+    if (delta.length === 0) return;
+    this.#rawBody += delta;
+    this.#dirty = true;
+    if (!this.#fallback && this.#timer === undefined) {
+      this.#timer = setTimeout(() => {
+        this.#timer = undefined;
+        void this.#enqueue(() => this.#flushBody());
+      }, UPDATE_INTERVAL_MS);
+    }
+  }
+
+  async setStatus(state: ReplyState, footer?: Partial<ReplyCardFooter>): Promise<void> {
+    if (this.#finished) throw new Error("Reply stream is already finished");
+    await this.start();
+    this.#state = state;
+    this.#footer = { ...this.#footer, ...footer };
+    await this.#enqueue(async () => {
+      await this.#flushBody();
+      if (!this.#fallback) await this.#replaceCards();
+    });
+  }
+
+  async finish(): Promise<void> {
+    await this.#finish("completed");
+  }
+
+  async fail(): Promise<void> {
+    await this.#finish("failed");
+  }
+
+  async #finish(state: "completed" | "failed"): Promise<void> {
+    if (this.#finished) return;
+    await this.start();
+    this.#finished = true;
+    this.#state = state;
+    if (this.#timer !== undefined) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+    await this.#enqueue(async () => {
+      await this.#flushBody();
+      if (this.#fallback) {
+        await this.#sendPostFallback();
+        return;
+      }
+      try {
+        await this.#replaceCards();
+        const safeBody = redactForFeishu(this.#rawBody);
+        for (let index = 0; index < this.#cards.length; index += 1) {
+          const summary = replySummary(index === 0 ? safeBody : this.#chunks[index] ?? "", state === "failed" ? "执行失败" : "Codex 回复");
+          const sequence = this.#nextSequence();
+          await this.#send({
+            operation: "card.settings",
+            envelope: settingsEnvelope(this.#cards[index]!.cardId, summary, sequence),
+          });
+        }
+      } catch (error) {
+        if (fallbackReason(error) === null) throw error;
+        this.#fallback = true;
+        await this.#sendPostFallback();
+      }
+    });
+  }
+
+  #enqueue(operation: () => Promise<void>): Promise<void> {
+    const result = this.#tail.then(operation);
+    this.#tail = result.catch(() => undefined);
+    return result;
+  }
+
+  #nextSequence(): number {
+    this.#sequence += 1;
+    return this.#sequence;
+  }
+
+  async #send(request: ReplyTransportRequest): Promise<ReplyTransportResponse> {
+    const bytes = envelopeBytes(request.envelope);
+    if (bytes > REPLY_TRANSPORT_BUDGET_BYTES) throw new ReplyTransportBudgetError(bytes);
+    return this.#transport.request(request);
+  }
+
+  #cardChunks(body: string): string[] {
+    return splitToFit(body, (chunk, index, total) => {
+      if (total < this.#cards.length) return false;
+      const cardId = this.#cards[index]?.cardId ?? "card-id-conservative-placeholder".padEnd(256, "x");
+      const card = renderReplyCard({
+        state: this.#state,
+        body: chunk,
+        footer: this.#footer,
+        title: titleForChunk(index, total),
+        streamingMode: !terminal(this.#state),
+      });
+      const createFits = envelopeBytes(createEnvelope(card)) <= REPLY_TRANSPORT_BUDGET_BYTES;
+      const updateFits =
+        envelopeBytes(updateEnvelope(cardId, card, Number.MAX_SAFE_INTEGER)) <=
+        REPLY_TRANSPORT_BUDGET_BYTES;
+      const contentFits =
+        envelopeBytes(contentEnvelope(cardId, chunk, Number.MAX_SAFE_INTEGER)) <=
+        REPLY_TRANSPORT_BUDGET_BYTES;
+      return createFits && updateFits && contentFits;
+    });
+  }
+
+  async #flushBody(): Promise<void> {
+    if (!this.#dirty || this.#fallback) return;
+    const chunks = this.#cardChunks(redactForFeishu(this.#rawBody));
+    const countChanged = chunks.length !== this.#chunks.length;
+    this.#chunks = chunks;
+    this.#dirty = false;
+    try {
+      if (countChanged || chunks.length > this.#cards.length) {
+        for (let index = 0; index < Math.min(this.#cards.length, chunks.length); index += 1) {
+          const card = renderReplyCard({
+            state: this.#state,
+            body: chunks[index]!,
+            footer: this.#footer,
+            title: titleForChunk(index, chunks.length),
+            streamingMode: !terminal(this.#state),
+          });
+          const sequence = this.#nextSequence();
+          await this.#send({
+            operation: "card.update",
+            envelope: updateEnvelope(this.#cards[index]!.cardId, card, sequence),
+          });
+        }
+        for (let index = this.#cards.length; index < chunks.length; index += 1) {
+          const card = renderReplyCard({
+            state: this.#state,
+            body: chunks[index]!,
+            footer: this.#footer,
+            title: titleForChunk(index, chunks.length),
+            streamingMode: !terminal(this.#state),
+          });
+          await this.#createAndReply(card);
+        }
+        return;
+      }
+
+      for (let index = 0; index < chunks.length; index += 1) {
+        const sequence = this.#nextSequence();
+        await this.#send({
+          operation: "cardElement.content",
+          envelope: contentEnvelope(this.#cards[index]!.cardId, chunks[index]!, sequence),
+        });
+      }
+    } catch (error) {
+      if (fallbackReason(error) === null) throw error;
+      this.#fallback = true;
+    }
+  }
+
+  async #replaceCards(): Promise<void> {
+    const safeBody = redactForFeishu(this.#rawBody);
+    this.#chunks = this.#cardChunks(safeBody);
+    for (let index = 0; index < this.#cards.length; index += 1) {
+      const card = renderReplyCard({
+        state: this.#state,
+        body: this.#chunks[index] ?? "",
+        footer: this.#footer,
+        title: this.#chunks.length > 1 ? titleForChunk(index, this.#chunks.length) : undefined,
+        streamingMode: !terminal(this.#state),
+      });
+      const sequence = this.#nextSequence();
+      await this.#send({
+        operation: "card.update",
+        envelope: updateEnvelope(this.#cards[index]!.cardId, card, sequence),
+      });
+    }
+    for (let index = this.#cards.length; index < this.#chunks.length; index += 1) {
+      const card = renderReplyCard({
+        state: this.#state,
+        body: this.#chunks[index]!,
+        footer: this.#footer,
+        title: titleForChunk(index, this.#chunks.length),
+        streamingMode: !terminal(this.#state),
+      });
+      await this.#createAndReply(card);
+    }
+  }
+
+  async #createAndReply(card: ReplyCard): Promise<void> {
+    const created = await this.#send({ operation: "card.create", envelope: createEnvelope(card) });
+    if (created.cardId === undefined || created.cardId.length === 0) throw new Error("card.create returned no card ID");
+    const replied = await this.#send({
+      operation: "message.reply",
+      envelope: interactiveReplyEnvelope(this.#sourceMessageId, created.cardId),
+    });
+    if (replied.messageId === undefined || replied.messageId.length === 0) throw new Error("message.reply returned no message ID");
+    this.#cards.push({ cardId: created.cardId, messageId: replied.messageId });
+  }
+
+  async #sendPostFallback(): Promise<void> {
+    if (this.#fallbackPosted) return;
+    this.#fallbackPosted = true;
+    const safeBody = redactForFeishu(this.#rawBody) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
+    const chunks = splitToFit(safeBody, (chunk, index, total) => {
+      const envelope = postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, total), chunk);
+      return envelopeBytes(envelope) <= REPLY_TRANSPORT_BUDGET_BYTES;
+    });
+    for (let index = 0; index < chunks.length; index += 1) {
+      await this.#send({
+        operation: "message.reply",
+        envelope: postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, chunks.length), chunks[index]!),
+      });
+    }
+  }
+}
