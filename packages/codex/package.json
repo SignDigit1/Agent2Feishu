@@ -4,11 +4,13 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./app-server": "./src/app-server.ts",
+    "./compatibility": "./src/compatibility.ts",
     "./hook-event": "./src/hook-event.ts"
   },
   "scripts": {
     "build": "pnpm typecheck",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json --module ESNext --moduleResolution Bundler"
   },
   "dependencies": {
     "@codex-feishu/core": "workspace:*",

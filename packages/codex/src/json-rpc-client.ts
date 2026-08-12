@@ -1,0 +1,241 @@
+import type { RequestId } from "./generated/RequestId.js";
+
+export const JSONL_MAX_LINE_BYTES = 8 * 1024 * 1024;
+
+export interface JsonlProcess {
+  readonly stdin: {
+    write(chunk: string | Uint8Array): unknown;
+  };
+  readonly stdout: {
+    on(event: "data", listener: (chunk: string | Uint8Array) => void): unknown;
+  };
+  readonly stderr?: {
+    resume?(): unknown;
+  };
+  on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  kill?(signal?: NodeJS.Signals | number): boolean;
+}
+
+export interface JsonRpcInboundMethod {
+  id?: RequestId;
+  method: string;
+  params?: unknown;
+}
+
+interface PendingRequest {
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+}
+
+interface JsonRpcErrorBody {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export class JsonRpcError extends Error {
+  readonly code: number;
+  readonly data: unknown;
+
+  constructor(error: JsonRpcErrorBody) {
+    super(error.message);
+    this.name = "JsonRpcError";
+    this.code = error.code;
+    this.data = error.data;
+  }
+}
+
+export class JsonRpcProtocolError extends Error {
+  readonly maxLineBytes: number;
+
+  constructor(message: string, maxLineBytes = JSONL_MAX_LINE_BYTES) {
+    super(message);
+    this.name = "JsonRpcProtocolError";
+    this.maxLineBytes = maxLineBytes;
+  }
+}
+
+export class JsonRpcClient {
+  private nextRequestId = 1;
+  private readonly pending = new Map<RequestId, PendingRequest>();
+  private readonly notificationListeners = new Set<(notification: JsonRpcInboundMethod) => void>();
+  private partialChunks: Buffer[] = [];
+  private partialBytes = 0;
+  private terminalError: Error | null = null;
+
+  constructor(private readonly process: JsonlProcess) {
+    process.stdout.on("data", (chunk) => this.receiveChunk(chunk));
+    process.on("error", (error) => this.close(error));
+    process.on("exit", (code, signal) => {
+      const detail = signal === null ? `code ${String(code)}` : `signal ${signal}`;
+      this.close(new Error(`Codex App Server exited with ${detail}`));
+    });
+  }
+
+  request<Result>(method: string, params?: unknown): Promise<Result> {
+    if (this.terminalError !== null) {
+      return Promise.reject(this.terminalError);
+    }
+
+    const id = this.nextRequestId++;
+    return new Promise<Result>((resolve, reject) => {
+      this.pending.set(id, {
+        resolve: (value) => resolve(value as Result),
+        reject,
+      });
+
+      try {
+        this.writeMessage(params === undefined ? { id, method } : { id, method, params });
+      } catch (error) {
+        this.pending.delete(id);
+        reject(asError(error));
+      }
+    });
+  }
+
+  notify(method: string, params?: unknown): void {
+    this.assertOpen();
+    this.writeMessage(params === undefined ? { method } : { method, params });
+  }
+
+  respond(id: RequestId, result: unknown): void {
+    this.assertOpen();
+    this.writeMessage({ id, result });
+  }
+
+  onNotification(listener: (notification: JsonRpcInboundMethod) => void): () => void {
+    this.notificationListeners.add(listener);
+    return () => this.notificationListeners.delete(listener);
+  }
+
+  private writeMessage(message: object): void {
+    this.process.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  private assertOpen(): void {
+    if (this.terminalError !== null) {
+      throw this.terminalError;
+    }
+  }
+
+  private receiveChunk(chunk: string | Uint8Array): void {
+    if (this.terminalError !== null) {
+      return;
+    }
+
+    const bytes = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
+    let offset = 0;
+
+    while (offset < bytes.length && this.terminalError === null) {
+      const newline = bytes.indexOf(0x0a, offset);
+      const end = newline === -1 ? bytes.length : newline;
+      const segment = bytes.subarray(offset, end);
+
+      if (this.partialBytes + segment.length > JSONL_MAX_LINE_BYTES) {
+        this.close(
+          new JsonRpcProtocolError(
+            `Codex App Server JSONL line exceeds ${JSONL_MAX_LINE_BYTES} bytes`,
+          ),
+        );
+        return;
+      }
+
+      if (segment.length > 0) {
+        this.partialChunks.push(segment);
+        this.partialBytes += segment.length;
+      }
+
+      if (newline === -1) {
+        return;
+      }
+
+      const line = this.partialBytes === 0 ? Buffer.alloc(0) : Buffer.concat(this.partialChunks, this.partialBytes);
+      this.partialChunks = [];
+      this.partialBytes = 0;
+      this.receiveLine(line);
+      offset = newline + 1;
+    }
+  }
+
+  private receiveLine(line: Buffer): void {
+    const content = line.at(-1) === 0x0d ? line.subarray(0, -1) : line;
+    if (content.length === 0) {
+      return;
+    }
+
+    let message: unknown;
+    try {
+      message = JSON.parse(content.toString("utf8"));
+    } catch (error) {
+      this.close(new JsonRpcProtocolError(`Invalid JSONL from Codex App Server: ${asError(error).message}`));
+      return;
+    }
+
+    if (!isRecord(message)) {
+      this.close(new JsonRpcProtocolError("Codex App Server emitted a non-object JSONL message"));
+      return;
+    }
+
+    if (typeof message.method === "string") {
+      const notification: JsonRpcInboundMethod = {
+        method: message.method,
+        ...(message.params === undefined ? {} : { params: message.params }),
+        ...(isRequestId(message.id) ? { id: message.id } : {}),
+      };
+      for (const listener of this.notificationListeners) {
+        listener(notification);
+      }
+      return;
+    }
+
+    if (!isRequestId(message.id)) {
+      return;
+    }
+
+    const pending = this.pending.get(message.id);
+    if (pending === undefined) {
+      return;
+    }
+    this.pending.delete(message.id);
+
+    if (isJsonRpcErrorBody(message.error)) {
+      pending.reject(new JsonRpcError(message.error));
+      return;
+    }
+    pending.resolve(message.result);
+  }
+
+  private close(error: Error): void {
+    if (this.terminalError !== null) {
+      return;
+    }
+    this.terminalError = error;
+    for (const pending of this.pending.values()) {
+      pending.reject(error);
+    }
+    this.pending.clear();
+    this.partialChunks = [];
+    this.partialBytes = 0;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isRequestId(value: unknown): value is RequestId {
+  return typeof value === "string" || typeof value === "number";
+}
+
+function isJsonRpcErrorBody(value: unknown): value is JsonRpcErrorBody {
+  return (
+    isRecord(value) &&
+    typeof value.code === "number" &&
+    typeof value.message === "string"
+  );
+}
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}

@@ -1,0 +1,155 @@
+import { spawn } from "node:child_process";
+
+import type { ApplyPatchApprovalResponse } from "./generated/ApplyPatchApprovalResponse.js";
+import type { ExecCommandApprovalResponse } from "./generated/ExecCommandApprovalResponse.js";
+import type { InitializeResponse } from "./generated/InitializeResponse.js";
+import type { RequestId } from "./generated/RequestId.js";
+import type { ServerNotification } from "./generated/ServerNotification.js";
+import type { ServerRequest } from "./generated/ServerRequest.js";
+import type { CommandExecutionRequestApprovalResponse } from "./generated/v2/CommandExecutionRequestApprovalResponse.js";
+import type { FileChangeRequestApprovalResponse } from "./generated/v2/FileChangeRequestApprovalResponse.js";
+import type { PermissionsRequestApprovalResponse } from "./generated/v2/PermissionsRequestApprovalResponse.js";
+import type { ThreadListParams } from "./generated/v2/ThreadListParams.js";
+import type { ThreadListResponse } from "./generated/v2/ThreadListResponse.js";
+import type { ThreadReadResponse } from "./generated/v2/ThreadReadResponse.js";
+import type { ThreadResumeParams } from "./generated/v2/ThreadResumeParams.js";
+import type { ThreadResumeResponse } from "./generated/v2/ThreadResumeResponse.js";
+import type { TurnInterruptResponse } from "./generated/v2/TurnInterruptResponse.js";
+import type { TurnStartParams } from "./generated/v2/TurnStartParams.js";
+import type { TurnStartResponse } from "./generated/v2/TurnStartResponse.js";
+import { JsonRpcClient, type JsonlProcess, type JsonRpcInboundMethod } from "./json-rpc-client.js";
+
+const STABLE_NOTIFICATION_METHODS = new Set([
+  "item/agentMessage/delta",
+  "turn/completed",
+  "thread/archived",
+  "thread/unarchived",
+  "thread/name/updated",
+  "item/commandExecution/requestApproval",
+  "item/fileChange/requestApproval",
+  "item/permissions/requestApproval",
+  "applyPatchApproval",
+  "execCommandApproval",
+  "serverRequest/resolved",
+]);
+
+type StableServerNotificationMethod =
+  | "item/agentMessage/delta"
+  | "turn/completed"
+  | "thread/archived"
+  | "thread/unarchived"
+  | "thread/name/updated"
+  | "serverRequest/resolved";
+
+type StableApprovalMethod =
+  | "item/commandExecution/requestApproval"
+  | "item/fileChange/requestApproval"
+  | "item/permissions/requestApproval"
+  | "applyPatchApproval"
+  | "execCommandApproval";
+
+export type CodexNotification =
+  | Extract<ServerNotification, { method: StableServerNotificationMethod }>
+  | Extract<ServerRequest, { method: StableApprovalMethod }>;
+
+export type ApprovalResponse =
+  | CommandExecutionRequestApprovalResponse
+  | FileChangeRequestApprovalResponse
+  | PermissionsRequestApprovalResponse
+  | ApplyPatchApprovalResponse
+  | ExecCommandApprovalResponse;
+
+export type SpawnProcess = (
+  command: string,
+  args: string[],
+  options: { stdio: ["pipe", "pipe", "pipe"] },
+) => JsonlProcess;
+
+export interface CodexAppServerStartOptions {
+  command?: string;
+  spawnProcess?: SpawnProcess;
+}
+
+export class CodexAppServer {
+  private stopped = false;
+
+  private constructor(
+    private readonly client: JsonRpcClient,
+    private readonly process: JsonlProcess,
+  ) {}
+
+  static async start(options: CodexAppServerStartOptions = {}): Promise<CodexAppServer> {
+    const spawnProcess = options.spawnProcess ?? defaultSpawnProcess;
+    const process = spawnProcess(options.command ?? "codex", ["app-server"], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    process.stderr?.resume?.();
+    const client = new JsonRpcClient(process);
+
+    try {
+      await client.request<InitializeResponse>("initialize", {
+        clientInfo: {
+          name: "codex-feishu-sync",
+          title: "Codex Feishu Sync",
+          version: "0.1.0",
+        },
+        capabilities: {
+          experimentalApi: false,
+          requestAttestation: false,
+        },
+      });
+      client.notify("initialized");
+      return new CodexAppServer(client, process);
+    } catch (error) {
+      process.kill?.();
+      throw error;
+    }
+  }
+
+  listThreads(params: ThreadListParams = {}): Promise<ThreadListResponse> {
+    return this.client.request("thread/list", params);
+  }
+
+  readThread(threadId: string, includeTurns = false): Promise<ThreadReadResponse> {
+    return this.client.request("thread/read", { threadId, includeTurns });
+  }
+
+  resumeThread(params: ThreadResumeParams): Promise<ThreadResumeResponse> {
+    return this.client.request("thread/resume", params);
+  }
+
+  startTurn(params: TurnStartParams): Promise<TurnStartResponse> {
+    return this.client.request("turn/start", params);
+  }
+
+  interruptTurn(threadId: string, turnId: string): Promise<TurnInterruptResponse> {
+    return this.client.request("turn/interrupt", { threadId, turnId });
+  }
+
+  respondToApproval(requestId: RequestId, response: ApprovalResponse): void {
+    this.client.respond(requestId, response);
+  }
+
+  onNotification(listener: (notification: CodexNotification) => void): () => void {
+    return this.client.onNotification((notification) => {
+      if (isStableNotification(notification)) {
+        listener(notification);
+      }
+    });
+  }
+
+  stop(): void {
+    if (this.stopped) {
+      return;
+    }
+    this.stopped = true;
+    this.process.kill?.();
+  }
+}
+
+const defaultSpawnProcess: SpawnProcess = (command, args, options) =>
+  spawn(command, args, options) as JsonlProcess;
+
+function isStableNotification(notification: JsonRpcInboundMethod): notification is CodexNotification {
+  return STABLE_NOTIFICATION_METHODS.has(notification.method);
+}
