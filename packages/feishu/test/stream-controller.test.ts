@@ -75,6 +75,17 @@ function postMarkdown(request: ReplyTransportRequest): string | null {
   return post.zh_cn.content[0][0].text as string;
 }
 
+function fencedBody(chunks: string[], opener: string, closer: string): string {
+  return chunks
+    .map((chunk) => {
+      expect(chunk.startsWith(opener)).toBe(true);
+      expect(chunk.endsWith(closer)).toBe(true);
+      expect(chunk.match(/~~~/gu)).toHaveLength(2);
+      return chunk.slice(opener.length, -closer.length);
+    })
+    .join("");
+}
+
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -95,7 +106,9 @@ describe("ReplyStream", () => {
     expect(transport.sequences()).toEqual([1]);
     expect(transport.lastBody()).toContain("AB");
 
-    await stream.finish();
+    const terminal = stream.finish();
+    await vi.runAllTimersAsync();
+    await terminal;
 
     expect(transport.sequences()).toEqual([1, 2, 3]);
     const settings = transport.requests.findLast((request) => request.operation === "card.settings");
@@ -152,7 +165,9 @@ describe("ReplyStream", () => {
 
     firstUpdate.resolve({});
     await vi.runAllTimersAsync();
-    await stream.finish();
+    const terminal = stream.finish();
+    await vi.runAllTimersAsync();
+    await terminal;
 
     expect(transport.sequences()).toEqual([1, 2, 3, 4]);
     expect(transport.completions).toEqual([1, 2]);
@@ -168,7 +183,9 @@ describe("ReplyStream", () => {
     const markdown = `\`\`\`ts\n${'const value = "\\\\quoted";\n'.repeat(2_400)}\`\`\`\n\nDone.`;
     await stream.append(markdown);
     await vi.advanceTimersByTimeAsync(500);
-    await stream.finish();
+    const terminal = stream.finish();
+    await vi.runAllTimersAsync();
+    await terminal;
 
     for (const request of transport.requests) {
       expect(Buffer.byteLength(JSON.stringify(request.envelope))).toBeLessThanOrEqual(TRANSPORT_BUDGET);
@@ -193,6 +210,49 @@ describe("ReplyStream", () => {
     }
   });
 
+  it("balances an oversized unclosed fence in every card and post chunk without losing its content", async () => {
+    // Break caught: an unfinished streaming fence is split as plain text, leaving continuation cards/posts outside code.
+    vi.useFakeTimers();
+    const code = "const unfinished = true;\n".repeat(2_500);
+    const markdown = `~~~ts\n${code}`;
+
+    const cardTransport = new FakeTransport();
+    const cardStream = new ReplyStream({ transport: cardTransport, sourceMessageId: "om-source" });
+    await cardStream.start();
+    await cardStream.append(markdown);
+    const cardTerminal = cardStream.finish();
+    await vi.runAllTimersAsync();
+    await cardTerminal;
+    const latestCards = new Map<string, Record<string, any>>();
+    for (const request of cardTransport.requests) {
+      const card = cardFromWrite(request);
+      if (card !== null && /^Codex 回复 \d+\/\d+$/.test(card.header.title.content)) {
+        latestCards.set(card.header.title.content, card);
+      }
+    }
+    const cardChunks = [...latestCards.values()].map((card) => card.body.elements[0].content as string);
+    expect(cardChunks.length).toBeGreaterThan(1);
+    expect(fencedBody(cardChunks, "~~~ts\n", "\n~~~")).toBe(code);
+
+    const postTransport = new FakeTransport();
+    postTransport.onRequest = (request) => {
+      if (request.operation === "card.create") throw new CardKitFallbackError("schema", "invalid schema");
+      if (request.operation === "message.reply") return { messageId: "message-post" };
+      return {};
+    };
+    const postStream = new ReplyStream({ transport: postTransport, sourceMessageId: "om-source" });
+    await postStream.start();
+    await postStream.append(markdown);
+    const postTerminal = postStream.finish();
+    await vi.runAllTimersAsync();
+    await postTerminal;
+    const postChunks = postTransport.requests
+      .map(postMarkdown)
+      .filter((chunk): chunk is string => chunk !== null);
+    expect(postChunks.length).toBeGreaterThan(1);
+    expect(fencedBody(postChunks, "~~~ts\n", "\n~~~")).toBe(code);
+  });
+
   it("budgets content updates with the actual card ID before sending", async () => {
     // Break caught: a nominal card-ID allowance passes planning but the actual serialized content envelope exceeds 30 KB.
     vi.useFakeTimers();
@@ -211,7 +271,9 @@ describe("ReplyStream", () => {
     await stream.append("x".repeat(50_000));
 
     await vi.advanceTimersByTimeAsync(500);
-    await stream.finish();
+    const terminal = stream.finish();
+    await vi.runAllTimersAsync();
+    await terminal;
 
     expect(transport.requests.some((request) => request.operation === "card.update" && request.envelope.data.card.data.includes("Codex 回复 1/"))).toBe(true);
     expect(transport.requests.some((request) => request.operation === "card.create" && request.envelope.data.data.includes("Codex 回复 2/"))).toBe(true);
@@ -262,6 +324,82 @@ describe("ReplyStream", () => {
     expect(cards.at(-1)?.config.streaming_mode).toBe(false);
     expect(transport.sequences()).toEqual([1, 2, 3]);
   });
+
+  it("allows exactly one terminal transition while start is pending", async () => {
+    // Break caught: concurrent finish/fail both pass the pre-await guard, overwrite state, and emit two settings updates.
+    const transport = new FakeTransport();
+    const cardCreate = deferred<ReplyTransportResponse>();
+    transport.onRequest = async (request) => {
+      if (request.operation === "card.create") return cardCreate.promise;
+      if (request.operation === "message.reply") return { messageId: "message-1" };
+      return {};
+    };
+    const stream = new ReplyStream({ transport, sourceMessageId: "om-source" });
+    const starting = stream.start();
+
+    const finishing = stream.finish();
+    const failing = stream.fail();
+    cardCreate.resolve({ cardId: "card-1" });
+    await Promise.all([starting, finishing, failing]);
+
+    const settings = transport.requests.filter((request) => request.operation === "card.settings");
+    expect(settings).toHaveLength(1);
+    const terminalCards = transport.requests
+      .filter((request) => request.operation === "card.update")
+      .map((request) => JSON.parse(request.envelope.data.card.data) as Record<string, any>);
+    expect(terminalCards).toHaveLength(1);
+    expect(terminalCards[0]?.header.template).toBe("green");
+  });
+
+  it("rate-limits append, status, and terminal CardKit mutations to two per second", async () => {
+    // Break caught: setStatus/finish bypass the append timer and burst replace/settings calls at one timestamp.
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const transport = new FakeTransport();
+    const mutationTimes: number[] = [];
+    transport.onRequest = (request) => {
+      if (request.operation === "card.create") return { cardId: "card-1" };
+      if (request.operation === "message.reply") return { messageId: "message-1" };
+      mutationTimes.push(Date.now());
+      return {};
+    };
+    const stream = new ReplyStream({ transport, sourceMessageId: "om-source" });
+    await stream.start();
+    await stream.append("A");
+    await vi.advanceTimersByTimeAsync(500);
+
+    const status = stream.setStatus("waiting-approval", { step: "等待确认" });
+    const terminal = stream.finish();
+    await vi.runAllTimersAsync();
+    await Promise.all([status, terminal]);
+
+    expect(mutationTimes.length).toBeGreaterThanOrEqual(3);
+    expect(mutationTimes.slice(1).map((time, index) => time - mutationTimes[index]!)).toEqual(
+      mutationTimes.slice(1).map(() => 500),
+    );
+    expect(transport.requests.filter((request) => request.operation === "card.settings")).toHaveLength(1);
+  });
+
+  it.each(["completed", "failed", "interrupted"] as const)(
+    "makes setStatus(%s) terminal and absorbs later append",
+    async (state) => {
+      // Break caught: a terminal status renders streaming_mode=false but append can reopen and mutate its body afterward.
+      vi.useFakeTimers();
+      const transport = new FakeTransport();
+      const stream = new ReplyStream({ transport, sourceMessageId: "om-source" });
+      await stream.start();
+      const terminal = stream.setStatus(state);
+      await vi.runAllTimersAsync();
+      await terminal;
+      const mutationsAtTerminal = transport.sequences().length;
+
+      await expect(stream.append("too late")).rejects.toThrow("already finished");
+      await vi.runAllTimersAsync();
+
+      expect(transport.sequences()).toHaveLength(mutationsAtTerminal);
+      expect(transport.requests.filter((request) => request.operation === "card.settings")).toHaveLength(1);
+    },
+  );
 });
 
 describe("createOfficialReplyTransport", () => {
@@ -289,5 +427,35 @@ describe("createOfficialReplyTransport", () => {
       messageId: "message-sdk",
     });
     expect(reply).toHaveBeenCalledWith(replyEnvelope);
+  });
+
+  it("falls back when Axios transport metadata wraps a CardKit schema business error", async () => {
+    // Break caught: Axios ERR_BAD_REQUEST hides response.data.code/msg, so a known CardKit rejection escapes fallback.
+    const create = vi.fn(async () => {
+      throw Object.assign(new Error("Request failed with status code 400"), {
+        isAxiosError: true,
+        code: "ERR_BAD_REQUEST",
+        response: { status: 400, data: { code: 230099, msg: "invalid card json schema" } },
+      });
+    });
+    const reply = vi.fn(async () => ({ code: 0, data: { message_id: "message-post" } }));
+    const transport = createOfficialReplyTransport({
+      cardkit: {
+        v1: {
+          card: { create, update: vi.fn(), settings: vi.fn() },
+          cardElement: { content: vi.fn() },
+        },
+      },
+      im: { v1: { message: { reply } } },
+    } as never);
+    const stream = new ReplyStream({ transport, sourceMessageId: "om-source" });
+
+    await stream.start();
+    await stream.append("Fallback body");
+    await stream.finish();
+
+    expect(reply).toHaveBeenCalledOnce();
+    expect(reply.mock.calls[0]?.[0].path.message_id).toBe("om-source");
+    expect(reply.mock.calls[0]?.[0].data.msg_type).toBe("post");
   });
 });

@@ -104,6 +104,8 @@ export interface ReplyStreamOptions {
   initialState?: ReplyState;
 }
 
+type TerminalReplyState = "completed" | "failed" | "interrupted";
+
 interface CardSlot {
   cardId: string;
   messageId: string;
@@ -125,8 +127,15 @@ function fallbackReason(error: unknown): CardKitFallbackReason | null {
   if (explicit === "schema" || explicit === "permission" || explicit === "unsupported-client") return explicit;
 
   const status = isRecord(error) ? error.status ?? nestedProperty(error, ["response", "status"]) : undefined;
-  const code = isRecord(error) ? error.code ?? nestedProperty(error, ["response", "data", "code"]) : undefined;
-  const message = error instanceof Error ? error.message : isRecord(error) && typeof error.msg === "string" ? error.msg : "";
+  const businessCode = nestedProperty(error, ["response", "data", "code"]);
+  const code = businessCode ?? (isRecord(error) ? error.code : undefined);
+  const responseMessage = nestedProperty(error, ["response", "data", "msg"]);
+  const message = [
+    error instanceof Error ? error.message : isRecord(error) && typeof error.msg === "string" ? error.msg : "",
+    typeof responseMessage === "string" ? responseMessage : "",
+  ]
+    .filter(Boolean)
+    .join(": ");
   if (status === 401 || status === 403 || code === 99991663 || /permission|forbidden|unauthori[sz]ed/iu.test(message)) {
     return "permission";
   }
@@ -139,7 +148,7 @@ function fallbackReason(error: unknown): CardKitFallbackReason | null {
   return null;
 }
 
-function terminal(state: ReplyState): boolean {
+function terminal(state: ReplyState): state is TerminalReplyState {
   return state === "completed" || state === "failed" || state === "interrupted";
 }
 
@@ -212,14 +221,37 @@ function titleForChunk(index: number, total: number): string {
   return total === 1 ? "Codex 回复" : `Codex 回复 ${index + 1}/${total}`;
 }
 
+function closeUnclosedFence(markdown: string): string {
+  let open: { character: "`" | "~"; length: number } | null = null;
+  for (const line of markdown.split(/\r?\n/u)) {
+    if (open === null) {
+      const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/u);
+      const marker = match?.[1] ?? "";
+      const character = marker[0];
+      if (
+        (character === "`" || character === "~") &&
+        !(character === "`" && (match?.[2] ?? "").includes("`"))
+      ) {
+        open = { character, length: marker.length };
+      }
+      continue;
+    }
+
+    const escaped = open.character === "`" ? "`" : "~";
+    if (new RegExp(`^ {0,3}${escaped}{${open.length},}[ \\t]*$`, "u").test(line)) open = null;
+  }
+  return open === null ? markdown : `${markdown}\n${open.character.repeat(open.length)}`;
+}
+
 function splitToFit(
   markdown: string,
   fits: (chunk: string, index: number, total: number) => boolean,
 ): string[] {
   if (markdown.length === 0) return [""];
-  let budget = Math.min(INITIAL_MARKDOWN_BUDGET, Math.max(1, Buffer.byteLength(markdown)));
+  const balancedMarkdown = closeUnclosedFence(markdown);
+  let budget = Math.min(INITIAL_MARKDOWN_BUDGET, Math.max(1, Buffer.byteLength(balancedMarkdown)));
   while (budget > 0) {
-    const chunks = splitMarkdownByBudget(markdown, budget);
+    const chunks = splitMarkdownByBudget(balancedMarkdown, budget);
     if (chunks.every((chunk, index) => fits(chunk, index, chunks.length))) return chunks;
     const reduced = Math.floor(budget * 0.8);
     budget = reduced < budget ? reduced : budget - 1;
@@ -295,6 +327,8 @@ export class ReplyStream {
   #fallback = false;
   #fallbackPosted = false;
   #finished = false;
+  #terminalPromise: Promise<void> | undefined;
+  #lastMutationAt: number | undefined;
 
   constructor(options: ReplyStreamOptions) {
     this.#transport = options.transport;
@@ -331,11 +365,13 @@ export class ReplyStream {
   }
 
   async setStatus(state: ReplyState, footer?: Partial<ReplyCardFooter>): Promise<void> {
+    if (terminal(state)) return this.#finish(state, footer);
     if (this.#finished) throw new Error("Reply stream is already finished");
-    await this.start();
-    this.#state = state;
-    this.#footer = { ...this.#footer, ...footer };
+    const started = this.start();
     await this.#enqueue(async () => {
+      await started;
+      this.#state = state;
+      this.#footer = { ...this.#footer, ...footer };
       await this.#flushBody();
       if (!this.#fallback) await this.#replaceCards();
     });
@@ -349,16 +385,21 @@ export class ReplyStream {
     await this.#finish("failed");
   }
 
-  async #finish(state: "completed" | "failed"): Promise<void> {
-    if (this.#finished) return;
-    await this.start();
+  async #finish(
+    state: TerminalReplyState,
+    footer?: Partial<ReplyCardFooter>,
+  ): Promise<void> {
+    if (this.#terminalPromise !== undefined) return this.#terminalPromise;
     this.#finished = true;
-    this.#state = state;
+    const started = this.start();
     if (this.#timer !== undefined) {
       clearTimeout(this.#timer);
       this.#timer = undefined;
     }
-    await this.#enqueue(async () => {
+    this.#terminalPromise = this.#enqueue(async () => {
+      await started;
+      this.#state = state;
+      this.#footer = { ...this.#footer, ...footer };
       await this.#flushBody();
       if (this.#fallback) {
         await this.#sendPostFallback();
@@ -368,7 +409,9 @@ export class ReplyStream {
         await this.#replaceCards();
         const safeBody = redactForFeishu(this.#rawBody);
         for (let index = 0; index < this.#cards.length; index += 1) {
-          const summary = replySummary(index === 0 ? safeBody : this.#chunks[index] ?? "", state === "failed" ? "执行失败" : "Codex 回复");
+          const fallbackSummary =
+            state === "completed" ? "Codex 回复" : state === "failed" ? "执行失败" : "执行已中断";
+          const summary = replySummary(index === 0 ? safeBody : this.#chunks[index] ?? "", fallbackSummary);
           const sequence = this.#nextSequence();
           await this.#send({
             operation: "card.settings",
@@ -381,6 +424,7 @@ export class ReplyStream {
         await this.#sendPostFallback();
       }
     });
+    return this.#terminalPromise;
   }
 
   #enqueue(operation: () => Promise<void>): Promise<void> {
@@ -397,6 +441,16 @@ export class ReplyStream {
   async #send(request: ReplyTransportRequest): Promise<ReplyTransportResponse> {
     const bytes = envelopeBytes(request.envelope);
     if (bytes > REPLY_TRANSPORT_BUDGET_BYTES) throw new ReplyTransportBudgetError(bytes);
+    if (
+      request.operation === "card.update" ||
+      request.operation === "cardElement.content" ||
+      request.operation === "card.settings"
+    ) {
+      const now = Date.now();
+      const delay = this.#lastMutationAt === undefined ? 0 : Math.max(0, this.#lastMutationAt + UPDATE_INTERVAL_MS - now);
+      if (delay > 0) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      this.#lastMutationAt = Date.now();
+    }
     return this.#transport.request(request);
   }
 
