@@ -51,7 +51,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(3);
+    expect(raw.pragma("user_version", { simple: true })).toBe(4);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -182,6 +182,54 @@ describe("SyncStore", () => {
       result: null,
       completedAt: null,
     });
+  });
+
+  it("persists needs-confirmation outbound intents without completing them", () => {
+    // Break caught: an ambiguous external mutation becoming eligible for an automatic retry after restart.
+    const store = openStore();
+    store.recordOutboundIntent({
+      idempotencyKey: "create-chat-1",
+      kind: "create-chat",
+      payload: { threadId: "thr-1" },
+      createdAt: 100,
+    });
+
+    expect(store.markOutboundIntentNeedsConfirmation("create-chat-1")).toEqual({
+      idempotencyKey: "create-chat-1",
+      kind: "create-chat",
+      payload: { threadId: "thr-1" },
+      state: "needs_confirmation",
+      result: null,
+      createdAt: 100,
+      completedAt: null,
+    });
+    expect(store.findOutboundIntent("create-chat-1")?.state).toBe("needs_confirmation");
+  });
+
+  it("looks up thread mappings and transitions bot-left or deleted chats out of active routing", () => {
+    // Break caught: name reconciliation guessing a chat by reverse lookup or stale mappings continuing to accept input.
+    const store = openStore();
+    store.bindThreadChat({
+      threadId: "thr-1",
+      chatId: "oc-1",
+      projectKey: "p-1",
+      expectedName: "project | title",
+    });
+
+    expect(store.findThreadChatMapping("thr-1")).toEqual({
+      threadId: "thr-1",
+      chatId: "oc-1",
+      projectKey: "p-1",
+      expectedName: "project | title",
+      state: "active",
+    });
+    expect(store.markChatMappingState("oc-1", "frozen")?.state).toBe("frozen");
+    expect(store.findActiveThreadByChatId("oc-1")).toBeNull();
+    expect(store.markChatMappingState("oc-1", "inactive")?.state).toBe("frozen");
+
+    store.bindThreadChat({ threadId: "thr-2", chatId: "oc-2", projectKey: "p-2" });
+    expect(store.markChatMappingState("oc-2", "inactive")?.state).toBe("inactive");
+    expect(store.findActiveThreadByChatId("oc-2")).toBeNull();
   });
 
   it("atomically caches the exact Stop continuation while leaving the next input queued", () => {

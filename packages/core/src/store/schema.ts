@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -116,6 +116,61 @@ const SCHEMA_V3 = `
   );
 `;
 
+const SCHEMA_V4_CHATS = `
+  ALTER TABLE chats RENAME TO chats_v3;
+
+  CREATE TABLE chats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    expected_name TEXT,
+    bot_identity TEXT,
+    state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'frozen', 'inactive')),
+    UNIQUE (chat_id, thread_id)
+  );
+
+  INSERT INTO chats (id, chat_id, thread_id, expected_name, bot_identity, state)
+  SELECT id, chat_id, thread_id, expected_name, bot_identity, state
+  FROM chats_v3;
+
+  DROP TABLE chats_v3;
+
+  CREATE UNIQUE INDEX chats_one_active_chat_per_thread
+    ON chats(thread_id) WHERE state = 'active';
+  CREATE UNIQUE INDEX chats_one_active_thread_per_chat
+    ON chats(chat_id) WHERE state = 'active';
+`;
+
+const SCHEMA_V4_OUTBOUND_INTENTS = `
+  ALTER TABLE outbound_intents RENAME TO outbound_intents_v3;
+
+  CREATE TABLE outbound_intents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'needs_confirmation')),
+    result_json TEXT,
+    created_at INTEGER NOT NULL,
+    completed_at INTEGER
+  );
+
+  INSERT INTO outbound_intents (
+    id, idempotency_key, kind, payload_json, state, result_json, created_at, completed_at
+  )
+  SELECT id, idempotency_key, kind, payload_json, state, result_json, created_at, completed_at
+  FROM outbound_intents_v3;
+
+  DROP TABLE outbound_intents_v3;
+`;
+
+function hasTable(db: Database.Database, name: string): boolean {
+  return (
+    db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
+    undefined
+  );
+}
+
 export function migrateSchema(db: Database.Database): void {
   const version = db.pragma("user_version", { simple: true }) as number;
   if (version > SCHEMA_VERSION) {
@@ -137,6 +192,13 @@ export function migrateSchema(db: Database.Database): void {
     db.transaction(() => {
       db.exec(SCHEMA_V3);
       db.pragma("user_version = 3");
+    })();
+  }
+  if (version < 4) {
+    db.transaction(() => {
+      if (hasTable(db, "chats")) db.exec(SCHEMA_V4_CHATS);
+      if (hasTable(db, "outbound_intents")) db.exec(SCHEMA_V4_OUTBOUND_INTENTS);
+      db.pragma("user_version = 4");
     })();
   }
 }

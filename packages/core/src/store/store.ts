@@ -13,9 +13,21 @@ export interface ThreadChatBinding {
   threadId: string;
   chatId: string;
   projectKey: string;
+  expectedName?: string | null;
+  botIdentity?: string | null;
 }
 
 export type ActiveThreadChatMapping = ThreadChatBinding;
+
+export type ThreadChatMappingState = "active" | "frozen" | "inactive";
+
+export interface ThreadChatMapping {
+  threadId: string;
+  chatId: string;
+  projectKey: string;
+  expectedName: string | null;
+  state: ThreadChatMappingState;
+}
 
 export interface OutboundIntentInput {
   idempotencyKey: string;
@@ -28,7 +40,7 @@ export interface OutboundIntent {
   idempotencyKey: string;
   kind: string;
   payload: unknown;
-  state: "pending" | "completed";
+  state: "pending" | "completed" | "needs_confirmation";
   result: unknown | null;
   createdAt: number;
   completedAt: number | null;
@@ -100,7 +112,7 @@ interface OutboundIntentRow {
   idempotency_key: string;
   kind: string;
   payload_json: string;
-  state: "pending" | "completed";
+  state: "pending" | "completed" | "needs_confirmation";
   result_json: string | null;
   created_at: number;
   completed_at: number | null;
@@ -177,13 +189,15 @@ export class SyncStore {
         .run(binding.threadId, binding.projectKey, Date.now());
 
       this.#db
-        .prepare<[string, string]>(`
-          INSERT INTO chats (chat_id, thread_id, state)
-          VALUES (?, ?, 'active')
+        .prepare<[string, string, string | null, string | null]>(`
+          INSERT INTO chats (chat_id, thread_id, expected_name, bot_identity, state)
+          VALUES (?, ?, ?, ?, 'active')
           ON CONFLICT(chat_id, thread_id) DO UPDATE SET
+            expected_name = COALESCE(excluded.expected_name, chats.expected_name),
+            bot_identity = COALESCE(excluded.bot_identity, chats.bot_identity),
             state = excluded.state
         `)
-        .run(binding.chatId, binding.threadId);
+        .run(binding.chatId, binding.threadId, binding.expectedName ?? null, binding.botIdentity ?? null);
     });
     bind(input);
   }
@@ -200,6 +214,83 @@ export class SyncStore {
     return row === undefined
       ? null
       : { threadId: row.thread_id, chatId: row.chat_id, projectKey: row.project_key };
+  }
+
+  findThreadChatMapping(threadId: string): ThreadChatMapping | null {
+    const row = this.#db
+      .prepare<
+        [string],
+        {
+          thread_id: string;
+          chat_id: string;
+          project_key: string;
+          expected_name: string | null;
+          state: ThreadChatMappingState;
+        }
+      >(`
+        SELECT chats.thread_id, chats.chat_id, threads.project_key, chats.expected_name, chats.state
+        FROM chats
+        INNER JOIN threads ON threads.thread_id = chats.thread_id
+        WHERE chats.thread_id = ?
+        ORDER BY CASE chats.state WHEN 'active' THEN 0 WHEN 'frozen' THEN 1 ELSE 2 END, chats.id DESC
+        LIMIT 1
+      `)
+      .get(threadId);
+    return row === undefined
+      ? null
+      : {
+          threadId: row.thread_id,
+          chatId: row.chat_id,
+          projectKey: row.project_key,
+          expectedName: row.expected_name,
+          state: row.state,
+        };
+  }
+
+  markChatMappingState(chatId: string, state: ThreadChatMappingState): ThreadChatMapping | null {
+    this.#db
+      .prepare<[ThreadChatMappingState, string]>("UPDATE chats SET state = ? WHERE chat_id = ? AND state = 'active'")
+      .run(state, chatId);
+    const row = this.#db
+      .prepare<
+        [string],
+        {
+          thread_id: string;
+          chat_id: string;
+          project_key: string;
+          expected_name: string | null;
+          state: ThreadChatMappingState;
+        }
+      >(`
+        SELECT chats.thread_id, chats.chat_id, threads.project_key, chats.expected_name, chats.state
+        FROM chats
+        INNER JOIN threads ON threads.thread_id = chats.thread_id
+        WHERE chats.chat_id = ?
+        ORDER BY chats.id DESC
+        LIMIT 1
+      `)
+      .get(chatId);
+    return row === undefined
+      ? null
+      : {
+          threadId: row.thread_id,
+          chatId: row.chat_id,
+          projectKey: row.project_key,
+          expectedName: row.expected_name,
+          state: row.state,
+        };
+  }
+
+  updateChatExpectedName(chatId: string, expectedName: string): boolean {
+    return (
+      this.#db
+        .prepare<[string, string]>(`
+          UPDATE chats
+          SET expected_name = ?
+          WHERE chat_id = ? AND state = 'active'
+        `)
+        .run(expectedName, chatId).changes === 1
+    );
   }
 
   recordOutboundIntent(input: OutboundIntentInput): OutboundIntent {
@@ -232,6 +323,30 @@ export class SyncStore {
       return inserted;
     });
     return outboundIntentFromRow(create(input));
+  }
+
+  findOutboundIntent(idempotencyKey: string): OutboundIntent | null {
+    const row = this.#db
+      .prepare<[string], OutboundIntentRow>(`
+        SELECT idempotency_key, kind, payload_json, state, result_json, created_at, completed_at
+        FROM outbound_intents
+        WHERE idempotency_key = ?
+      `)
+      .get(idempotencyKey);
+    return row === undefined ? null : outboundIntentFromRow(row);
+  }
+
+  markOutboundIntentNeedsConfirmation(idempotencyKey: string): OutboundIntent {
+    this.#db
+      .prepare<[string]>(`
+        UPDATE outbound_intents
+        SET state = 'needs_confirmation'
+        WHERE idempotency_key = ? AND state = 'pending'
+      `)
+      .run(idempotencyKey);
+    const intent = this.findOutboundIntent(idempotencyKey);
+    if (intent === null) throw new Error(`Unknown outbound intent: ${idempotencyKey}`);
+    return intent;
   }
 
   completeOutboundIntent(idempotencyKey: string, result: unknown = null, completedAt = Date.now()): OutboundIntent {
