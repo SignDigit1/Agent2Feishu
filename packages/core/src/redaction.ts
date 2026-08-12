@@ -12,8 +12,8 @@ const posixPath = String.raw`/(?:${posixPathSegment}/)*${posixPathSegment}`;
 const localFileUrl = new RegExp(String.raw`\bfile:\/\/(${posixPath})`, "gi");
 const posixAbsolutePath = new RegExp(String.raw`(?<![:/\w])${posixPath}`, "g");
 
-const windowsPathAtom = "(?:\\\\ |[^\\s\\\"'`<>()[\\]{}\\\\])";
-const windowsPathSegment = String.raw`${windowsPathAtom}+(?:\s+${windowsPathAtom}+)*`;
+const quotedWindowsAbsolutePath = /"([A-Za-z]:\\(?:[^"\\\r\n]+\\)*[^"\\\r\n]+)"/g;
+const windowsPathSegment = "(?:\\\\ |[^\\s\\\"'`<>()[\\]{}\\\\])+";
 const windowsAbsolutePath = new RegExp(String.raw`\b[A-Za-z]:\\(?:${windowsPathSegment}\\)*${windowsPathSegment}`, "g");
 
 function decodedBasename(path: string): string {
@@ -28,6 +28,7 @@ export function redactForFeishu(value: string): string {
   return value
     .replace(localFileUrl, (_match, path: string) => decodedBasename(path))
     .replace(posixAbsolutePath, (path) => posix.basename(path))
+    .replace(quotedWindowsAbsolutePath, (_match, path: string) => `"${win32.basename(path)}"`)
     .replace(windowsAbsolutePath, (path) => win32.basename(path))
     .replace(secretAssignment, (_match, key: string, separator: string) => `${key}${separator === ":" ? ": " : "="}[REDACTED]`);
 }

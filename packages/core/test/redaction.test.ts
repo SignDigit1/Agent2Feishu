@@ -44,4 +44,14 @@ describe("redactForFeishu", () => {
       ),
     ).toBe('POSIX file.ts; Windows "file.ts"; file.ts; https://example.com/My%20Project/file.ts');
   });
+
+  it("redacts each POSIX path without consuming intervening prose or another path", () => {
+    // Break caught: one greedy path match discards text and an earlier basename between two local paths.
+    expect(redactForFeishu("First /a/x and second /b/y")).toBe("First x and second y");
+  });
+
+  it("redacts each Windows path without consuming intervening prose or another path", () => {
+    // Break caught: one greedy Windows match discards text and an earlier basename between two local paths.
+    expect(redactForFeishu("First C:\\a\\x and second C:\\b\\y")).toBe("First x and second y");
+  });
 });
