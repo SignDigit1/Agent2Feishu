@@ -69,6 +69,30 @@ export interface OutboundIntentAttemptConfirmation {
   marked: boolean;
 }
 
+export interface FinalizeChatCreationInput {
+  idempotencyKey: string;
+  expectedUuid: string;
+  threadId: string;
+  projectKey: string;
+  expectedName: string;
+  chatId: string;
+  completedAt?: number;
+}
+
+export interface FinalizeChatCreationResult {
+  status: "mapped" | "conflict";
+  intent: OutboundIntent;
+  mapping: ThreadChatMapping | null;
+}
+
+export interface ChatMutationClaimInput {
+  chatId: string;
+  ownerToken: string;
+  kind: "rename" | "freeze";
+  now: number;
+  leaseExpiresAt: number;
+}
+
 export interface ProjectPolicyInput {
   projectKey: string;
   accessMode: AccessMode;
@@ -144,6 +168,16 @@ interface OutboundIntentRow {
 interface OutboundIntentLeaseRow {
   owner_token: string;
   lease_expires_at: number;
+}
+
+interface ChatMutationLeaseRow {
+  owner_token: string;
+  kind: "rename" | "freeze";
+  lease_expires_at: number;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function outboundIntentFromRow(row: OutboundIntentRow): OutboundIntent {
@@ -260,7 +294,7 @@ export class SyncStore {
         FROM chats
         INNER JOIN threads ON threads.thread_id = chats.thread_id
         WHERE chats.thread_id = ?
-        ORDER BY CASE chats.state WHEN 'active' THEN 0 WHEN 'frozen' THEN 1 ELSE 2 END, chats.id DESC
+        ORDER BY chats.id DESC
         LIMIT 1
       `)
       .get(threadId);
@@ -354,6 +388,95 @@ export class SyncStore {
       `)
       .run(chatId);
     return this.findChatMappingByChatId(chatId);
+  }
+
+  claimChatMutation(input: ChatMutationClaimInput): boolean {
+    const claim = this.#db.transaction((claimInput: ChatMutationClaimInput) => {
+      const mapping = this.findChatMappingByChatId(claimInput.chatId);
+      if (mapping === null || mapping.state === "frozen" || (claimInput.kind === "rename" && mapping.state !== "active")) {
+        return false;
+      }
+      const existing = this.#db
+        .prepare<[string], ChatMutationLeaseRow>(`
+          SELECT owner_token, kind, lease_expires_at
+          FROM chat_mutation_leases
+          WHERE chat_id = ?
+        `)
+        .get(claimInput.chatId);
+      if (
+        existing !== undefined &&
+        (existing.owner_token !== claimInput.ownerToken || existing.kind !== claimInput.kind) &&
+        existing.lease_expires_at > claimInput.now
+      ) {
+        return false;
+      }
+      this.#db
+        .prepare<[string, string, "rename" | "freeze", number]>(`
+          INSERT INTO chat_mutation_leases (chat_id, owner_token, kind, lease_expires_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(chat_id) DO UPDATE SET
+            owner_token = excluded.owner_token,
+            kind = excluded.kind,
+            lease_expires_at = excluded.lease_expires_at
+        `)
+        .run(claimInput.chatId, claimInput.ownerToken, claimInput.kind, claimInput.leaseExpiresAt);
+      return true;
+    });
+    return claim.immediate(input);
+  }
+
+  renewChatMutation(chatId: string, ownerToken: string, leaseExpiresAt: number): boolean {
+    return (
+      this.#db
+        .prepare<[number, string, string]>(`
+          UPDATE chat_mutation_leases
+          SET lease_expires_at = ?
+          WHERE chat_id = ? AND owner_token = ?
+        `)
+        .run(leaseExpiresAt, chatId, ownerToken).changes === 1
+    );
+  }
+
+  releaseChatMutation(chatId: string, ownerToken: string): boolean {
+    return (
+      this.#db
+        .prepare<[string, string]>(`
+          DELETE FROM chat_mutation_leases
+          WHERE chat_id = ? AND owner_token = ?
+        `)
+        .run(chatId, ownerToken).changes === 1
+    );
+  }
+
+  freezeChatMappingWithMutation(chatId: string, ownerToken: string): ThreadChatMapping | null {
+    const freeze = this.#db.transaction(() => {
+      const lease = this.#db
+        .prepare<[string, string], ChatMutationLeaseRow>(`
+          SELECT owner_token, kind, lease_expires_at
+          FROM chat_mutation_leases
+          WHERE chat_id = ? AND owner_token = ? AND kind = 'freeze'
+        `)
+        .get(chatId, ownerToken);
+      if (lease === undefined) return null;
+      this.#db
+        .prepare<[string]>(`
+          UPDATE chats
+          SET state = 'frozen'
+          WHERE id = (
+            SELECT id FROM chats
+            WHERE chat_id = ? AND state IN ('active', 'inactive')
+            ORDER BY id DESC
+            LIMIT 1
+          )
+        `)
+        .run(chatId);
+      this.#db.prepare<[string, string]>("DELETE FROM chat_mutation_leases WHERE chat_id = ? AND owner_token = ?").run(
+        chatId,
+        ownerToken,
+      );
+      return this.findChatMappingByChatId(chatId);
+    });
+    return freeze.immediate();
   }
 
   updateChatExpectedName(chatId: string, expectedName: string): boolean {
@@ -512,6 +635,55 @@ export class SyncStore {
       );
     });
     return reset.immediate();
+  }
+
+  finalizeChatCreationResult(input: FinalizeChatCreationInput): FinalizeChatCreationResult {
+    const finalize = this.#db.transaction((finalizeInput: FinalizeChatCreationInput) => {
+      const intent = this.findOutboundIntent(finalizeInput.idempotencyKey);
+      if (intent === null) throw new Error(`Unknown outbound intent: ${finalizeInput.idempotencyKey}`);
+      const payload = intent.payload;
+      if (
+        intent.kind !== "create-chat" ||
+        !isRecord(payload) ||
+        payload.threadId !== finalizeInput.threadId ||
+        payload.uuid !== finalizeInput.expectedUuid ||
+        payload.expectedName !== finalizeInput.expectedName
+      ) {
+        return { status: "conflict" as const, intent, mapping: this.findThreadChatMapping(finalizeInput.threadId) };
+      }
+
+      const existingResult = isRecord(intent.result) ? intent.result.chatId : undefined;
+      if (intent.state === "completed" && existingResult !== finalizeInput.chatId) {
+        return { status: "conflict" as const, intent, mapping: this.findThreadChatMapping(finalizeInput.threadId) };
+      }
+      const mapping = this.findThreadChatMapping(finalizeInput.threadId);
+      if (
+        mapping !== null &&
+        (mapping.state === "active" || mapping.state === "frozen") &&
+        mapping.chatId !== finalizeInput.chatId
+      ) {
+        return { status: "conflict" as const, intent, mapping };
+      }
+
+      this.#db
+        .prepare<[string, number, string]>(`
+          UPDATE outbound_intents
+          SET state = 'completed', result_json = ?, completed_at = ?
+          WHERE idempotency_key = ?
+        `)
+        .run(JSON.stringify({ chatId: finalizeInput.chatId }), finalizeInput.completedAt ?? Date.now(), intent.idempotencyKey);
+      this.#db.prepare<[string]>("DELETE FROM outbound_intent_leases WHERE idempotency_key = ?").run(intent.idempotencyKey);
+      this.bindThreadChat({
+        threadId: finalizeInput.threadId,
+        chatId: finalizeInput.chatId,
+        projectKey: finalizeInput.projectKey,
+        expectedName: finalizeInput.expectedName,
+      });
+      const completed = this.findOutboundIntent(intent.idempotencyKey);
+      if (completed === null) throw new Error(`Unknown outbound intent: ${intent.idempotencyKey}`);
+      return { status: "mapped" as const, intent: completed, mapping: this.findThreadChatMapping(finalizeInput.threadId) };
+    });
+    return finalize.immediate(input);
   }
 
   completeOutboundIntentAttempt(

@@ -51,7 +51,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(5);
+    expect(raw.pragma("user_version", { simple: true })).toBe(6);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -317,6 +317,68 @@ describe("SyncStore", () => {
     expect(store.freezeChatMapping("oc-inactive")?.state).toBe("frozen");
     expect(store.findChatMappingByChatId("oc-active")?.state).toBe("frozen");
     expect(store.findChatMappingByChatId("oc-inactive")?.state).toBe("frozen");
+  });
+
+  it("resolves a thread mapping by its newest row rather than an older state priority", () => {
+    // Break caught: an old frozen chat resurfaces after a newer replacement becomes inactive.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-old", projectKey: "p" });
+    store.markChatMappingState("oc-old", "inactive");
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-replacement", projectKey: "p" });
+    store.freezeChatMapping("oc-old");
+    store.markChatMappingState("oc-replacement", "inactive");
+
+    expect(store.findThreadChatMapping("thr-1")).toMatchObject({ chatId: "oc-replacement", state: "inactive" });
+  });
+
+  it("fences exact-chat remote mutations across store instances", () => {
+    // Break caught: a cross-process freeze overlaps a remote rename or a rename starts after a committed freeze.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-chat-mutation-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const first = openStore(path);
+    const second = openStore(path);
+    first.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "p" });
+
+    expect(
+      first.claimChatMutation({
+        chatId: "oc-1",
+        ownerToken: "rename-owner",
+        kind: "rename",
+        now: 100,
+        leaseExpiresAt: 1_100,
+      }),
+    ).toBe(true);
+    expect(
+      second.claimChatMutation({
+        chatId: "oc-1",
+        ownerToken: "freeze-owner",
+        kind: "freeze",
+        now: 101,
+        leaseExpiresAt: 1_101,
+      }),
+    ).toBe(false);
+    expect(first.renewChatMutation("oc-1", "rename-owner", 2_100)).toBe(true);
+    expect(first.releaseChatMutation("oc-1", "rename-owner")).toBe(true);
+    expect(
+      second.claimChatMutation({
+        chatId: "oc-1",
+        ownerToken: "freeze-owner",
+        kind: "freeze",
+        now: 102,
+        leaseExpiresAt: 1_102,
+      }),
+    ).toBe(true);
+    expect(second.freezeChatMappingWithMutation("oc-1", "freeze-owner")?.state).toBe("frozen");
+    expect(
+      first.claimChatMutation({
+        chatId: "oc-1",
+        ownerToken: "late-rename",
+        kind: "rename",
+        now: 103,
+        leaseExpiresAt: 1_103,
+      }),
+    ).toBe(false);
   });
 
   it("atomically caches the exact Stop continuation while leaving the next input queued", () => {

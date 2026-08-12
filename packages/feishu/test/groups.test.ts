@@ -128,7 +128,7 @@ describe("FeishuGroups", () => {
     expect(api.searchBotChats).toHaveBeenCalledWith({ exactName: "harness | 修复蓝牙" });
   });
 
-  it("marks an ambiguous create as needs_confirmation instead of guessing or retrying", async () => {
+  it("keeps ambiguous create recovery pollable until the visibility window expires", async () => {
     // Break caught: picking one of multiple exact matches or automatically issuing another create after uncertainty.
     const store = openStore();
     const api = createApi();
@@ -137,13 +137,51 @@ describe("FeishuGroups", () => {
       { chatId: "oc-one", name: "harness | 修复蓝牙" },
       { chatId: "oc-two", name: "harness | 修复蓝牙" },
     ]);
-    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", now: () => 30_000 });
+    let now = 30_000;
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", now: () => now });
 
-    await expect(groups.ensureChatForFirstReply(thread)).rejects.toBeInstanceOf(GroupCreationNeedsConfirmationError);
+    await expect(groups.ensureChatForFirstReply(thread)).rejects.toBeInstanceOf(GroupCreationInProgressError);
+    expect(store.findOutboundIntent("create-chat:thr-1:initial")?.state).toBe("pending");
+    now += 60_001;
     await expect(groups.ensureChatForFirstReply(thread)).rejects.toBeInstanceOf(GroupCreationNeedsConfirmationError);
 
     expect(api.createChat).toHaveBeenCalledOnce();
     expect(store.findOutboundIntent("create-chat:thr-1:initial")?.state).toBe("needs_confirmation");
+  });
+
+  it("classifies Axios timeout and no-response network failures as ambiguous", async () => {
+    // Break caught: Axios ECONNABORTED/no-response is reset as definitive and issues a duplicate create on retry.
+    for (const ambiguous of [
+      Object.assign(new Error("timeout"), { code: "ECONNABORTED", isAxiosError: true, request: {} }),
+      Object.assign(new Error("network"), { isAxiosError: true, request: {}, response: undefined }),
+    ]) {
+      const store = openStore();
+      const api = createApi();
+      vi.mocked(api.createChat).mockRejectedValueOnce(ambiguous);
+      vi.mocked(api.searchBotChats).mockResolvedValueOnce([{ chatId: "oc-recovered", name: "harness | 修复蓝牙" }]);
+      const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", now: () => 10_000 });
+
+      await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-recovered" });
+      expect(api.createChat).toHaveBeenCalledOnce();
+      expect(api.searchBotChats).toHaveBeenCalledOnce();
+    }
+  });
+
+  it("retains a recoverable intent when remote create succeeds but local finalization fails", async () => {
+    // Break caught: local SQLite/bind failure after remote mutation deletes the intent and causes a duplicate create.
+    const store = openStore();
+    const api = createApi();
+    const finalize = vi.spyOn(store, "finalizeChatCreationResult").mockImplementationOnce(() => {
+      throw new Error("sqlite unavailable");
+    });
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", now: () => 10_000 });
+
+    await expect(groups.ensureChatForFirstReply(thread)).rejects.toThrow("sqlite unavailable");
+    expect(store.findOutboundIntent("create-chat:thr-1:initial")?.state).toBe("pending");
+    finalize.mockRestore();
+    vi.mocked(api.searchBotChats).mockResolvedValueOnce([{ chatId: "oc-created", name: "harness | 修复蓝牙" }]);
+    await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-created" });
+    expect(api.createChat).toHaveBeenCalledOnce();
   });
 
   it("does not reconcile an old pending create outside the local creation window", async () => {
@@ -295,6 +333,47 @@ describe("FeishuGroups", () => {
     expect(timers.size).toBe(0);
   });
 
+  it("contains heartbeat errors and safely adopts a late deterministic create result after takeover", async () => {
+    // Break caught: heartbeat exceptions escape the timer, or a late success becomes orphaned after ownership transfer.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-group-lost-heartbeat-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const firstStore = openStore(path);
+    const secondStore = openStore(path);
+    let now = 10_000;
+    const create = deferred<{ chatId: string }>();
+    const search = deferred<Array<{ chatId: string; name: string }>>();
+    const firstApi = createApi();
+    vi.mocked(firstApi.createChat).mockReturnValueOnce(create.promise);
+    const secondApi = createApi();
+    vi.mocked(secondApi.searchBotChats).mockReturnValueOnce(search.promise);
+    const timers = new ControlledIntervalTimers();
+    const first = new FeishuGroups({
+      store: firstStore,
+      api: firstApi,
+      ownerOpenId: "ou-owner",
+      now: () => now,
+      timers,
+    });
+    const second = new FeishuGroups({ store: secondStore, api: secondApi, ownerOpenId: "ou-owner", now: () => now });
+    const renew = vi.spyOn(firstStore, "renewOutboundIntentAttempt").mockImplementationOnce(() => {
+      throw new Error("database busy");
+    });
+
+    const late = first.ensureChatForFirstReply(thread);
+    expect(() => timers.tick()).not.toThrow();
+    now += 15_001;
+    const recovery = second.ensureChatForFirstReply(thread);
+    create.resolve({ chatId: "oc-late-safe" });
+
+    await expect(late).resolves.toEqual({ chatId: "oc-late-safe" });
+    expect(firstStore.findThreadChatMapping("thr-1")?.chatId).toBe("oc-late-safe");
+    search.resolve([]);
+    await expect(recovery).resolves.toEqual({ chatId: "oc-late-safe" });
+    expect(secondStore.findOutboundIntent("create-chat:thr-1:initial")?.state).toBe("completed");
+    renew.mockRestore();
+  });
+
   it("retries create after a definitive Feishu failure without searching", async () => {
     // Break caught: a business/validation error leaves pending uncertainty and blocks the deterministic retry forever.
     const store = openStore();
@@ -333,8 +412,8 @@ describe("FeishuGroups", () => {
     const reconciliation = second.ensureChatForFirstReply(thread);
     create.resolve({ chatId: "oc-late" });
 
-    await expect(staleAttempt).rejects.toBeInstanceOf(GroupCreationInProgressError);
-    expect(firstStore.findThreadChatMapping("thr-1")).toBeNull();
+    await expect(staleAttempt).resolves.toEqual({ chatId: "oc-late" });
+    expect(firstStore.findThreadChatMapping("thr-1")?.chatId).toBe("oc-late");
     search.resolve([{ chatId: "oc-late", name: "harness | 修复蓝牙" }]);
     await expect(reconciliation).resolves.toEqual({ chatId: "oc-late" });
   });
@@ -440,6 +519,31 @@ describe("FeishuGroups", () => {
     expect(store.findThreadChatMapping("thr-1")?.expectedName).toBe("harness | 最终目标");
   });
 
+  it("settles old rename waiters and freeze barriers when a replacement job supersedes them", async () => {
+    // Break caught: replacing the map entry makes the old flush return early and strands its freeze promise forever.
+    vi.useFakeTimers();
+    const store = openStore();
+    const api = createApi();
+    const oldRead = deferred<{ name: string }>();
+    vi.mocked(api.getChat).mockReturnValueOnce(oldRead.promise).mockResolvedValueOnce({ name: "remote-old" });
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+    await groups.ensureChatForFirstReply(thread);
+    const oldRename = groups.reconcileChatName({ ...thread, thread: "old" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    const oldFreeze = groups.freezeChatMapping("oc-created");
+    store.markChatMappingState("oc-created", "inactive");
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-new", projectKey: "project-1" });
+    const newRename = groups.reconcileChatName({ ...thread, thread: "new" });
+    oldRead.resolve({ name: "remote-old" });
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    await expect(oldRename).resolves.toBe("inactive");
+    const oldFreezeResult = await oldFreeze;
+    expect(store.findChatMappingByChatId("oc-created")?.state).toBe("frozen");
+    expect(oldFreezeResult).toBe(true);
+    await expect(newRename).resolves.toBe("updated");
+  });
+
   it("waits for an issued update before freezing and blocks every later update", async () => {
     // Break caught: freeze resolves while an already-issued update or queued newer rename can still mutate the chat.
     vi.useFakeTimers();
@@ -470,6 +574,59 @@ describe("FeishuGroups", () => {
     await vi.runAllTimersAsync();
     expect(api.updateChat).toHaveBeenCalledOnce();
     expect(store.findThreadChatMapping("thr-1")?.state).toBe("frozen");
+  });
+
+  it("serializes rename and freeze across two FeishuGroups instances", async () => {
+    // Break caught: process-local rename state lets another instance freeze while a remote update is in flight.
+    vi.useFakeTimers();
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-cross-instance-freeze-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const firstStore = openStore(path);
+    const secondStore = openStore(path);
+    const update = deferred<void>();
+    const firstApi = createApi();
+    vi.mocked(firstApi.getChat).mockResolvedValueOnce({ name: "remote-old" });
+    vi.mocked(firstApi.updateChat).mockReturnValueOnce(update.promise);
+    const secondApi = createApi();
+    const first = new FeishuGroups({ store: firstStore, api: firstApi, ownerOpenId: "ou-owner" });
+    await first.ensureChatForFirstReply(thread);
+    const second = new FeishuGroups({ store: secondStore, api: secondApi, ownerOpenId: "ou-owner" });
+
+    const rename = first.reconcileChatName({ ...thread, thread: "in flight" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(firstApi.updateChat).toHaveBeenCalledOnce();
+    const freezing = second.freezeChatMapping("oc-created");
+    let settled = false;
+    void freezing.then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).toBe(false);
+    update.resolve();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    await expect(rename).resolves.toBe("updated");
+    await expect(freezing).resolves.toBe(true);
+    expect(secondStore.findChatMappingByChatId("oc-created")?.state).toBe("frozen");
+    await expect(first.reconcileChatName({ ...thread, thread: "after freeze" })).resolves.toBe("frozen");
+    expect(firstApi.updateChat).toHaveBeenCalledOnce();
+  });
+
+  it("uses the newest inactive replacement instead of resurfacing an older frozen mapping", async () => {
+    // Break caught: state-priority lookup treats an old frozen group as terminal after a newer replacement is deleted.
+    const store = openStore();
+    const api = createApi();
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+    await groups.ensureChatForFirstReply(thread);
+    store.markChatMappingState("oc-created", "inactive");
+    vi.mocked(api.createChat).mockResolvedValueOnce({ chatId: "oc-replacement" });
+    await groups.ensureChatForFirstReply(thread);
+    await groups.freezeChatMapping("oc-created");
+    store.markChatMappingState("oc-replacement", "inactive");
+    vi.mocked(api.createChat).mockResolvedValueOnce({ chatId: "oc-next" });
+
+    await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-next" });
   });
 
   it("marks a deleted chat inactive so a later final reply creates a replacement", async () => {

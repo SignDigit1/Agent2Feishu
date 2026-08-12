@@ -7,6 +7,9 @@ import type { Client } from "@larksuiteoapi/node-sdk";
 const CREATE_RECONCILIATION_WINDOW_MS = 60_000;
 const CREATE_ATTEMPT_LEASE_MS = 15_000;
 const CREATE_ATTEMPT_HEARTBEAT_MS = 5_000;
+const CHAT_MUTATION_LEASE_MS = 15_000;
+const CHAT_MUTATION_HEARTBEAT_MS = 5_000;
+const CHAT_MUTATION_POLL_MS = 100;
 const NAME_DEBOUNCE_MS = 5_000;
 const MAX_SEARCH_PAGES = 20;
 
@@ -125,13 +128,17 @@ function nestedErrorProperty(error: unknown, path: string[]): unknown {
 function isAmbiguousMutationError(error: unknown): boolean {
   const code = errorProperty(error, "code");
   const name = errorProperty(error, "name");
+  const axiosWithoutResponse =
+    errorProperty(error, "isAxiosError") === true && errorProperty(error, "response") === undefined;
   return (
+    code === "ECONNABORTED" ||
     code === "ETIMEDOUT" ||
     code === "ECONNRESET" ||
     code === "EPIPE" ||
     code === "UND_ERR_CONNECT_TIMEOUT" ||
     name === "AbortError" ||
-    name === "TimeoutError"
+    name === "TimeoutError" ||
+    axiosWithoutResponse
   );
 }
 
@@ -237,8 +244,7 @@ export class FeishuGroups {
     if (intent.state === "completed") {
       const chatId = completedChatId(intent);
       if (chatId === null) throw new Error(`Completed group intent ${intentKey} has no chat ID`);
-      this.#bind(summary, chatId, payload.expectedName);
-      return { chatId };
+      return this.#finalizeCreateResult(summary, intentKey, payload, chatId);
     }
     if (!claim.acquired) throw new GroupCreationInProgressError(summary.threadId);
     if (!claim.isNew) {
@@ -248,33 +254,49 @@ export class FeishuGroups {
     }
 
     return this.#withAttemptHeartbeat(intent.idempotencyKey, async () => {
+      let created: { chatId: string };
       try {
-        const created = await this.#api.createChat({
+        created = await this.#api.createChat({
           name: payload.expectedName,
           memberOpenIds: [this.#ownerOpenId],
           uuid: payload.uuid,
         });
-        return this.#completeAndBind(summary, intentKey, payload, created.chatId);
       } catch (error) {
         if (isAmbiguousMutationError(error)) return this.#reconcilePendingCreation(summary, intent, payload);
         this.#store.resetOutboundIntentAttempt(intent.idempotencyKey, this.#ownerToken);
         throw error;
       }
+      return this.#finalizeCreateResult(summary, intentKey, payload, created.chatId);
     });
   }
 
   async #withAttemptHeartbeat<T>(idempotencyKey: string, operation: () => Promise<T>): Promise<T> {
-    const heartbeat = this.#timers.setInterval(() => {
-      this.#store.renewOutboundIntentAttempt(
-        idempotencyKey,
-        this.#ownerToken,
-        this.#now() + CREATE_ATTEMPT_LEASE_MS,
-      );
-    }, CREATE_ATTEMPT_HEARTBEAT_MS);
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    try {
+      heartbeat = this.#timers.setInterval(() => {
+        try {
+          this.#store.renewOutboundIntentAttempt(
+            idempotencyKey,
+            this.#ownerToken,
+            this.#now() + CREATE_ATTEMPT_LEASE_MS,
+          );
+        } catch {
+          // The UUID-fenced finalizer, not the heartbeat, is the correctness boundary.
+        }
+      }, CREATE_ATTEMPT_HEARTBEAT_MS);
+    } catch {
+      // Timer setup failure degrades to UUID-fenced late finalization.
+    }
     try {
       return await operation();
     } finally {
-      this.#timers.clearInterval(heartbeat);
+      if (heartbeat !== undefined) {
+        try {
+          this.#timers.clearInterval(heartbeat);
+        } catch {
+          // Cleanup failure cannot change the operation result; future renewals are owner-CAS fenced.
+        }
+      }
     }
   }
 
@@ -288,8 +310,15 @@ export class FeishuGroups {
       const visible = await this.#api.searchBotChats({ exactName: payload.expectedName });
       const exact = visible.filter((chat) => chat.name === payload.expectedName && chat.chatId.length > 0);
       if (exact.length === 1) {
-        return this.#completeAndBind(summary, intent.idempotencyKey, payload, exact[0]!.chatId);
+        return this.#finalizeCreateResult(summary, intent.idempotencyKey, payload, exact[0]!.chatId);
       }
+      this.#store.releaseOutboundIntentAttempt(intent.idempotencyKey, this.#ownerToken);
+      const current = this.#store.findOutboundIntent(intent.idempotencyKey);
+      if (current?.state === "completed") {
+        const chatId = completedChatId(current);
+        if (chatId !== null) return this.#finalizeCreateResult(summary, intent.idempotencyKey, payload, chatId);
+      }
+      throw new GroupCreationInProgressError(summary.threadId);
     }
     const confirmation = this.#store.markOutboundIntentAttemptNeedsConfirmation(intent.idempotencyKey, this.#ownerToken);
     if (confirmation.marked || confirmation.intent.state === "needs_confirmation") {
@@ -298,39 +327,34 @@ export class FeishuGroups {
     if (confirmation.intent.state === "completed") {
       const chatId = completedChatId(confirmation.intent);
       if (chatId !== null) {
-        this.#bind(summary, chatId, payload.expectedName);
-        return { chatId };
+        return this.#finalizeCreateResult(summary, intent.idempotencyKey, payload, chatId);
       }
     }
     throw new GroupCreationInProgressError(summary.threadId);
   }
 
-  #completeAndBind(
+  #finalizeCreateResult(
     summary: ThreadGroupSummary,
     intentKey: string,
     payload: CreateIntentPayload,
     chatId: string,
   ): { chatId: string } {
-    const completion = this.#store.completeOutboundIntentAttempt(
-      intentKey,
-      this.#ownerToken,
-      { chatId },
-      this.#now(),
-    );
-    if (completion.completed) {
-      this.#bind(summary, chatId, payload.expectedName);
+    const finalized = this.#store.finalizeChatCreationResult({
+      idempotencyKey: intentKey,
+      expectedUuid: payload.uuid,
+      threadId: summary.threadId,
+      projectKey: summary.projectKey,
+      expectedName: payload.expectedName,
+      chatId,
+      completedAt: this.#now(),
+    });
+    if (finalized.status === "mapped") {
       return { chatId };
     }
-    if (completion.intent.state === "completed") {
-      const completedId = completedChatId(completion.intent);
-      if (completedId === null) throw new Error(`Completed group intent ${intentKey} has no chat ID`);
-      this.#bind(summary, completedId, payload.expectedName);
-      return { chatId: completedId };
+    if (finalized.mapping?.state === "active" || finalized.mapping?.state === "frozen") {
+      return { chatId: finalized.mapping.chatId };
     }
-    if (completion.intent.state === "needs_confirmation") {
-      throw new GroupCreationNeedsConfirmationError(summary.threadId);
-    }
-    throw new GroupCreationInProgressError(summary.threadId);
+    throw new GroupCreationNeedsConfirmationError(summary.threadId);
   }
 
   reconcileChatName(summary: ThreadGroupSummary): Promise<NameReconcileResult> {
@@ -356,7 +380,7 @@ export class FeishuGroups {
         this.#renames.set(summary.threadId, job);
       }
       if (job.chatId !== mapping.chatId) {
-        for (const waiter of job.waiters) waiter.resolve("inactive");
+        this.#settleReplacedRenameJob(job, "inactive");
         job = {
           chatId: mapping.chatId,
           version: 0,
@@ -406,7 +430,9 @@ export class FeishuGroups {
         await new Promise<void>((resolve) => job.settledWaiters.push(resolve));
       }
     }
-    const frozen = this.#store.freezeChatMapping(chatId);
+    const acquired = await this.#acquireChatMutation(chatId, "freeze");
+    if (!acquired) return this.#store.findChatMappingByChatId(chatId)?.state === "frozen";
+    const frozen = this.#store.freezeChatMappingWithMutation(chatId, this.#ownerToken);
     if (job !== undefined && job.chatId === chatId && this.#renames.get(mapping.threadId) === job) {
       this.#renames.delete(mapping.threadId);
       for (const waiter of job.waiters) waiter.resolve("frozen");
@@ -425,8 +451,11 @@ export class FeishuGroups {
     } catch (error) {
       failure = error;
     } finally {
-      if (this.#renames.get(threadId) !== job) return;
       job.running = false;
+      if (this.#renames.get(threadId) !== job) {
+        for (const resolve of job.settledWaiters.splice(0)) resolve();
+        return;
+      }
       if (job.freezeRequested) {
         for (const resolve of job.settledWaiters.splice(0)) resolve();
         return;
@@ -453,6 +482,23 @@ export class FeishuGroups {
     if (mapping.state === "frozen") return "frozen";
     if (mapping.state === "inactive") return "inactive";
     const name = expectedName(summary);
+    const acquired = await this.#acquireChatMutation(mapping.chatId, "rename");
+    if (!acquired) {
+      const current = this.#store.findChatMappingByChatId(mapping.chatId);
+      return current?.state === "frozen" ? "frozen" : "superseded";
+    }
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    try {
+      heartbeat = this.#timers.setInterval(() => {
+        try {
+          this.#store.renewChatMutation(mapping.chatId, this.#ownerToken, this.#now() + CHAT_MUTATION_LEASE_MS);
+        } catch {
+          // A later owner/freeze is fenced by SQLite; stale local state is not persisted below.
+        }
+      }, CHAT_MUTATION_HEARTBEAT_MS);
+    } catch {
+      // The immediate pre-update renewal below remains the write fence.
+    }
     try {
       const chat = await this.#api.getChat({ chatId: mapping.chatId });
       const stateBeforeUpdate = this.#currentRenameState(summary.threadId, mapping.chatId, version);
@@ -460,6 +506,9 @@ export class FeishuGroups {
       if (chat.name === name) {
         this.#store.updateChatExpectedName(mapping.chatId, name);
         return "unchanged";
+      }
+      if (!this.#store.renewChatMutation(mapping.chatId, this.#ownerToken, this.#now() + CHAT_MUTATION_LEASE_MS)) {
+        return "superseded";
       }
       await this.#api.updateChat({ chatId: mapping.chatId, name });
       const stateAfterUpdate = this.#currentRenameState(summary.threadId, mapping.chatId, version);
@@ -470,7 +519,46 @@ export class FeishuGroups {
       if (!isChatNotFoundError(error)) throw error;
       const transitioned = this.#store.markChatMappingState(mapping.chatId, "inactive");
       return transitioned?.state === "frozen" ? "frozen" : "inactive";
+    } finally {
+      if (heartbeat !== undefined) {
+        try {
+          this.#timers.clearInterval(heartbeat);
+        } catch {
+          // Owner-CAS release below is the persistent cleanup boundary.
+        }
+      }
+      this.#store.releaseChatMutation(mapping.chatId, this.#ownerToken);
     }
+  }
+
+  async #acquireChatMutation(chatId: string, kind: "rename" | "freeze"): Promise<boolean> {
+    while (true) {
+      const now = this.#now();
+      if (
+        this.#store.claimChatMutation({
+          chatId,
+          ownerToken: this.#ownerToken,
+          kind,
+          now,
+          leaseExpiresAt: now + CHAT_MUTATION_LEASE_MS,
+        })
+      ) {
+        return true;
+      }
+      const mapping = this.#store.findChatMappingByChatId(chatId);
+      if (mapping === null || mapping.state === "frozen" || (kind === "rename" && mapping.state !== "active")) {
+        return false;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_POLL_MS));
+    }
+  }
+
+  #settleReplacedRenameJob(job: RenameJob, result: NameReconcileResult): void {
+    job.version += 1;
+    if (job.timer !== undefined) clearTimeout(job.timer);
+    job.timer = undefined;
+    for (const waiter of job.waiters.splice(0)) waiter.resolve(result);
+    for (const resolve of job.settledWaiters.splice(0)) resolve();
   }
 
   #currentRenameState(
@@ -487,14 +575,6 @@ export class FeishuGroups {
     return "current";
   }
 
-  #bind(summary: ThreadGroupSummary, chatId: string, boundName: string): void {
-    this.#store.bindThreadChat({
-      threadId: summary.threadId,
-      chatId,
-      projectKey: summary.projectKey,
-      expectedName: boundName,
-    });
-  }
 }
 
 function successfulResponse(operation: string, response: unknown): Record<string, unknown> {

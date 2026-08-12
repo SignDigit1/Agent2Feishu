@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -172,6 +172,15 @@ const SCHEMA_V5 = `
   );
 `;
 
+const SCHEMA_V6 = `
+  CREATE TABLE chat_mutation_leases (
+    chat_id TEXT PRIMARY KEY,
+    owner_token TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('rename', 'freeze')),
+    lease_expires_at INTEGER NOT NULL
+  );
+`;
+
 function hasTable(db: Database.Database, name: string): boolean {
   return (
     db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
@@ -213,6 +222,12 @@ export function migrateSchema(db: Database.Database): void {
     db.transaction(() => {
       db.exec(SCHEMA_V5);
       db.pragma("user_version = 5");
+    })();
+  }
+  if (version < 6) {
+    db.transaction(() => {
+      db.exec(SCHEMA_V6);
+      db.pragma("user_version = 6");
     })();
   }
 }
