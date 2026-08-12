@@ -51,10 +51,13 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(6);
+    expect(raw.pragma("user_version", { simple: true })).toBe(7);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
+    expect(
+      raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_rename_operations'").get(),
+    ).toEqual({ name: "chat_rename_operations" });
     raw.close();
   });
 
@@ -379,6 +382,71 @@ describe("SyncStore", () => {
         leaseExpiresAt: 1_103,
       }),
     ).toBe(false);
+  });
+
+  it("keeps a running rename fenced after lease expiry and lets recovery revoke its pre-call generation", () => {
+    // Break caught: treating lease expiry as operation completion lets freeze overlap a stalled compliant rename.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-chat-operation-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const first = openStore(path);
+    const second = openStore(path);
+    first.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "p" });
+
+    const operation = first.claimChatRenameOperation({
+      chatId: "oc-1",
+      ownerToken: "rename-owner",
+      expectedName: "project | target",
+      now: 100,
+      leaseExpiresAt: 1_100,
+    });
+    expect(operation).toMatchObject({
+      chatId: "oc-1",
+      generation: 1,
+      ownerToken: "rename-owner",
+      expectedName: "project | target",
+      state: "running",
+      phase: "prepared",
+      leaseExpiresAt: 1_100,
+    });
+    expect(
+      second.claimChatMutation({
+        chatId: "oc-1",
+        ownerToken: "freeze-owner",
+        kind: "freeze",
+        now: 1_101,
+        leaseExpiresAt: 2_101,
+      }),
+    ).toBe(false);
+
+    expect(
+      second.claimChatRenameRecovery({
+        chatId: "oc-1",
+        generation: 1,
+        ownerToken: "freeze-owner",
+        now: 1_101,
+        leaseExpiresAt: 2_101,
+      }),
+    ).toMatchObject({ state: "running", phase: "prepared", recoveryOwnerToken: "freeze-owner" });
+    expect(first.markChatRenameOperationIssued("oc-1", 1, "rename-owner")).toBe(false);
+    expect(
+      second.settleChatRenameOperation({
+        chatId: "oc-1",
+        generation: 1,
+        ownerToken: "freeze-owner",
+        state: "cancelled",
+        completedAt: 1_102,
+      }),
+    ).toBe(true);
+    expect(
+      second.claimChatMutation({
+        chatId: "oc-1",
+        ownerToken: "freeze-owner",
+        kind: "freeze",
+        now: 1_102,
+        leaseExpiresAt: 2_102,
+      }),
+    ).toBe(true);
   });
 
   it("atomically caches the exact Stop continuation while leaving the next input queued", () => {

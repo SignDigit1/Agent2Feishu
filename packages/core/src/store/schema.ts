@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -181,6 +181,20 @@ const SCHEMA_V6 = `
   );
 `;
 
+const SCHEMA_V7 = `
+  CREATE TABLE chat_rename_operations (
+    chat_id TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    owner_token TEXT NOT NULL,
+    recovery_owner_token TEXT,
+    expected_name TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('running', 'completed', 'failed', 'cancelled', 'ambiguous')),
+    phase TEXT NOT NULL CHECK (phase IN ('prepared', 'issued')),
+    lease_expires_at INTEGER NOT NULL,
+    completed_at INTEGER
+  );
+`;
+
 function hasTable(db: Database.Database, name: string): boolean {
   return (
     db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
@@ -228,6 +242,12 @@ export function migrateSchema(db: Database.Database): void {
     db.transaction(() => {
       db.exec(SCHEMA_V6);
       db.pragma("user_version = 6");
+    })();
+  }
+  if (version < 7) {
+    db.transaction(() => {
+      db.exec(SCHEMA_V7);
+      db.pragma("user_version = 7");
     })();
   }
 }

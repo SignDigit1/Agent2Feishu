@@ -6,6 +6,7 @@ import { SyncStore } from "@codex-feishu/core/store";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  ChatMutationRecoveryError,
   FeishuGroups,
   FeishuApiError,
   FeishuApiResponseError,
@@ -463,6 +464,90 @@ describe("FeishuGroups", () => {
     expect(api.createChat).toHaveBeenCalledOnce();
   });
 
+  it("settles a queued rename when a peer already froze the exact chat", async () => {
+    // Break caught: the losing freeze returns the peer's durable frozen state before deleting its local rename job.
+    vi.useFakeTimers();
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-peer-frozen-waiter-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const firstStore = openStore(path);
+    const secondStore = openStore(path);
+    const firstApi = createApi();
+    const first = new FeishuGroups({ store: firstStore, api: firstApi, ownerOpenId: "ou-owner" });
+    await first.ensureChatForFirstReply(thread);
+    const second = new FeishuGroups({ store: secondStore, api: createApi(), ownerOpenId: "ou-owner" });
+    const queuedRename = first.reconcileChatName({ ...thread, thread: "peer frozen" });
+
+    await expect(second.freezeChatMapping("oc-created")).resolves.toBe(true);
+    await expect(first.freezeChatMapping("oc-created")).resolves.toBe(true);
+    await expect(queuedRename).resolves.toBe("frozen");
+
+    firstStore.bindThreadChat({ threadId: "thr-1", chatId: "oc-created", projectKey: "project-1" });
+    vi.mocked(firstApi.getChat).mockResolvedValueOnce({ name: "remote-old" });
+    const nextRename = first.reconcileChatName({ ...thread, thread: "fresh job" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(nextRename).resolves.toBe("updated");
+    expect(firstApi.updateChat).toHaveBeenCalledWith({ chatId: "oc-created", name: "harness | fresh job" });
+    expect(firstApi.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("settles a queued rename when the exact mapping disappeared before freeze", async () => {
+    // Break caught: the missing-mapping freeze exit cannot find the thread and strands its chat-indexed local job.
+    vi.useFakeTimers();
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-missing-freeze-waiter-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const store = openStore(path);
+    const api = createApi();
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+    await groups.ensureChatForFirstReply(thread);
+    const queuedRename = groups.reconcileChatName({ ...thread, thread: "mapping disappeared" });
+    const lookup = vi.spyOn(store, "findChatMappingByChatId").mockReturnValueOnce(null);
+
+    await expect(groups.freezeChatMapping("oc-created")).resolves.toBe(false);
+    await expect(queuedRename).resolves.toBe("unmapped");
+    lookup.mockRestore();
+
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-created", projectKey: "project-1" });
+    vi.mocked(api.getChat).mockResolvedValueOnce({ name: "remote-old" });
+    const nextRename = groups.reconcileChatName({ ...thread, thread: "fresh after missing" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(nextRename).resolves.toBe("updated");
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("waits for a running local rename before settling a missing-mapping freeze", async () => {
+    // Break caught: mapping-null cleanup returns while an already-issued local update and durable operation remain running.
+    vi.useFakeTimers();
+    const store = openStore();
+    const api = createApi();
+    const update = deferred<void>();
+    vi.mocked(api.getChat).mockResolvedValueOnce({ name: "remote-old" });
+    vi.mocked(api.updateChat).mockReturnValueOnce(update.promise);
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+    await groups.ensureChatForFirstReply(thread);
+    const rename = groups.reconcileChatName({ ...thread, thread: "running before missing" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(api.updateChat).toHaveBeenCalledOnce();
+    const lookup = vi.spyOn(store, "findChatMappingByChatId").mockReturnValueOnce(null);
+
+    const freezing = groups.freezeChatMapping("oc-created");
+    let settled = false;
+    void freezing.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    update.resolve();
+
+    await expect(freezing).resolves.toBe(false);
+    await expect(rename).resolves.toBe("unmapped");
+    expect(store.findChatRenameOperation("oc-created")?.state).toBe("completed");
+    lookup.mockRestore();
+    expect(api.updateChat).toHaveBeenCalledOnce();
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
   it("cancels an async rename after bot-leave before update starts", async () => {
     // Break caught: deleting the rename registration before getChat lets a frozen mapping issue a late update.
     vi.useFakeTimers();
@@ -613,6 +698,147 @@ describe("FeishuGroups", () => {
     expect(firstApi.updateChat).toHaveBeenCalledOnce();
   });
 
+  it("waits for a running rename after its lease expires before freezing", async () => {
+    // Break caught: lease takeover freezes while an already-issued stalled update can still return and rename the chat.
+    vi.useFakeTimers();
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-expired-running-rename-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const firstStore = openStore(path);
+    const secondStore = openStore(path);
+    let now = 10_000;
+    let remoteName = "remote-old";
+    const update = deferred<void>();
+    const firstApi = createApi();
+    vi.mocked(firstApi.getChat).mockResolvedValueOnce({ name: remoteName });
+    vi.mocked(firstApi.updateChat).mockImplementationOnce(async ({ name }) => {
+      await update.promise;
+      remoteName = name;
+    });
+    const secondApi = createApi();
+    vi.mocked(secondApi.getChat).mockImplementation(async () => ({ name: remoteName }));
+    const stalledTimers = new ControlledIntervalTimers();
+    const first = new FeishuGroups({
+      store: firstStore,
+      api: firstApi,
+      ownerOpenId: "ou-owner",
+      ownerToken: "rename-owner",
+      now: () => now,
+      timers: stalledTimers,
+    });
+    await first.ensureChatForFirstReply(thread);
+    const second = new FeishuGroups({
+      store: secondStore,
+      api: secondApi,
+      ownerOpenId: "ou-owner",
+      ownerToken: "freeze-owner",
+      now: () => now,
+    });
+
+    const rename = first.reconcileChatName({ ...thread, thread: "expired but running" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(firstApi.updateChat).toHaveBeenCalledOnce();
+    now = 30_001;
+    const freezing = second.freezeChatMapping("oc-created");
+    let settled = false;
+    void freezing.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    update.resolve();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(rename).resolves.toBe("updated");
+    await expect(freezing).resolves.toBe(true);
+    expect(secondStore.findChatMappingByChatId("oc-created")?.state).toBe("frozen");
+    expect(remoteName).toBe("harness | expired but running");
+    expect(firstApi.updateChat).toHaveBeenCalledOnce();
+    expect(secondApi.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("reports typed bounded ambiguity instead of freezing a crashed issued rename", async () => {
+    // Break caught: an expired issued operation is silently treated as finished when its remote outcome is unknown.
+    vi.useFakeTimers();
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-created", projectKey: "project-1" });
+    const operation = store.claimChatRenameOperation({
+      chatId: "oc-created",
+      ownerToken: "crashed-owner",
+      expectedName: "harness | crashed target",
+      now: 10_000,
+      leaseExpiresAt: 25_000,
+    });
+    expect(operation?.generation).toBe(1);
+    expect(store.markChatRenameOperationIssued("oc-created", 1, "crashed-owner")).toBe(true);
+    const api = createApi();
+    vi.mocked(api.getChat).mockResolvedValue({ name: "remote-old" });
+    const groups = new FeishuGroups({
+      store,
+      api,
+      ownerOpenId: "ou-owner",
+      ownerToken: "freeze-owner",
+      now: () => 40_001,
+    });
+
+    const freezing = groups.freezeChatMapping("oc-created");
+    const rejection = expect(freezing).rejects.toMatchObject({
+      name: "ChatMutationRecoveryError",
+      code: "chat_mutation_ambiguous",
+      chatId: "oc-created",
+      generation: 1,
+    });
+    await vi.runAllTimersAsync();
+    await rejection;
+
+    expect(store.findChatMappingByChatId("oc-created")?.state).toBe("active");
+    expect(store.findChatRenameOperation("oc-created")).toMatchObject({ state: "ambiguous", phase: "issued" });
+    expect(api.updateChat).not.toHaveBeenCalled();
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("rechecks operation recovery when a rename starts as freeze tries to claim", async () => {
+    // Break caught: a rename won in the read/claim gap and freeze polled only its lease forever without recovery.
+    vi.useFakeTimers();
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-created", projectKey: "project-1" });
+    const originalClaim = store.claimChatMutation.bind(store);
+    vi.spyOn(store, "claimChatMutation")
+      .mockImplementationOnce(() => {
+        const operation = store.claimChatRenameOperation({
+          chatId: "oc-created",
+          ownerToken: "racing-owner",
+          expectedName: "harness | racing target",
+          now: 10_000,
+          leaseExpiresAt: 25_000,
+        });
+        expect(operation?.generation).toBe(1);
+        expect(store.markChatRenameOperationIssued("oc-created", 1, "racing-owner")).toBe(true);
+        return false;
+      })
+      .mockImplementation((input) => {
+        throw new Error(`freeze retried without operation recovery: ${originalClaim(input)}`);
+      });
+    const api = createApi();
+    vi.mocked(api.getChat).mockResolvedValue({ name: "remote-old" });
+    const groups = new FeishuGroups({
+      store,
+      api,
+      ownerOpenId: "ou-owner",
+      ownerToken: "freeze-owner",
+      now: () => 40_001,
+    });
+
+    const freezing = groups.freezeChatMapping("oc-created");
+    const outcome = freezing.catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await outcome).toBeInstanceOf(ChatMutationRecoveryError);
+
+    expect(store.findChatMappingByChatId("oc-created")?.state).toBe("active");
+    expect(api.updateChat).not.toHaveBeenCalled();
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
   it("uses the newest inactive replacement instead of resurfacing an older frozen mapping", async () => {
     // Break caught: state-priority lookup treats an old frozen group as terminal after a newer replacement is deleted.
     const store = openStore();
@@ -627,6 +853,51 @@ describe("FeishuGroups", () => {
     vi.mocked(api.createChat).mockResolvedValueOnce({ chatId: "oc-next" });
 
     await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-next" });
+  });
+
+  it("does not resurrect a historical frozen chat returned for an inactive replacement", async () => {
+    // Break caught: late create finalization upserts a historical frozen pair back to active behind a newer row.
+    const store = openStore();
+    const api = createApi();
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+    await groups.ensureChatForFirstReply(thread);
+    store.markChatMappingState("oc-created", "inactive");
+    vi.mocked(api.createChat).mockResolvedValueOnce({ chatId: "oc-replacement" });
+    await groups.ensureChatForFirstReply(thread);
+    await groups.freezeChatMapping("oc-created");
+    store.markChatMappingState("oc-replacement", "inactive");
+    vi.mocked(api.createChat).mockResolvedValueOnce({ chatId: "oc-created" });
+
+    await expect(groups.ensureChatForFirstReply(thread)).rejects.toBeInstanceOf(
+      GroupCreationNeedsConfirmationError,
+    );
+
+    expect(store.findChatMappingByChatId("oc-created")?.state).toBe("frozen");
+    expect(store.findActiveThreadByChatId("oc-created")).toBeNull();
+    expect(store.findThreadChatMapping("thr-1")).toMatchObject({
+      chatId: "oc-replacement",
+      state: "inactive",
+    });
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("requires confirmation when a late create result matches a mapping frozen during the request", async () => {
+    // Break caught: a finalization conflict is reported as success merely because its exact chat is now frozen.
+    const store = openStore();
+    const api = createApi();
+    const create = deferred<{ chatId: string }>();
+    vi.mocked(api.createChat).mockReturnValueOnce(create.promise);
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+
+    const lateCreate = groups.ensureChatForFirstReply(thread);
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-late", projectKey: "project-1" });
+    store.freezeChatMapping("oc-late");
+    create.resolve({ chatId: "oc-late" });
+
+    await expect(lateCreate).rejects.toBeInstanceOf(GroupCreationNeedsConfirmationError);
+    expect(store.findChatMappingByChatId("oc-late")?.state).toBe("frozen");
+    expect(store.findOutboundIntent("create-chat:thr-1:initial")?.state).toBe("pending");
+    expect(api.sendMessage).not.toHaveBeenCalled();
   });
 
   it("marks a deleted chat inactive so a later final reply creates a replacement", async () => {

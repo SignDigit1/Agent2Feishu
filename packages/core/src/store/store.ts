@@ -93,6 +93,45 @@ export interface ChatMutationClaimInput {
   leaseExpiresAt: number;
 }
 
+export type ChatRenameOperationState = "running" | "completed" | "failed" | "cancelled" | "ambiguous";
+export type ChatRenameOperationPhase = "prepared" | "issued";
+
+export interface ChatRenameOperation {
+  chatId: string;
+  generation: number;
+  ownerToken: string;
+  recoveryOwnerToken: string | null;
+  expectedName: string;
+  state: ChatRenameOperationState;
+  phase: ChatRenameOperationPhase;
+  leaseExpiresAt: number;
+  completedAt: number | null;
+}
+
+export interface ChatRenameOperationClaimInput {
+  chatId: string;
+  ownerToken: string;
+  expectedName: string;
+  now: number;
+  leaseExpiresAt: number;
+}
+
+export interface ChatRenameRecoveryClaimInput {
+  chatId: string;
+  generation: number;
+  ownerToken: string;
+  now: number;
+  leaseExpiresAt: number;
+}
+
+export interface ChatRenameOperationSettlementInput {
+  chatId: string;
+  generation: number;
+  ownerToken: string;
+  state: Exclude<ChatRenameOperationState, "running">;
+  completedAt: number;
+}
+
 export interface ProjectPolicyInput {
   projectKey: string;
   accessMode: AccessMode;
@@ -176,6 +215,18 @@ interface ChatMutationLeaseRow {
   lease_expires_at: number;
 }
 
+interface ChatRenameOperationRow {
+  chat_id: string;
+  generation: number;
+  owner_token: string;
+  recovery_owner_token: string | null;
+  expected_name: string;
+  state: ChatRenameOperationState;
+  phase: ChatRenameOperationPhase;
+  lease_expires_at: number;
+  completed_at: number | null;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -188,6 +239,20 @@ function outboundIntentFromRow(row: OutboundIntentRow): OutboundIntent {
     state: row.state,
     result: row.result_json === null ? null : (JSON.parse(row.result_json) as unknown),
     createdAt: row.created_at,
+    completedAt: row.completed_at,
+  };
+}
+
+function chatRenameOperationFromRow(row: ChatRenameOperationRow): ChatRenameOperation {
+  return {
+    chatId: row.chat_id,
+    generation: row.generation,
+    ownerToken: row.owner_token,
+    recoveryOwnerToken: row.recovery_owner_token,
+    expectedName: row.expected_name,
+    state: row.state,
+    phase: row.phase,
+    leaseExpiresAt: row.lease_expires_at,
     completedAt: row.completed_at,
   };
 }
@@ -396,6 +461,14 @@ export class SyncStore {
       if (mapping === null || mapping.state === "frozen" || (claimInput.kind === "rename" && mapping.state !== "active")) {
         return false;
       }
+      const renameOperation = this.findChatRenameOperation(claimInput.chatId);
+      if (
+        claimInput.kind === "freeze" &&
+        renameOperation !== null &&
+        (renameOperation.state === "running" || renameOperation.state === "ambiguous")
+      ) {
+        return false;
+      }
       const existing = this.#db
         .prepare<[string], ChatMutationLeaseRow>(`
           SELECT owner_token, kind, lease_expires_at
@@ -423,6 +496,194 @@ export class SyncStore {
       return true;
     });
     return claim.immediate(input);
+  }
+
+  findChatRenameOperation(chatId: string): ChatRenameOperation | null {
+    const row = this.#db
+      .prepare<[string], ChatRenameOperationRow>(`
+        SELECT chat_id, generation, owner_token, recovery_owner_token, expected_name,
+               state, phase, lease_expires_at, completed_at
+        FROM chat_rename_operations
+        WHERE chat_id = ?
+      `)
+      .get(chatId);
+    return row === undefined ? null : chatRenameOperationFromRow(row);
+  }
+
+  claimChatRenameOperation(input: ChatRenameOperationClaimInput): ChatRenameOperation | null {
+    const claim = this.#db.transaction((claimInput: ChatRenameOperationClaimInput) => {
+      const mapping = this.findChatMappingByChatId(claimInput.chatId);
+      if (mapping === null || mapping.state !== "active") return null;
+
+      const existingOperation = this.findChatRenameOperation(claimInput.chatId);
+      if (
+        existingOperation !== null &&
+        (existingOperation.state === "running" || existingOperation.state === "ambiguous")
+      ) {
+        return null;
+      }
+      const existingLease = this.#db
+        .prepare<[string], ChatMutationLeaseRow>(`
+          SELECT owner_token, kind, lease_expires_at
+          FROM chat_mutation_leases
+          WHERE chat_id = ?
+        `)
+        .get(claimInput.chatId);
+      if (
+        existingLease !== undefined &&
+        (existingLease.owner_token !== claimInput.ownerToken || existingLease.kind !== "rename") &&
+        existingLease.lease_expires_at > claimInput.now
+      ) {
+        return null;
+      }
+
+      const generation = (existingOperation?.generation ?? 0) + 1;
+      this.#db
+        .prepare<[string, number, string, string, number]>(`
+          INSERT INTO chat_rename_operations (
+            chat_id, generation, owner_token, expected_name, state, phase, lease_expires_at
+          ) VALUES (?, ?, ?, ?, 'running', 'prepared', ?)
+          ON CONFLICT(chat_id) DO UPDATE SET
+            generation = excluded.generation,
+            owner_token = excluded.owner_token,
+            recovery_owner_token = NULL,
+            expected_name = excluded.expected_name,
+            state = 'running',
+            phase = 'prepared',
+            lease_expires_at = excluded.lease_expires_at,
+            completed_at = NULL
+        `)
+        .run(
+          claimInput.chatId,
+          generation,
+          claimInput.ownerToken,
+          claimInput.expectedName,
+          claimInput.leaseExpiresAt,
+        );
+      this.#db
+        .prepare<[string, string, number]>(`
+          INSERT INTO chat_mutation_leases (chat_id, owner_token, kind, lease_expires_at)
+          VALUES (?, ?, 'rename', ?)
+          ON CONFLICT(chat_id) DO UPDATE SET
+            owner_token = excluded.owner_token,
+            kind = excluded.kind,
+            lease_expires_at = excluded.lease_expires_at
+        `)
+        .run(claimInput.chatId, claimInput.ownerToken, claimInput.leaseExpiresAt);
+      return this.findChatRenameOperation(claimInput.chatId);
+    });
+    return claim.immediate(input);
+  }
+
+  renewChatRenameOperation(chatId: string, generation: number, ownerToken: string, leaseExpiresAt: number): boolean {
+    const renew = this.#db.transaction(() => {
+      const updated = this.#db
+        .prepare<[number, string, number, string]>(`
+          UPDATE chat_rename_operations
+          SET lease_expires_at = ?
+          WHERE chat_id = ? AND generation = ? AND owner_token = ?
+            AND state = 'running' AND recovery_owner_token IS NULL
+        `)
+        .run(leaseExpiresAt, chatId, generation, ownerToken);
+      if (updated.changes !== 1) return false;
+      this.#db
+        .prepare<[number, string, string]>(`
+          UPDATE chat_mutation_leases
+          SET lease_expires_at = ?
+          WHERE chat_id = ? AND owner_token = ? AND kind = 'rename'
+        `)
+        .run(leaseExpiresAt, chatId, ownerToken);
+      return true;
+    });
+    return renew.immediate();
+  }
+
+  markChatRenameOperationIssued(chatId: string, generation: number, ownerToken: string): boolean {
+    return (
+      this.#db
+        .prepare<[string, number, string]>(`
+          UPDATE chat_rename_operations
+          SET phase = 'issued'
+          WHERE chat_id = ? AND generation = ? AND owner_token = ?
+            AND state = 'running' AND phase = 'prepared' AND recovery_owner_token IS NULL
+            AND EXISTS (
+              SELECT 1 FROM chats
+              WHERE chats.chat_id = chat_rename_operations.chat_id AND chats.state = 'active'
+            )
+        `)
+        .run(chatId, generation, ownerToken).changes === 1
+    );
+  }
+
+  claimChatRenameRecovery(input: ChatRenameRecoveryClaimInput): ChatRenameOperation | null {
+    const claim = this.#db.transaction((claimInput: ChatRenameRecoveryClaimInput) => {
+      const operation = this.findChatRenameOperation(claimInput.chatId);
+      if (
+        operation === null ||
+        operation.generation !== claimInput.generation ||
+        (operation.state !== "running" && operation.state !== "ambiguous") ||
+        (operation.state === "running" && operation.leaseExpiresAt > claimInput.now)
+      ) {
+        return null;
+      }
+      const updated = this.#db
+        .prepare<[string, number, string, number]>(`
+          UPDATE chat_rename_operations
+          SET recovery_owner_token = ?, lease_expires_at = ?
+          WHERE chat_id = ? AND generation = ? AND state IN ('running', 'ambiguous')
+        `)
+        .run(claimInput.ownerToken, claimInput.leaseExpiresAt, claimInput.chatId, claimInput.generation);
+      if (updated.changes !== 1) return null;
+      this.#db
+        .prepare<[string, string, number]>(`
+          INSERT INTO chat_mutation_leases (chat_id, owner_token, kind, lease_expires_at)
+          VALUES (?, ?, 'rename', ?)
+          ON CONFLICT(chat_id) DO UPDATE SET
+            owner_token = excluded.owner_token,
+            kind = excluded.kind,
+            lease_expires_at = excluded.lease_expires_at
+        `)
+        .run(claimInput.chatId, claimInput.ownerToken, claimInput.leaseExpiresAt);
+      return this.findChatRenameOperation(claimInput.chatId);
+    });
+    return claim.immediate(input);
+  }
+
+  settleChatRenameOperation(input: ChatRenameOperationSettlementInput): boolean {
+    const settle = this.#db.transaction((settlement: ChatRenameOperationSettlementInput) => {
+      const operation = this.findChatRenameOperation(settlement.chatId);
+      if (
+        operation === null ||
+        operation.generation !== settlement.generation ||
+        (operation.state !== "running" && operation.state !== "ambiguous")
+      ) {
+        return false;
+      }
+      const originalOwnerCanSettle =
+        operation.ownerToken === settlement.ownerToken &&
+        (operation.recoveryOwnerToken === null || operation.phase === "issued");
+      const recoveryOwnerCanSettle = operation.recoveryOwnerToken === settlement.ownerToken;
+      if (!originalOwnerCanSettle && !recoveryOwnerCanSettle) return false;
+      if (
+        (settlement.state === "cancelled" && operation.phase !== "prepared") ||
+        (settlement.state === "ambiguous" && operation.phase !== "issued")
+      ) {
+        return false;
+      }
+      const updated = this.#db
+        .prepare<[ChatRenameOperationState, number, string, number]>(`
+          UPDATE chat_rename_operations
+          SET state = ?, completed_at = ?
+          WHERE chat_id = ? AND generation = ? AND state IN ('running', 'ambiguous')
+        `)
+        .run(settlement.state, settlement.completedAt, settlement.chatId, settlement.generation);
+      if (updated.changes !== 1) return false;
+      this.#db.prepare<[string]>("DELETE FROM chat_mutation_leases WHERE chat_id = ? AND kind = 'rename'").run(
+        settlement.chatId,
+      );
+      return true;
+    });
+    return settle.immediate(input);
   }
 
   renewChatMutation(chatId: string, ownerToken: string, leaseExpiresAt: number): boolean {
@@ -661,6 +922,17 @@ export class SyncStore {
         mapping !== null &&
         (mapping.state === "active" || mapping.state === "frozen") &&
         mapping.chatId !== finalizeInput.chatId
+      ) {
+        return { status: "conflict" as const, intent, mapping };
+      }
+      const returnedChatMapping = this.findChatMappingByChatId(finalizeInput.chatId);
+      if (
+        returnedChatMapping !== null &&
+        (mapping === null ||
+          mapping.chatId !== finalizeInput.chatId ||
+          mapping.state === "frozen" ||
+          returnedChatMapping.threadId !== finalizeInput.threadId ||
+          returnedChatMapping.state === "frozen")
       ) {
         return { status: "conflict" as const, intent, mapping };
       }

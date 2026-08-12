@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import { expectedChatName } from "@codex-feishu/core/naming";
-import type { OutboundIntent, SyncStore, ThreadChatMapping } from "@codex-feishu/core/store";
+import type { ChatRenameOperation, OutboundIntent, SyncStore, ThreadChatMapping } from "@codex-feishu/core/store";
 import type { Client } from "@larksuiteoapi/node-sdk";
 
 const CREATE_RECONCILIATION_WINDOW_MS = 60_000;
@@ -10,6 +10,8 @@ const CREATE_ATTEMPT_HEARTBEAT_MS = 5_000;
 const CHAT_MUTATION_LEASE_MS = 15_000;
 const CHAT_MUTATION_HEARTBEAT_MS = 5_000;
 const CHAT_MUTATION_POLL_MS = 100;
+const CHAT_MUTATION_RECOVERY_GRACE_MS = 1_000;
+const CHAT_MUTATION_RECOVERY_READS = 3;
 const NAME_DEBOUNCE_MS = 5_000;
 const MAX_SEARCH_PAGES = 20;
 
@@ -67,6 +69,21 @@ export class FeishuApiResponseError extends Error {
   ) {
     super(`${operation} returned an invalid response: ${message}`);
     this.name = "FeishuApiResponseError";
+  }
+}
+
+export class ChatMutationRecoveryError extends Error {
+  readonly code = "chat_mutation_ambiguous";
+
+  constructor(
+    readonly chatId: string,
+    readonly generation: number,
+    readonly expectedName: string,
+    readonly observedNames: readonly string[],
+    options?: ErrorOptions,
+  ) {
+    super(`Rename operation ${generation} for chat ${chatId} has an ambiguous remote outcome`, options);
+    this.name = "ChatMutationRecoveryError";
   }
 }
 
@@ -351,7 +368,7 @@ export class FeishuGroups {
     if (finalized.status === "mapped") {
       return { chatId };
     }
-    if (finalized.mapping?.state === "active" || finalized.mapping?.state === "frozen") {
+    if (finalized.mapping?.state === "active") {
       return { chatId: finalized.mapping.chatId };
     }
     throw new GroupCreationNeedsConfirmationError(summary.threadId);
@@ -418,7 +435,19 @@ export class FeishuGroups {
 
   async freezeChatMapping(chatId: string): Promise<boolean> {
     const mapping = this.#store.findChatMappingByChatId(chatId);
-    if (mapping === null) return false;
+    if (mapping === null) {
+      for (const [threadId, job] of this.#renames) {
+        if (job.chatId !== chatId) continue;
+        job.version += 1;
+        job.freezeRequested = true;
+        job.ready = false;
+        if (job.timer !== undefined) clearTimeout(job.timer);
+        job.timer = undefined;
+        if (job.running) await new Promise<void>((resolve) => job.settledWaiters.push(resolve));
+        this.#settleFreezeRenameJob(threadId, chatId, job, "unmapped");
+      }
+      return false;
+    }
     const job = this.#renames.get(mapping.threadId);
     if (job !== undefined && job.chatId === chatId) {
       job.version += 1;
@@ -430,15 +459,28 @@ export class FeishuGroups {
         await new Promise<void>((resolve) => job.settledWaiters.push(resolve));
       }
     }
-    const acquired = await this.#acquireChatMutation(chatId, "freeze");
-    if (!acquired) return this.#store.findChatMappingByChatId(chatId)?.state === "frozen";
-    const frozen = this.#store.freezeChatMappingWithMutation(chatId, this.#ownerToken);
-    if (job !== undefined && job.chatId === chatId && this.#renames.get(mapping.threadId) === job) {
-      this.#renames.delete(mapping.threadId);
-      for (const waiter of job.waiters) waiter.resolve("frozen");
+    let acquired = false;
+    try {
+      acquired = await this.#acquireChatMutation(chatId, "freeze");
+      if (!acquired) {
+        const current = this.#store.findChatMappingByChatId(chatId);
+        this.#settleFreezeRenameJob(
+          mapping.threadId,
+          chatId,
+          job,
+          current?.state === "frozen" ? "frozen" : "unmapped",
+        );
+        return current?.state === "frozen";
+      }
+      const frozen = this.#store.freezeChatMappingWithMutation(chatId, this.#ownerToken);
+      this.#settleFreezeRenameJob(mapping.threadId, chatId, job, frozen === null ? "unmapped" : "frozen");
+      return frozen !== null;
+    } catch (error) {
+      this.#settleFreezeRenameJob(mapping.threadId, chatId, job, "unmapped", error);
+      throw error;
+    } finally {
+      if (acquired) this.#store.releaseChatMutation(chatId, this.#ownerToken);
     }
-    if (frozen === null) return false;
-    return true;
   }
 
   async #flushRename(threadId: string, job: RenameJob, version: number): Promise<void> {
@@ -482,57 +524,220 @@ export class FeishuGroups {
     if (mapping.state === "frozen") return "frozen";
     if (mapping.state === "inactive") return "inactive";
     const name = expectedName(summary);
-    const acquired = await this.#acquireChatMutation(mapping.chatId, "rename");
-    if (!acquired) {
+    const operation = await this.#acquireChatRenameOperation(mapping.chatId, name);
+    if (operation === null) {
       const current = this.#store.findChatMappingByChatId(mapping.chatId);
-      return current?.state === "frozen" ? "frozen" : "superseded";
+      if (current === null) return "unmapped";
+      return current.state === "frozen" ? "frozen" : current.state === "inactive" ? "inactive" : "superseded";
     }
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     try {
       heartbeat = this.#timers.setInterval(() => {
         try {
-          this.#store.renewChatMutation(mapping.chatId, this.#ownerToken, this.#now() + CHAT_MUTATION_LEASE_MS);
+          this.#store.renewChatRenameOperation(
+            mapping.chatId,
+            operation.generation,
+            this.#ownerToken,
+            this.#now() + CHAT_MUTATION_LEASE_MS,
+          );
         } catch {
-          // A later owner/freeze is fenced by SQLite; stale local state is not persisted below.
+          // Operation generation/phase CAS, not heartbeat liveness, fences the remote call.
         }
       }, CHAT_MUTATION_HEARTBEAT_MS);
     } catch {
-      // The immediate pre-update renewal below remains the write fence.
+      // Timer setup failure degrades to operation-state recovery after lease expiry.
     }
+    let issued = false;
+    let settlement: "completed" | "failed" | "cancelled" | "ambiguous" = "cancelled";
     try {
       const chat = await this.#api.getChat({ chatId: mapping.chatId });
       const stateBeforeUpdate = this.#currentRenameState(summary.threadId, mapping.chatId, version);
       if (stateBeforeUpdate !== "current") return stateBeforeUpdate;
       if (chat.name === name) {
         this.#store.updateChatExpectedName(mapping.chatId, name);
+        settlement = "completed";
         return "unchanged";
       }
-      if (!this.#store.renewChatMutation(mapping.chatId, this.#ownerToken, this.#now() + CHAT_MUTATION_LEASE_MS)) {
+      if (
+        !this.#store.renewChatRenameOperation(
+          mapping.chatId,
+          operation.generation,
+          this.#ownerToken,
+          this.#now() + CHAT_MUTATION_LEASE_MS,
+        )
+      ) {
         return "superseded";
       }
+      if (!this.#store.markChatRenameOperationIssued(mapping.chatId, operation.generation, this.#ownerToken)) {
+        return "superseded";
+      }
+      issued = true;
       await this.#api.updateChat({ chatId: mapping.chatId, name });
+      settlement = "completed";
       const stateAfterUpdate = this.#currentRenameState(summary.threadId, mapping.chatId, version);
       if (stateAfterUpdate !== "current") return stateAfterUpdate;
       this.#store.updateChatExpectedName(mapping.chatId, name);
       return "updated";
     } catch (error) {
-      if (!isChatNotFoundError(error)) throw error;
-      const transitioned = this.#store.markChatMappingState(mapping.chatId, "inactive");
-      return transitioned?.state === "frozen" ? "frozen" : "inactive";
+      settlement = issued && isAmbiguousMutationError(error) ? "ambiguous" : "failed";
+      if (isChatNotFoundError(error)) {
+        const transitioned = this.#store.markChatMappingState(mapping.chatId, "inactive");
+        return transitioned?.state === "frozen" ? "frozen" : "inactive";
+      }
+      throw error;
     } finally {
       if (heartbeat !== undefined) {
         try {
           this.#timers.clearInterval(heartbeat);
         } catch {
-          // Owner-CAS release below is the persistent cleanup boundary.
+          // Durable operation settlement below is the persistent cleanup boundary.
         }
       }
-      this.#store.releaseChatMutation(mapping.chatId, this.#ownerToken);
+      this.#store.settleChatRenameOperation({
+        chatId: mapping.chatId,
+        generation: operation.generation,
+        ownerToken: this.#ownerToken,
+        state: settlement,
+        completedAt: this.#now(),
+      });
     }
+  }
+
+  async #acquireChatRenameOperation(chatId: string, expectedName: string): Promise<ChatRenameOperation | null> {
+    while (true) {
+      const now = this.#now();
+      const operation = this.#store.claimChatRenameOperation({
+        chatId,
+        ownerToken: this.#ownerToken,
+        expectedName,
+        now,
+        leaseExpiresAt: now + CHAT_MUTATION_LEASE_MS,
+      });
+      if (operation !== null) return operation;
+      const existing = this.#store.findChatRenameOperation(chatId);
+      if (existing?.state === "ambiguous") {
+        throw new ChatMutationRecoveryError(chatId, existing.generation, existing.expectedName, []);
+      }
+      const mapping = this.#store.findChatMappingByChatId(chatId);
+      if (mapping === null || mapping.state !== "active") return null;
+      await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_POLL_MS));
+    }
+  }
+
+  async #awaitRenameOperationBeforeFreeze(chatId: string): Promise<void> {
+    while (true) {
+      let operation = this.#store.findChatRenameOperation(chatId);
+      if (operation === null || (operation.state !== "running" && operation.state !== "ambiguous")) return;
+      if (operation.state === "running" && operation.leaseExpiresAt > this.#now()) {
+        await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_POLL_MS));
+        continue;
+      }
+      if (operation.state === "running" && operation.phase === "issued") {
+        await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_RECOVERY_GRACE_MS));
+        const afterGrace = this.#store.findChatRenameOperation(chatId);
+        if (
+          afterGrace === null ||
+          afterGrace.generation !== operation.generation ||
+          (afterGrace.state !== "running" && afterGrace.state !== "ambiguous")
+        ) {
+          continue;
+        }
+        if (afterGrace.state === "running" && afterGrace.leaseExpiresAt > this.#now()) continue;
+        operation = afterGrace;
+      }
+
+      const recovered = this.#store.claimChatRenameRecovery({
+        chatId,
+        generation: operation.generation,
+        ownerToken: this.#ownerToken,
+        now: this.#now(),
+        leaseExpiresAt: this.#now() + CHAT_MUTATION_LEASE_MS,
+      });
+      if (recovered === null) {
+        await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_POLL_MS));
+        continue;
+      }
+      if (recovered.phase === "prepared") {
+        this.#store.settleChatRenameOperation({
+          chatId,
+          generation: recovered.generation,
+          ownerToken: this.#ownerToken,
+          state: "cancelled",
+          completedAt: this.#now(),
+        });
+        continue;
+      }
+      await this.#reconcileIssuedRenameOperation(recovered);
+    }
+  }
+
+  async #reconcileIssuedRenameOperation(operation: ChatRenameOperation): Promise<void> {
+    const observedNames: string[] = [];
+    let consecutiveExpected = 0;
+    for (let attempt = 0; attempt < CHAT_MUTATION_RECOVERY_READS; attempt += 1) {
+      const current = this.#store.findChatRenameOperation(operation.chatId);
+      if (
+        current === null ||
+        current.generation !== operation.generation ||
+        (current.state !== "running" && current.state !== "ambiguous")
+      ) {
+        return;
+      }
+      let remoteName: string;
+      try {
+        remoteName = (await this.#api.getChat({ chatId: operation.chatId })).name;
+      } catch (error) {
+        this.#store.settleChatRenameOperation({
+          chatId: operation.chatId,
+          generation: operation.generation,
+          ownerToken: this.#ownerToken,
+          state: "ambiguous",
+          completedAt: this.#now(),
+        });
+        throw new ChatMutationRecoveryError(
+          operation.chatId,
+          operation.generation,
+          operation.expectedName,
+          observedNames,
+          { cause: error },
+        );
+      }
+      observedNames.push(remoteName);
+      consecutiveExpected = remoteName === operation.expectedName ? consecutiveExpected + 1 : 0;
+      if (consecutiveExpected >= 2) {
+        const settled = this.#store.settleChatRenameOperation({
+          chatId: operation.chatId,
+          generation: operation.generation,
+          ownerToken: this.#ownerToken,
+          state: "completed",
+          completedAt: this.#now(),
+        });
+        if (settled || this.#store.findChatRenameOperation(operation.chatId)?.state === "completed") return;
+      }
+      if (attempt + 1 < CHAT_MUTATION_RECOVERY_READS) {
+        await new Promise<void>((resolve) => setTimeout(resolve, CHAT_MUTATION_POLL_MS));
+      }
+    }
+
+    this.#store.settleChatRenameOperation({
+      chatId: operation.chatId,
+      generation: operation.generation,
+      ownerToken: this.#ownerToken,
+      state: "ambiguous",
+      completedAt: this.#now(),
+    });
+    if (this.#store.findChatRenameOperation(operation.chatId)?.state === "completed") return;
+    throw new ChatMutationRecoveryError(
+      operation.chatId,
+      operation.generation,
+      operation.expectedName,
+      observedNames,
+    );
   }
 
   async #acquireChatMutation(chatId: string, kind: "rename" | "freeze"): Promise<boolean> {
     while (true) {
+      if (kind === "freeze") await this.#awaitRenameOperationBeforeFreeze(chatId);
       const now = this.#now();
       if (
         this.#store.claimChatMutation({
@@ -558,6 +763,24 @@ export class FeishuGroups {
     if (job.timer !== undefined) clearTimeout(job.timer);
     job.timer = undefined;
     for (const waiter of job.waiters.splice(0)) waiter.resolve(result);
+    for (const resolve of job.settledWaiters.splice(0)) resolve();
+  }
+
+  #settleFreezeRenameJob(
+    threadId: string,
+    chatId: string,
+    job: RenameJob | undefined,
+    result: NameReconcileResult,
+    error?: unknown,
+  ): void {
+    if (job === undefined || job.chatId !== chatId || this.#renames.get(threadId) !== job) return;
+    this.#renames.delete(threadId);
+    if (job.timer !== undefined) clearTimeout(job.timer);
+    job.timer = undefined;
+    for (const waiter of job.waiters.splice(0)) {
+      if (error === undefined) waiter.resolve(result);
+      else waiter.reject(error);
+    }
     for (const resolve of job.settledWaiters.splice(0)) resolve();
   }
 
