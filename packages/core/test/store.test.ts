@@ -82,6 +82,28 @@ describe("SyncStore", () => {
     ).toThrow(/unique/i);
   });
 
+  it("finds only the active thread mapped to a chat", () => {
+    // Break caught: admitting Feishu input for an unknown or frozen chat, or losing its project identity.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-chat-lookup-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const store = openStore(path);
+    store.bindThreadChat({ threadId: "thr-active", chatId: "oc-active", projectKey: "p-active" });
+    store.bindThreadChat({ threadId: "thr-frozen", chatId: "oc-frozen", projectKey: "p-frozen" });
+
+    const raw = new Database(path);
+    raw.prepare("UPDATE chats SET state = 'frozen' WHERE chat_id = ?").run("oc-frozen");
+    raw.close();
+
+    expect(store.findActiveThreadByChatId("oc-active")).toEqual({
+      threadId: "thr-active",
+      chatId: "oc-active",
+      projectKey: "p-active",
+    });
+    expect(store.findActiveThreadByChatId("oc-frozen")).toBeNull();
+    expect(store.findActiveThreadByChatId("oc-unknown")).toBeNull();
+  });
+
   it("reactivates the same frozen thread and chat pair", () => {
     // Break caught: inserting a frozen exact pair again and colliding with the ordinary pair constraint.
     const directory = mkdtempSync(join(tmpdir(), "codex-feishu-rebind-"));

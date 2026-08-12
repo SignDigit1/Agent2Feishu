@@ -15,6 +15,8 @@ export interface ThreadChatBinding {
   projectKey: string;
 }
 
+export type ActiveThreadChatMapping = ThreadChatBinding;
+
 export interface OutboundIntentInput {
   idempotencyKey: string;
   kind: string;
@@ -184,6 +186,20 @@ export class SyncStore {
         .run(binding.chatId, binding.threadId);
     });
     bind(input);
+  }
+
+  findActiveThreadByChatId(chatId: string): ActiveThreadChatMapping | null {
+    const row = this.#db
+      .prepare<[string], { thread_id: string; chat_id: string; project_key: string }>(`
+        SELECT chats.thread_id, chats.chat_id, threads.project_key
+        FROM chats
+        INNER JOIN threads ON threads.thread_id = chats.thread_id
+        WHERE chats.chat_id = ? AND chats.state = 'active'
+      `)
+      .get(chatId);
+    return row === undefined
+      ? null
+      : { threadId: row.thread_id, chatId: row.chat_id, projectKey: row.project_key };
   }
 
   recordOutboundIntent(input: OutboundIntentInput): OutboundIntent {
