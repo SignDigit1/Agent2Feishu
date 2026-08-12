@@ -1,0 +1,15 @@
+{
+  "name": "@codex-feishu/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./contracts": "./src/contracts.ts",
+    "./naming": "./src/naming.ts",
+    "./redaction": "./src/redaction.ts",
+    "./split-markdown": "./src/split-markdown.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}
