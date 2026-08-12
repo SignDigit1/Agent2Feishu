@@ -131,6 +131,17 @@ const recordedFileMention = {
   },
 };
 
+function recordedMessage(eventId: string, messageId: string, chatId = "oc-mapped") {
+  return {
+    ...recordedTextMention,
+    header: { ...recordedTextMention.header, event_id: eventId },
+    event: {
+      ...recordedTextMention.event,
+      message: { ...recordedTextMention.event.message, message_id: messageId, chat_id: chatId },
+    },
+  };
+}
+
 function createHarness(overrides: { now?: () => number } = {}) {
   const transport = new RecordedTransport();
   const messages: unknown[] = [];
@@ -366,6 +377,126 @@ describe("FeishuChannelAdapter", () => {
       { status: "rejected", reason: failure },
     ]);
     expect(attempts).toBe(1);
+  });
+
+  it("absorbs transitive message aliases into one successful in-flight claim", async () => {
+    // Break caught: leaving E2 free when E2/M1 joins E1/M1, allowing E2/M2 to invoke a second handler.
+    const transport = new RecordedTransport();
+    const activeAttempt = deferred();
+    let attempts = 0;
+    const adapter = createAdapterWithHandlers(transport, {
+      async message() {
+        attempts += 1;
+        if (attempts === 1) await activeAttempt.promise;
+      },
+    });
+    await adapter.connect();
+    const first = recordedMessage("evt-alias-1", "om-alias-1");
+    const second = recordedMessage("evt-alias-2", "om-alias-1");
+    const transitive = recordedMessage("evt-alias-2", "om-alias-2");
+
+    const firstDelivery = transport.emit("message", first);
+    await vi.waitFor(() => expect(attempts).toBe(1));
+    const secondDelivery = transport.emit("message", second);
+    const transitiveDelivery = transport.emit("message", transitive);
+    activeAttempt.resolve();
+
+    await Promise.all([firstDelivery, secondDelivery, transitiveDelivery]);
+    expect(attempts).toBe(1);
+
+    await transport.emit("message", first);
+    await transport.emit("message", second);
+    await transport.emit("message", transitive);
+    expect(attempts).toBe(1);
+  });
+
+  it("releases every transitive message alias when its in-flight claim fails", async () => {
+    // Break caught: cleaning only the original E1/M1 keys and leaving dynamically absorbed E2/M2 poisoned.
+    const transport = new RecordedTransport();
+    const activeAttempt = deferred();
+    const failure = new Error("aliased message handler failed");
+    let attempts = 0;
+    const adapter = createAdapterWithHandlers(transport, {
+      async message() {
+        attempts += 1;
+        if (attempts === 1) await activeAttempt.promise;
+      },
+    });
+    await adapter.connect();
+    const first = recordedMessage("evt-failed-alias-1", "om-failed-alias-1");
+    const second = recordedMessage("evt-failed-alias-2", "om-failed-alias-1");
+    const transitive = recordedMessage("evt-failed-alias-2", "om-failed-alias-2");
+
+    const deliveries = [
+      transport.emit("message", first),
+      transport.emit("message", second),
+      transport.emit("message", transitive),
+    ];
+    await vi.waitFor(() => expect(attempts).toBe(1));
+    const outcomes = Promise.allSettled(deliveries);
+    activeAttempt.reject(failure);
+
+    expect(await outcomes).toEqual([
+      { status: "rejected", reason: failure },
+      { status: "rejected", reason: failure },
+      { status: "rejected", reason: failure },
+    ]);
+    expect(attempts).toBe(1);
+
+    await transport.emit("message", transitive);
+    await transport.emit("message", first);
+    expect(attempts).toBe(3);
+  });
+
+  it("rejects a split-token in-flight collision without disturbing either attempt", async () => {
+    // Break caught: arbitrarily joining or overwriting one of two active claims when E1/M2 bridges both tokens.
+    const transport = new RecordedTransport();
+    const firstAttempt = deferred();
+    const secondAttempt = deferred();
+    const starts: string[] = [];
+    const adapter = new FeishuChannelAdapter({
+      appId: "cli-redacted",
+      appSecret: "secret-redacted",
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      mappingLookup: {
+        findActiveThreadByChatId(chatId: string) {
+          return { threadId: `thr-${chatId}`, chatId, projectKey: "p-mapped" };
+        },
+      },
+      transportFactory: () => transport,
+      now: () => 2_000_000,
+      handlers: {
+        async message(message) {
+          starts.push(message.chatId);
+          if (message.chatId === "oc-first-token") await firstAttempt.promise;
+          if (message.chatId === "oc-second-token") await secondAttempt.promise;
+        },
+      },
+    });
+    await adapter.connect();
+    const first = recordedMessage("evt-split-1", "om-split-1", "oc-first-token");
+    const second = recordedMessage("evt-split-2", "om-split-2", "oc-second-token");
+    const collision = recordedMessage("evt-split-1", "om-split-2", "oc-collision");
+
+    const firstDelivery = transport.emit("message", first);
+    await vi.waitFor(() => expect(starts).toEqual(["oc-first-token"]));
+    const secondDelivery = transport.emit("message", second);
+    await vi.waitFor(() => expect(starts).toEqual(["oc-first-token", "oc-second-token"]));
+    const collisionDelivery = transport.emit("message", collision);
+    const collisionResult = expect(collisionDelivery).rejects.toMatchObject({
+      name: "FeishuDedupCollisionError",
+      code: "dedup_collision",
+    });
+
+    firstAttempt.resolve();
+    secondAttempt.resolve();
+    await Promise.all([firstDelivery, secondDelivery, collisionResult]);
+    expect(starts).toEqual(["oc-first-token", "oc-second-token"]);
+
+    await transport.emit("message", first);
+    await transport.emit("message", second);
+    expect(starts).toEqual(["oc-first-token", "oc-second-token"]);
   });
 
   it("releases event and message claims when the message handler rejects", async () => {

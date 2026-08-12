@@ -45,6 +45,15 @@ export type FeishuConnectionStatus =
   | { type: "reconnected" }
   | { type: "error"; error: unknown };
 
+export class FeishuDedupCollisionError extends Error {
+  readonly code = "dedup_collision";
+
+  constructor() {
+    super("Feishu dedup keys belong to different delivery attempts");
+    this.name = "FeishuDedupCollisionError";
+  }
+}
+
 export interface FeishuChannelHandlers {
   message?: (message: InboundFeishuMessage) => void | Promise<void>;
   cardAction?: (action: FeishuCardAction) => void | Promise<void>;
@@ -71,12 +80,14 @@ interface EventEnvelope {
 interface InFlightDeliveryClaim {
   state: "in-flight";
   token: symbol;
+  aliases: Set<string>;
   completion: Promise<void>;
 }
 
 interface CompletedDeliveryClaim {
   state: "completed";
   token: symbol;
+  aliases: Set<string>;
   expiresAt: number;
 }
 
@@ -330,13 +341,22 @@ export class FeishuChannelAdapter {
       }
     }
 
-    const existing = keys.flatMap((key) => {
+    const existingByToken = new Map<symbol, DeliveryClaim>();
+    for (const key of keys) {
       const claim = this.#deliveryClaims.get(key);
-      return claim === undefined ? [] : [claim];
-    });
-    if (existing.some((claim) => claim.state === "completed")) return Promise.resolve();
-    const inFlight = existing.find((claim): claim is InFlightDeliveryClaim => claim.state === "in-flight");
-    if (inFlight !== undefined) return inFlight.completion;
+      if (claim !== undefined) existingByToken.set(claim.token, claim);
+    }
+    if (existingByToken.size > 1) return Promise.reject(new FeishuDedupCollisionError());
+    const existing = existingByToken.values().next().value as DeliveryClaim | undefined;
+    if (existing !== undefined) {
+      for (const key of keys) {
+        if (!this.#deliveryClaims.has(key)) {
+          this.#deliveryClaims.set(key, existing);
+          existing.aliases.add(key);
+        }
+      }
+      return existing.state === "completed" ? Promise.resolve() : existing.completion;
+    }
 
     const token = Symbol("delivery-attempt");
     let resolveCompletion!: () => void;
@@ -345,7 +365,12 @@ export class FeishuChannelAdapter {
       resolveCompletion = resolve;
       rejectCompletion = reject;
     });
-    const claim: InFlightDeliveryClaim = { state: "in-flight", token, completion };
+    const claim: InFlightDeliveryClaim = {
+      state: "in-flight",
+      token,
+      aliases: new Set(keys),
+      completion,
+    };
     for (const key of keys) this.#deliveryClaims.set(key, claim);
 
     void this.#serialize(chatId, task).then(
@@ -353,9 +378,10 @@ export class FeishuChannelAdapter {
         const completed: CompletedDeliveryClaim = {
           state: "completed",
           token,
+          aliases: claim.aliases,
           expiresAt: this.#now() + TWELVE_HOURS_MS,
         };
-        for (const key of keys) {
+        for (const key of claim.aliases) {
           if (this.#deliveryClaims.get(key)?.token === token) {
             this.#deliveryClaims.set(key, completed);
           }
@@ -363,7 +389,7 @@ export class FeishuChannelAdapter {
         resolveCompletion();
       },
       (error: unknown) => {
-        for (const key of keys) {
+        for (const key of claim.aliases) {
           if (this.#deliveryClaims.get(key)?.token === token) {
             this.#deliveryClaims.delete(key);
           }
