@@ -175,6 +175,13 @@ export interface StopHookDeliveryResult {
   continuationPrompt: string | null;
 }
 
+export interface ReplyCardDelivery {
+  turnId: string;
+  chunkIndex: number;
+  cardId: string;
+  messageId: string;
+}
+
 interface StopHookDeliveryRow {
   continuation_prompt: string | null;
 }
@@ -1058,6 +1065,19 @@ export class SyncStore {
     return outboundIntentFromRow(complete());
   }
 
+  setOutboundIntentResult(idempotencyKey: string, result: unknown, completedAt = Date.now()): OutboundIntent {
+    this.#db
+      .prepare<[string, number, string]>(`
+        UPDATE outbound_intents
+        SET state = 'completed', result_json = ?, completed_at = ?
+        WHERE idempotency_key = ?
+      `)
+      .run(JSON.stringify(result), completedAt, idempotencyKey);
+    const intent = this.findOutboundIntent(idempotencyKey);
+    if (intent === null) throw new Error(`Unknown outbound intent: ${idempotencyKey}`);
+    return intent;
+  }
+
   enqueueInput(input: PendingInput): void {
     this.#queue.enqueue(input);
   }
@@ -1109,6 +1129,58 @@ export class SyncStore {
       `)
       .get(idempotencyKey);
     return row === undefined ? null : { isNew: false, continuationPrompt: row.continuation_prompt };
+  }
+
+  saveReplyCardDelivery(input: ReplyCardDelivery): void {
+    this.#db
+      .prepare<[string, string, string, number]>(`
+        INSERT INTO reply_cards (turn_id, message_id, card_id, chunk_index, stream_state)
+        VALUES (?, ?, ?, ?, 'processing')
+        ON CONFLICT(turn_id, chunk_index) DO UPDATE SET
+          message_id = excluded.message_id,
+          card_id = excluded.card_id
+      `)
+      .run(input.turnId, input.messageId, input.cardId, input.chunkIndex);
+  }
+
+  /**
+   * Records the CardKit ID before issuing the UUID-deduplicated reply. If the
+   * process dies after Feishu accepts that reply, the retry can reuse this
+   * exact card rather than attach the old message to a newly-created card.
+   */
+  reserveReplyCardDelivery(input: Omit<ReplyCardDelivery, "messageId">): void {
+    this.#db
+      .prepare<[string, string, number]>(`
+        INSERT INTO reply_cards (turn_id, message_id, card_id, chunk_index, stream_state)
+        VALUES (?, '', ?, ?, 'processing')
+        ON CONFLICT(turn_id, chunk_index) DO UPDATE SET
+          card_id = excluded.card_id
+      `)
+      .run(input.turnId, input.cardId, input.chunkIndex);
+  }
+
+  findReplyCardDeliveries(turnId: string): ReplyCardDelivery[] {
+    return this.#db
+      .prepare<[string], { turn_id: string; chunk_index: number; card_id: string; message_id: string }>(`
+        SELECT turn_id, chunk_index, card_id, message_id
+        FROM reply_cards
+        WHERE turn_id = ? AND card_id IS NOT NULL AND message_id <> ''
+        ORDER BY chunk_index ASC
+      `)
+      .all(turnId)
+      .map((row) => ({ turnId: row.turn_id, chunkIndex: row.chunk_index, cardId: row.card_id, messageId: row.message_id }));
+  }
+
+  findReservedReplyCards(turnId: string): Array<Omit<ReplyCardDelivery, "messageId">> {
+    return this.#db
+      .prepare<[string], { turn_id: string; chunk_index: number; card_id: string }>(`
+        SELECT turn_id, chunk_index, card_id
+        FROM reply_cards
+        WHERE turn_id = ? AND card_id IS NOT NULL AND message_id = ''
+        ORDER BY chunk_index ASC
+      `)
+      .all(turnId)
+      .map((row) => ({ turnId: row.turn_id, chunkIndex: row.chunk_index, cardId: row.card_id }));
   }
 
   readIpcEndpointLease(name: string): IpcEndpointLease | null {

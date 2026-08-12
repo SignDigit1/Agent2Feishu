@@ -158,6 +158,23 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(JSON.stringify(feishu.stages)).not.toContain("leak");
   });
 
+  it("persists a generic stage before first-reply group creation so the production stream can apply it later", async () => {
+    const store = openStore();
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    await orchestrator.onHook({ ...promptHook("thr-1", "Fix Bluetooth"), event: "PostToolUse", toolName: "Read" });
+
+    expect(store.findOutboundIntent("desktop-stage:turn-1")?.result).toEqual({ label: "正在读取" });
+    expect(feishu.stages).toEqual([]);
+  });
+
   it("serializes concurrent duplicate prompt sends with one required idempotency key", async () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "bluetooth" });
@@ -219,7 +236,7 @@ describe("DesktopOutboundOrchestrator", () => {
       warn,
     });
 
-    await orchestrator.onHook(stopHook("thr-1", "Fixed and tested"));
+    await expect(orchestrator.onHook(stopHook("thr-1", "Fixed and tested"))).rejects.toThrow("outbound-only");
 
     expect(feishu.createChat).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("outbound-only"));
@@ -236,7 +253,7 @@ describe("DesktopOutboundOrchestrator", () => {
       sender: feishu,
     });
 
-    await orchestrator.onHook(stopHook("thr-1", ""));
+    await expect(orchestrator.onHook(stopHook("thr-1", ""))).rejects.toThrow("no assistant reply");
     expect(feishu.createChat).not.toHaveBeenCalled();
 
     await orchestrator.onHook(stopHook("thr-1", "Recovered"));
@@ -275,7 +292,7 @@ describe("DesktopOutboundOrchestrator", () => {
       warn,
     });
 
-    await orchestrator.onHook(stopHook("thr-1", "Reply"));
+    await expect(orchestrator.onHook(stopHook("thr-1", "Reply"))).rejects.toThrow("Cannot read desktop thread metadata");
     expect(feishu.createChat).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot read desktop thread metadata"));
   });
@@ -330,6 +347,31 @@ describe("DesktopOutboundOrchestrator", () => {
     await orchestrator.onHook(stopHook("thr-1", prohibited));
     expect(vi.mocked(streams[0]?.append)).toHaveBeenCalledWith("详细内容仅保留在本机 Codex 任务中。");
   });
+
+  it.each(["Error: Bluetooth device is unavailable", "Info: Retrying the connection", "Warning: the test is slow"])(
+    "keeps ordinary visible status sentence %#",
+    async (ordinary) => {
+      const store = openStore();
+      store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "bluetooth" });
+      const feishu = new FakeFeishu();
+      const streams: DesktopReplyStream[] = [];
+      vi.spyOn(feishu, "createReplyStream").mockImplementation(async () => {
+        const stream: DesktopReplyStream = { append: vi.fn(async () => undefined), finish: vi.fn(async () => undefined) };
+        streams.push(stream);
+        return stream;
+      });
+      const orchestrator = new DesktopOutboundOrchestrator({
+        store,
+        threadReader: threadReader(),
+        compatibility: { mode: "full" },
+        groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+        sender: feishu,
+      });
+      await orchestrator.onHook(promptHook("thr-1", "Fix Bluetooth"));
+      await orchestrator.onHook(stopHook("thr-1", ordinary));
+      expect(vi.mocked(streams[0]?.append)).toHaveBeenCalledWith(ordinary);
+    },
+  );
 
   it("reconciles active and archived mapped desktop thread names without sending messages", async () => {
     const store = openStore();

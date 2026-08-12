@@ -497,6 +497,44 @@ describe("hook IPC server", () => {
     });
   });
 
+  it("keeps recursive active Stops separate from the outer safe-point delivery", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1" });
+    store.enqueueInput({ threadId: "thr-1", messageId: "msg-1", createdAt: 1, text: "outer continuation", attachments: [] });
+    let handled = 0;
+    const server = await createHookIpcServer({
+      runDirectory: await makeRunDirectory(),
+      installationNonce,
+      syncStore: store,
+      onHook: async () => {
+        handled += 1;
+        return { continuationPrompt: null };
+      },
+    });
+    openServers.push(server);
+
+    expect(JSON.parse(await exchange(server.socketPath, requestLine({ ...stopHook, stopHookActive: false })))).toEqual({ continuationPrompt: "outer continuation" });
+    expect(JSON.parse(await exchange(server.socketPath, requestLine({ ...stopHook, stopHookActive: true })))).toEqual({ continuationPrompt: null });
+    expect(JSON.parse(await exchange(server.socketPath, requestLine({ ...stopHook, stopHookActive: true })))).toEqual({ continuationPrompt: null });
+    expect(JSON.parse(await exchange(server.socketPath, requestLine({ ...stopHook, stopHookActive: false })))).toEqual({ continuationPrompt: "outer continuation" });
+    expect(handled).toBe(2);
+  });
+
+  it("distinguishes null-turn Stops by their persisted content fingerprint while deduplicating the exact retry", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1" });
+    store.enqueueInput({ threadId: "thr-1", messageId: "msg-1", createdAt: 1, text: "one", attachments: [] });
+    store.enqueueInput({ threadId: "thr-1", messageId: "msg-2", createdAt: 2, text: "two", attachments: [] });
+    const server = await createHookIpcServer({ runDirectory: await makeRunDirectory(), installationNonce, syncStore: store, onHook: async () => ({ continuationPrompt: null }) });
+    openServers.push(server);
+    const first = { ...stopHook, turnId: null, lastAssistantMessage: "first null stop", hookTimestamp: 1 };
+    const second = { ...stopHook, turnId: null, lastAssistantMessage: "second null stop", hookTimestamp: 2 };
+
+    expect(JSON.parse(await exchange(server.socketPath, requestLine(first)))).toEqual({ continuationPrompt: "one" });
+    expect(JSON.parse(await exchange(server.socketPath, requestLine(first)))).toEqual({ continuationPrompt: "one" });
+    expect(JSON.parse(await exchange(server.socketPath, requestLine(second)))).toEqual({ continuationPrompt: "two" });
+  });
+
   it("delivers repeated PostToolUse events without applying Stop idempotency", async () => {
     let handled = 0;
     const server = await createHookIpcServer({

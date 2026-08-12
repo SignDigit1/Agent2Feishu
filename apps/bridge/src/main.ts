@@ -38,8 +38,10 @@ export async function startBridge(options: StartBridgeOptions): Promise<RunningB
     orchestrator,
     close() {
       closing ??= (async () => {
-        await orchestrator.close();
+        // Closing the listener first prevents newly accepted hooks from racing
+        // shutdown; Hook IPC then drains accepted handlers before dependencies.
         await closeIpc(ipc);
+        await orchestrator.close();
         await options.onClose?.();
       })();
       return closing;
@@ -103,7 +105,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       threadReader: reader,
       compatibility,
       groups,
-      sender: createOfficialDesktopOutboundSender(client),
+      sender: createOfficialDesktopOutboundSender(client, store),
       installationNonce: options.installationNonce,
       runDirectory: paths.runDirectory,
       warn: options.warn,

@@ -10,6 +10,8 @@ export interface HookEnvelope {
   model: string | null;
   prompt: string | null;
   toolName?: string | null;
+  hookId?: string | null;
+  hookTimestamp?: number | null;
   lastAssistantMessage: string | null;
   stopHookActive: boolean;
 }

@@ -104,6 +104,10 @@ export interface ReplyStreamOptions {
   footer?: ReplyCardFooter;
   initialState?: ReplyState;
   replyUuid?: string;
+  existingCards?: Array<{ cardId: string; messageId: string }>;
+  reservedCards?: Array<{ chunkIndex: number; cardId: string }>;
+  onCardReserved?(input: { chunkIndex: number; cardId: string }): Promise<void> | void;
+  onCardVisible?(input: { chunkIndex: number; cardId: string; messageId: string }): Promise<void> | void;
 }
 
 type TerminalReplyState = "completed" | "failed" | "interrupted";
@@ -319,10 +323,13 @@ export class ReplyStream {
   readonly #transport: ReplyTransport;
   readonly #sourceMessageId: string;
   readonly #replyUuid: string | undefined;
+  readonly #reservedCards: Map<number, string>;
+  readonly #onCardReserved: ReplyStreamOptions["onCardReserved"];
+  readonly #onCardVisible: ReplyStreamOptions["onCardVisible"];
   #footer: ReplyCardFooter;
   #state: ReplyState;
   #rawBody = "";
-  #cards: CardSlot[] = [];
+  #cards: CardSlot[];
   #chunks = [""];
   #sequence = 0;
   #tail: Promise<void> = Promise.resolve();
@@ -339,12 +346,17 @@ export class ReplyStream {
     this.#transport = options.transport;
     this.#sourceMessageId = options.sourceMessageId;
     this.#replyUuid = options.replyUuid;
+    this.#reservedCards = new Map(options.reservedCards?.map((card) => [card.chunkIndex, card.cardId]));
+    this.#onCardReserved = options.onCardReserved;
+    this.#onCardVisible = options.onCardVisible;
+    this.#cards = options.existingCards?.map((card) => ({ ...card })) ?? [];
     this.#footer = options.footer ?? {};
     this.#state = options.initialState ?? "processing";
   }
 
   start(): Promise<void> {
     this.#startPromise ??= this.#enqueue(async () => {
+      if (this.#cards.length > 0) return;
       const card = renderReplyCard({ state: this.#state, body: "", footer: this.#footer, streamingMode: true });
       try {
         await this.#createAndReply(card);
@@ -560,14 +572,22 @@ export class ReplyStream {
   }
 
   async #createAndReply(card: ReplyCard): Promise<void> {
-    const created = await this.#send({ operation: "card.create", envelope: createEnvelope(card) });
-    if (created.cardId === undefined || created.cardId.length === 0) throw new Error("card.create returned no card ID");
+    const chunkIndex = this.#cards.length;
+    let cardId = this.#reservedCards.get(chunkIndex);
+    if (cardId === undefined) {
+      const created = await this.#send({ operation: "card.create", envelope: createEnvelope(card) });
+      if (created.cardId === undefined || created.cardId.length === 0) throw new Error("card.create returned no card ID");
+      cardId = created.cardId;
+      await this.#onCardReserved?.({ chunkIndex, cardId });
+    }
     const replied = await this.#send({
       operation: "message.reply",
-      envelope: interactiveReplyEnvelope(this.#sourceMessageId, created.cardId, this.#replyUuid),
+      envelope: interactiveReplyEnvelope(this.#sourceMessageId, cardId, this.#replyUuidFor(chunkIndex)),
     });
     if (replied.messageId === undefined || replied.messageId.length === 0) throw new Error("message.reply returned no message ID");
-    this.#cards.push({ cardId: created.cardId, messageId: replied.messageId });
+    this.#reservedCards.delete(chunkIndex);
+    this.#cards.push({ cardId, messageId: replied.messageId });
+    await this.#onCardVisible?.({ chunkIndex, cardId, messageId: replied.messageId });
   }
 
   async #sendPostFallback(): Promise<void> {
@@ -575,14 +595,18 @@ export class ReplyStream {
     this.#fallbackPosted = true;
     const safeBody = redactForFeishu(this.#rawBody) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
     const chunks = splitToFit(safeBody, (chunk, index, total) => {
-      const envelope = postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, total), chunk, this.#replyUuid);
+      const envelope = postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, total), chunk, this.#replyUuidFor(index));
       return envelopeBytes(envelope) <= REPLY_TRANSPORT_BUDGET_BYTES;
     });
     for (let index = 0; index < chunks.length; index += 1) {
       await this.#send({
         operation: "message.reply",
-        envelope: postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, chunks.length), chunks[index]!, this.#replyUuid),
+        envelope: postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, chunks.length), chunks[index]!, this.#replyUuidFor(index)),
       });
     }
+  }
+
+  #replyUuidFor(chunkIndex: number): string | undefined {
+    return this.#replyUuid === undefined ? undefined : createHash("sha256").update(`${this.#replyUuid}:${chunkIndex}`).digest("hex").slice(0, 50);
   }
 }

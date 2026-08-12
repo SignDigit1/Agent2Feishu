@@ -4,6 +4,7 @@ import {
   ReplyStream,
   createOfficialReplyTransport,
 } from "@codex-feishu/feishu/cards/stream-controller";
+import type { SyncStore } from "@codex-feishu/core/store";
 import type { Client } from "@larksuiteoapi/node-sdk";
 
 import type { DesktopOutboundSender } from "./orchestrator.js";
@@ -24,8 +25,12 @@ function messageId(response: unknown): string {
 }
 
 /** SDK-backed outbound boundary. Every visible request/reply gets a stable Feishu UUID. */
-export function createOfficialDesktopOutboundSender(client: Pick<Client, "im" | "cardkit">): DesktopOutboundSender {
+export function createOfficialDesktopOutboundSender(
+  client: Pick<Client, "im" | "cardkit">,
+  store?: Pick<SyncStore, "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
+): DesktopOutboundSender {
   const transport = createOfficialReplyTransport(client);
+  const streams = new Map<string, ReplyStream>();
   return {
     async sendDesktopRequest(input) {
       const response = await client.im.v1.message.create({
@@ -40,11 +45,28 @@ export function createOfficialDesktopOutboundSender(client: Pick<Client, "im" | 
       return { messageId: messageId(response) };
     },
     async createReplyStream(input) {
-      return new ReplyStream({
+      const stream = new ReplyStream({
         transport,
         sourceMessageId: input.sourceMessageId,
         replyUuid: uuid(input.idempotencyKey),
+        existingCards: store?.findReplyCardDeliveries(input.turnId).map(({ cardId, messageId }) => ({ cardId, messageId })),
+        reservedCards: store?.findReservedReplyCards(input.turnId).map(({ chunkIndex, cardId }) => ({ chunkIndex, cardId })),
+        onCardReserved: store === undefined ? undefined : (card) => {
+          store.reserveReplyCardDelivery({ turnId: input.turnId, ...card });
+        },
+        onCardVisible: store === undefined ? undefined : (card) => {
+          store.saveReplyCardDelivery({ turnId: input.turnId, ...card });
+        },
       });
+      streams.set(input.turnId, stream);
+      const stage = store?.findOutboundIntent(`desktop-stage:${input.turnId}`)?.result as { label?: unknown } | null;
+      if (typeof stage?.label === "string") await stream.setStatus("processing", { step: stage.label });
+      return stream;
+    },
+    async updateStage(input) {
+      store?.recordOutboundIntent({ idempotencyKey: `desktop-stage:${input.turnId}`, kind: "desktop-stage", payload: { label: input.label } });
+      store?.setOutboundIntentResult(`desktop-stage:${input.turnId}`, { label: input.label });
+      await streams.get(input.turnId)?.setStatus("processing", { step: input.label });
     },
   };
 }

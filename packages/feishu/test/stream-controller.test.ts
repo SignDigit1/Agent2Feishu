@@ -91,6 +91,36 @@ afterEach(() => {
 });
 
 describe("ReplyStream", () => {
+  it("recovers a persisted visible card instead of creating an orphan after a local completion crash", async () => {
+    const transport = new FakeTransport();
+    const stream = new ReplyStream({
+      transport,
+      sourceMessageId: "om-source",
+      replyUuid: "reply-key",
+      existingCards: [{ cardId: "card-visible", messageId: "om-visible" }],
+    });
+
+    await stream.append("Recovered reply");
+    await stream.finish();
+
+    expect(transport.requests.filter((request) => request.operation === "card.create" || request.operation === "message.reply")).toEqual([]);
+    expect(transport.requests.some((request) => request.operation === "card.update" && request.envelope.path.card_id === "card-visible")).toBe(true);
+  });
+
+  it("uses a distinct deterministic reply UUID for each visible chunk", async () => {
+    const transport = new FakeTransport();
+    const stream = new ReplyStream({ transport, sourceMessageId: "om-source", replyUuid: "reply-key" });
+
+    await stream.append("x".repeat(70_000));
+    await stream.finish();
+
+    const uuids = transport.requests
+      .filter((request): request is Extract<ReplyTransportRequest, { operation: "message.reply" }> => request.operation === "message.reply")
+      .map((request) => request.envelope.data.uuid);
+    expect(uuids.length).toBeGreaterThan(1);
+    expect(new Set(uuids).size).toBe(uuids.length);
+  });
+
   it("coalesces appended deltas to two updates per second and finalizes with a monotonic sequence", async () => {
     // Break caught: each token sends independently, sequences repeat, or the terminal cursor remains enabled.
     vi.useFakeTimers();

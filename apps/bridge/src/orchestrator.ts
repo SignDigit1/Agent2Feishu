@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import type { HookEnvelope } from "@codex-feishu/core/contracts";
 import { redactForFeishu } from "@codex-feishu/core/redaction";
@@ -88,7 +88,16 @@ function normalizeThreads(value: DesktopThread[] | { data: DesktopThread[]; next
 }
 
 function turnKey(event: HookEnvelope): string {
-  return event.turnId ?? `session:${event.sessionId}`;
+  if (event.turnId !== null) return event.turnId;
+  if (event.hookId != null) return `hook:${event.hookId}`;
+  if (event.hookTimestamp != null) {
+    return `hook:${createHash("sha256").update(JSON.stringify([event.sessionId, event.hookTimestamp, event.lastAssistantMessage])).digest("hex")}`;
+  }
+  return `unstable:${event.sessionId}`;
+}
+
+function hasStableSourceIdentity(event: HookEnvelope): boolean {
+  return event.turnId !== null || event.hookId != null || event.hookTimestamp != null;
 }
 
 function promptIntentKey(event: HookEnvelope): string {
@@ -101,6 +110,10 @@ function requestIntentKey(event: HookEnvelope): string {
 
 function replyIntentKey(event: HookEnvelope): string {
   return `desktop-reply:${event.sessionId}:${turnKey(event)}`;
+}
+
+function stageIntentKey(event: HookEnvelope): string {
+  return `desktop-stage:${turnKey(event)}`;
 }
 
 function promptFrom(intent: OutboundIntent | null): string | null {
@@ -125,14 +138,14 @@ function stageLabel(toolName: string | null | undefined): string {
 
 function isRestrictedTranscript(value: string): boolean {
   const lines = value.split(/\r?\n/u);
-  const logLine = /^(?:\[[^\]]+\]\s*)?(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?\s+)?(?:debug|info|warn(?:ing)?|error|trace)\b/imu;
+  const timestampedLogLines = lines.filter((line) => /^(?:\[[^\]]+\]\s*)?\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?\s+(?:debug|info|warn(?:ing)?|error|trace)\b/iu.test(line));
   return (
     /^diff --git /mu.test(value) ||
     (/^@@ /mu.test(value) && /^(?:\+\+\+|---) /mu.test(value)) ||
     /^<system(?:\s|>)/imu.test(value) ||
     /^You are (?:Codex|ChatGPT|an AI assistant)\b/imu.test(value) ||
     /^(?:<(?:analysis|reasoning)(?:\s|>)|(?:analysis|reasoning)\s*:)/imu.test(value) ||
-    logLine.test(value)
+    timestampedLogLines.length >= 1
   );
 }
 
@@ -166,6 +179,7 @@ export class DesktopOutboundOrchestrator {
   readonly #ownerToken = randomUUID();
   #reconciliationTimer: ReturnType<typeof setInterval> | undefined;
   readonly #reconciliations = new Set<Promise<void>>();
+  readonly #hooks = new Set<Promise<{ continuationPrompt: string | null }>>();
 
   constructor(options: DesktopOutboundOrchestratorOptions) {
     this.#store = options.store;
@@ -177,7 +191,14 @@ export class DesktopOutboundOrchestrator {
     this.#timers = options.timers ?? { setInterval, clearInterval };
   }
 
-  async onHook(event: HookEnvelope): Promise<{ continuationPrompt: string | null }> {
+  onHook(event: HookEnvelope): Promise<{ continuationPrompt: string | null }> {
+    const hook = this.#handleHook(event);
+    this.#hooks.add(hook);
+    void hook.finally(() => this.#hooks.delete(hook)).catch(() => undefined);
+    return hook;
+  }
+
+  async #handleHook(event: HookEnvelope): Promise<{ continuationPrompt: string | null }> {
     switch (event.event) {
       case "UserPromptSubmit":
         await this.#recordPrompt(event);
@@ -211,7 +232,7 @@ export class DesktopOutboundOrchestrator {
       this.#timers.clearInterval(this.#reconciliationTimer);
       this.#reconciliationTimer = undefined;
     }
-    await Promise.all([...this.#reconciliations]);
+    await Promise.all([...this.#hooks, ...this.#reconciliations]);
   }
 
   #scheduleReconciliation(): void {
@@ -253,7 +274,11 @@ export class DesktopOutboundOrchestrator {
   }
 
   async #recordPrompt(event: HookEnvelope): Promise<void> {
-    if (event.turnId === null || event.prompt === null || event.prompt.trim().length === 0) return;
+    if (
+      event.prompt === null ||
+      event.prompt.trim().length === 0 ||
+      (event.turnId === null && !hasStableSourceIdentity(event))
+    ) return;
     const text = safeOutboundText(event.prompt);
     const intent = this.#store.recordOutboundIntent({
       idempotencyKey: promptIntentKey(event),
@@ -287,18 +312,34 @@ export class DesktopOutboundOrchestrator {
 
   async #updateStage(event: HookEnvelope): Promise<void> {
     const mapping = this.#store.findThreadChatMapping(event.sessionId);
-    if (mapping?.state !== "active" || this.#sender.updateStage === undefined) return;
-    await this.#sender.updateStage({ chatId: mapping.chatId, turnId: turnKey(event), label: stageLabel(event.toolName) });
+    const label = stageLabel(event.toolName);
+    if (mapping?.state === "active" && this.#sender.updateStage !== undefined) {
+      await this.#sender.updateStage({ chatId: mapping.chatId, turnId: turnKey(event), label });
+      return;
+    }
+    // A first-reply chat does not exist yet. Keep only the derived stage, not
+    // tool data, so the production sender can apply it when that stream opens.
+    this.#store.recordOutboundIntent({ idempotencyKey: stageIntentKey(event), kind: "desktop-stage", payload: { label } });
+    this.#store.setOutboundIntentResult(stageIntentKey(event), { label });
   }
 
   async #completeStop(event: HookEnvelope): Promise<void> {
-    if (event.lastAssistantMessage === null || event.lastAssistantMessage.trim().length === 0) return;
+    if (event.lastAssistantMessage === null || event.lastAssistantMessage.trim().length === 0) {
+      this.#store.appendAuditEvent({ kind: "desktop_outbound_empty_reply", threadId: event.sessionId });
+      throw new RetryableDesktopOutboundError("Desktop Stop has no assistant reply yet");
+    }
     const assistantMessage = event.lastAssistantMessage;
     let chatId = this.#store.findThreadChatMapping(event.sessionId)?.state === "active"
       ? this.#store.findThreadChatMapping(event.sessionId)?.chatId ?? null
       : null;
 
     if (chatId === null && this.#compatibility.mode === "full" && this.#threadReader !== null) {
+      if (event.turnId === null) {
+        const message = "Cannot create a Feishu group for a null-turn Stop before a stable source message exists.";
+        this.#warn(message);
+        this.#store.appendAuditEvent({ kind: "desktop_outbound_null_turn_unmapped", threadId: event.sessionId });
+        throw new RetryableDesktopOutboundError(message);
+      }
       try {
         const thread = normalizeThread(await this.#threadReader.readThread(event.sessionId));
         chatId = (await this.#groups.ensureChatForFirstReply(threadSummary(thread, false))).chatId;
@@ -306,7 +347,7 @@ export class DesktopOutboundOrchestrator {
         const message = `Cannot read desktop thread metadata for first Feishu reply: ${error instanceof Error ? error.message : "unknown error"}`;
         this.#warn(message);
         this.#store.appendAuditEvent({ kind: "desktop_outbound_thread_read_failed", threadId: event.sessionId, details: { mode: this.#compatibility.mode } });
-        return;
+        throw new RetryableDesktopOutboundError(message);
       }
     }
 
@@ -318,7 +359,7 @@ export class DesktopOutboundOrchestrator {
         threadId: event.sessionId,
         details: { mode: this.#compatibility.mode, reason: "missing_thread_mapping" },
       });
-      return;
+      throw new RetryableDesktopOutboundError(message);
     }
 
     const sourceMessageId = (await this.#sendDeferredRequest(event, chatId)) ?? (await this.#sendSyntheticRequest(event, chatId));
@@ -337,6 +378,9 @@ export class DesktopOutboundOrchestrator {
   }
 
   async #sendSyntheticRequest(event: HookEnvelope, chatId: string): Promise<string> {
+    if (!hasStableSourceIdentity(event)) {
+      throw new RetryableDesktopOutboundError("Desktop Stop has no stable identity for a synthetic source message");
+    }
     const synthetic = { ...event, prompt: "Codex 已完成本轮任务。" };
     await this.#recordPrompt(synthetic);
     const messageId = await this.#sendDeferredRequest(synthetic, chatId);
@@ -371,5 +415,12 @@ export class DesktopOutboundOrchestrator {
       if (this.#outbound.get(key) === result) this.#outbound.delete(key);
     }).catch(() => undefined);
     return result;
+  }
+}
+
+export class RetryableDesktopOutboundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RetryableDesktopOutboundError";
   }
 }

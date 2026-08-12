@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Stats } from "node:fs";
 import {
   chmod as fsChmod,
@@ -72,7 +72,27 @@ function nonceMatches(actual: string, expected: string): boolean {
 }
 
 function stopDeliveryKey(event: HookEnvelope): string {
-  return JSON.stringify([event.event, event.sessionId, event.turnId]);
+  if (event.hookId !== null && event.hookId !== undefined) {
+    return JSON.stringify([event.event, event.sessionId, event.turnId, event.stopHookActive, "hook", event.hookId]);
+  }
+  if (event.turnId !== null) {
+    return JSON.stringify([event.event, event.sessionId, event.turnId, event.stopHookActive]);
+  }
+  const fingerprint = createHash("sha256")
+    .update(
+      JSON.stringify([
+        event.sessionId,
+        event.stopHookActive,
+        event.cwd,
+        event.model,
+        event.lastAssistantMessage,
+        event.hookTimestamp,
+      ]),
+    )
+    .digest("hex");
+  // Without an upstream hook ID/timestamp, identical null-turn payloads are
+  // deliberately retries; distinct content gets a distinct persisted delivery.
+  return JSON.stringify([event.event, event.sessionId, null, event.stopHookActive, "fingerprint", fingerprint]);
 }
 
 function isMissing(error: unknown): boolean {
@@ -192,7 +212,12 @@ async function acquireLease(
   }
 }
 
-function createServer(options: HookIpcServerOptions, requestTimeoutMs: number, connections: Set<net.Socket>): net.Server {
+function createServer(
+  options: HookIpcServerOptions,
+  requestTimeoutMs: number,
+  connections: Set<net.Socket>,
+  processing: Set<net.Socket>,
+): net.Server {
   const inFlightStops = new Map<string, Promise<HookIpcResponse>>();
   const deliverStop = (event: HookEnvelope): Promise<HookIpcResponse> => {
     const key = stopDeliveryKey(event);
@@ -251,6 +276,7 @@ function createServer(options: HookIpcServerOptions, requestTimeoutMs: number, c
 
       handled = true;
       void (async () => {
+        processing.add(socket);
         try {
           const decoded = JSON.parse(Buffer.concat(chunks, receivedBytes).toString("utf8")) as unknown;
           const request = hookIpcRequestSchema.parse(decoded);
@@ -268,6 +294,8 @@ function createServer(options: HookIpcServerOptions, requestTimeoutMs: number, c
           socket.end(`${JSON.stringify(response)}\n`);
         } catch {
           rejectRequest();
+        } finally {
+          processing.delete(socket);
         }
       })();
     });
@@ -297,7 +325,8 @@ export async function createHookIpcServer(options: HookIpcServerOptions): Promis
   const actualSocketPath = path.join(options.runDirectory, `b-${shortToken}.sock`);
   const temporaryLinkPath = path.join(options.runDirectory, `.bridge-${shortToken}.link`);
   const connections = new Set<net.Socket>();
-  const server = createServer(options, requestTimeoutMs, connections);
+  const processing = new Set<net.Socket>();
+  const server = createServer(options, requestTimeoutMs, connections, processing);
   let leaseOwned = false;
   let startupComplete = false;
 
@@ -357,7 +386,9 @@ export async function createHookIpcServer(options: HookIpcServerOptions): Promis
         } catch (error) {
           firstError = error;
         }
-        for (const connection of connections) connection.destroy();
+        for (const connection of connections) {
+          if (!processing.has(connection)) connection.destroy();
+        }
         try {
           await closeListener(server);
         } catch (error) {

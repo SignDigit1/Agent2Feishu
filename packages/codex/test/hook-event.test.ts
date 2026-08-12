@@ -26,6 +26,8 @@ describe("normalizeHookInput", () => {
       toolName: null,
       lastAssistantMessage: "done",
       stopHookActive: false,
+      hookId: null,
+      hookTimestamp: null,
     });
   });
 
@@ -46,7 +48,21 @@ describe("normalizeHookInput", () => {
       toolName: null,
       lastAssistantMessage: null,
       stopHookActive: false,
+      hookId: null,
+      hookTimestamp: null,
     });
+  });
+
+  it("preserves a stable hook event identity for null-turn delivery deduplication", () => {
+    expect(
+      normalizeHookInput({
+        session_id: "thr-1",
+        cwd: "/repo",
+        hook_event_name: "Stop",
+        event_id: "evt-9",
+        timestamp: 1_723_456_789,
+      }),
+    ).toEqual(expect.objectContaining({ turnId: null, hookId: "evt-9", hookTimestamp: 1_723_456_789 }));
   });
 
   it("rejects unsupported hook event names", () => {

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { SyncStore } from "@codex-feishu/core/store";
 
 import { createOfficialDesktopOutboundSender } from "../src/feishu-outbound.js";
 
@@ -20,5 +21,69 @@ describe("official desktop outbound sender", () => {
       data: expect.objectContaining({ receive_id: "oc-1", msg_type: "text", content: JSON.stringify({ text: "Fix Bluetooth" }) }),
       params: { receive_id_type: "chat_id" },
     }));
+  });
+
+  it("persists a generic tool stage before a stream exists and applies only that label to the reply card", async () => {
+    const store = SyncStore.open(":memory:");
+    const create = vi.fn(async () => ({ code: 0, data: { card_id: "card-1" } }));
+    const update = vi.fn(async () => ({ code: 0, data: {} }));
+    const reply = vi.fn(async () => ({ code: 0, data: { message_id: "om-reply" } }));
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create: vi.fn(), reply } } },
+      cardkit: { v1: { card: { create, update, settings: vi.fn(async () => ({ code: 0, data: {} })) }, cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) } } },
+    } as never, store);
+
+    await sender.updateStage?.({ chatId: "oc-1", turnId: "turn-1", label: "正在读取" });
+    const stream = await sender.createReplyStream({ chatId: "oc-1", turnId: "turn-1", sourceMessageId: "om-source", idempotencyKey: "reply-1" });
+    await stream.finish();
+
+    const cards = update.mock.calls.map((call) => JSON.parse(call[0].data.card.data));
+    expect(JSON.stringify(cards)).toContain("正在读取");
+    expect(JSON.stringify(cards)).not.toContain("tool output");
+    expect(create).toHaveBeenCalledOnce();
+    store.close();
+  });
+
+  it("recovers the persisted visible card after reply intent completion is interrupted", async () => {
+    const store = SyncStore.open(":memory:");
+    store.saveReplyCardDelivery({ turnId: "turn-1", chunkIndex: 0, cardId: "card-visible", messageId: "om-visible" });
+    const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-orphan" } }));
+    const cardUpdate = vi.fn(async () => ({ code: 0, data: {} }));
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create: vi.fn(), reply: vi.fn(async () => ({ code: 0, data: { message_id: "om-visible" } })) } } },
+      cardkit: { v1: { card: { create: cardCreate, update: cardUpdate, settings: vi.fn(async () => ({ code: 0, data: {} })) }, cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) } } },
+    } as never, store);
+
+    const stream = await sender.createReplyStream({ chatId: "oc-1", turnId: "turn-1", sourceMessageId: "om-source", idempotencyKey: "reply-1" });
+    await stream.append("Recovered body");
+    await stream.finish();
+
+    expect(cardCreate).not.toHaveBeenCalled();
+    expect(cardUpdate.mock.calls.some((call) => call[0].path.card_id === "card-visible")).toBe(true);
+    store.close();
+  });
+
+  it("finishes the originally visible card when a process crashes after the remote reply but before local confirmation", async () => {
+    const store = SyncStore.open(":memory:");
+    // This is the durable point reached after card.create but before the
+    // idempotent message.reply response could be written locally.
+    store.reserveReplyCardDelivery({ turnId: "turn-crash", chunkIndex: 0, cardId: "card-original" });
+    const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-orphan" } }));
+    const cardUpdate = vi.fn(async () => ({ code: 0, data: {} }));
+    const reply = vi.fn(async () => ({ code: 0, data: { message_id: "om-original" } }));
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create: vi.fn(), reply } } },
+      cardkit: { v1: { card: { create: cardCreate, update: cardUpdate, settings: vi.fn(async () => ({ code: 0, data: {} })) }, cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) } } },
+    } as never, store);
+
+    const stream = await sender.createReplyStream({ chatId: "oc-1", turnId: "turn-crash", sourceMessageId: "om-source", idempotencyKey: "reply-crash" });
+    await stream.append("Recovered reply");
+    await stream.finish();
+
+    expect(cardCreate).not.toHaveBeenCalled();
+    expect(reply).toHaveBeenCalledOnce();
+    expect(cardUpdate.mock.calls.some((call) => call[0].path.card_id === "card-original")).toBe(true);
+    expect(store.findReplyCardDeliveries("turn-crash")).toEqual([{ turnId: "turn-crash", chunkIndex: 0, cardId: "card-original", messageId: "om-original" }]);
+    store.close();
   });
 });
