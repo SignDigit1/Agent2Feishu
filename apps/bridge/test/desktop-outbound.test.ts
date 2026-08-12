@@ -373,6 +373,33 @@ describe("DesktopOutboundOrchestrator", () => {
     },
   );
 
+  it.each([
+    Array.from({ length: 30 }, (_unused, index) => `INFO worker=${index} retrying request`).join("\n"),
+    Array.from({ length: 30 }, (_unused, index) => `[ERROR] worker=${index} failed to connect`).join("\n"),
+  ])("suppresses a dense untimestamped log transcript %# without blocking ordinary single-line statuses", async (transcript) => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "bluetooth" });
+    const feishu = new FakeFeishu();
+    const streams: DesktopReplyStream[] = [];
+    vi.spyOn(feishu, "createReplyStream").mockImplementation(async () => {
+      const stream: DesktopReplyStream = { append: vi.fn(async () => undefined), finish: vi.fn(async () => undefined) };
+      streams.push(stream);
+      return stream;
+    });
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    await orchestrator.onHook(promptHook("thr-1", "Fix Bluetooth"));
+    await orchestrator.onHook(stopHook("thr-1", transcript));
+
+    expect(vi.mocked(streams[0]?.append)).toHaveBeenCalledWith("详细内容仅保留在本机 Codex 任务中。");
+  });
+
   it("reconciles active and archived mapped desktop thread names without sending messages", async () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: basename("/Users/example/projects/bluetooth") });

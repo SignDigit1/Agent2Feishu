@@ -139,13 +139,17 @@ function stageLabel(toolName: string | null | undefined): string {
 function isRestrictedTranscript(value: string): boolean {
   const lines = value.split(/\r?\n/u);
   const timestampedLogLines = lines.filter((line) => /^(?:\[[^\]]+\]\s*)?\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?\s+(?:debug|info|warn(?:ing)?|error|trace)\b/iu.test(line));
+  const nonEmptyLines = lines.filter((line) => line.trim().length > 0);
+  const structuredLogLines = nonEmptyLines.filter((line) => /^\s*(?:\[(?:debug|info|warn(?:ing)?|error|trace)\]|(?:debug|info|warn(?:ing)?|error|trace)\b)/iu.test(line));
+  const denseUntimestampedLog = nonEmptyLines.length >= 8 && structuredLogLines.length / nonEmptyLines.length >= 0.75;
   return (
     /^diff --git /mu.test(value) ||
     (/^@@ /mu.test(value) && /^(?:\+\+\+|---) /mu.test(value)) ||
     /^<system(?:\s|>)/imu.test(value) ||
     /^You are (?:Codex|ChatGPT|an AI assistant)\b/imu.test(value) ||
     /^(?:<(?:analysis|reasoning)(?:\s|>)|(?:analysis|reasoning)\s*:)/imu.test(value) ||
-    timestampedLogLines.length >= 1
+    timestampedLogLines.length >= 1 ||
+    denseUntimestampedLog
   );
 }
 

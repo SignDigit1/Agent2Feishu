@@ -121,6 +121,63 @@ describe("ReplyStream", () => {
     expect(new Set(uuids).size).toBe(uuids.length);
   });
 
+  it.each(["schema", "permission", "unsupported-client"] as const)(
+    "uses a different fallback UUID after a visible interactive reply when CardKit %s updates fail",
+    async (reason) => {
+      const transport = new FakeTransport();
+      transport.onRequest = (request) => {
+        if (request.operation === "cardElement.content") throw new CardKitFallbackError(reason, `${reason} rejected`);
+        if (request.operation === "card.create") return { cardId: "card-visible" };
+        if (request.operation === "message.reply") return { messageId: "om-visible" };
+        return {};
+      };
+      const stream = new ReplyStream({ transport, sourceMessageId: "om-source", replyUuid: "configured-reply-key" });
+
+      await stream.start();
+      await stream.append("visible interactive reply");
+      await stream.finish();
+
+      const replies = transport.requests.filter(
+        (request): request is Extract<ReplyTransportRequest, { operation: "message.reply" }> => request.operation === "message.reply",
+      );
+      const interactive = replies.find((request) => request.envelope.data.msg_type === "interactive");
+      const fallback = replies.filter((request) => request.envelope.data.msg_type === "post");
+      expect(interactive?.envelope.data.uuid).toMatch(/^[a-f0-9]{50}$/u);
+      expect(fallback).toHaveLength(1);
+      expect(fallback[0]?.envelope.data.uuid).not.toBe(interactive?.envelope.data.uuid);
+      for (const request of transport.requests) {
+        expect(Buffer.byteLength(JSON.stringify(request.envelope))).toBeLessThanOrEqual(TRANSPORT_BUDGET);
+      }
+    },
+  );
+
+  it("uses unique fallback UUIDs per post chunk without colliding with an already visible interactive reply", async () => {
+    const transport = new FakeTransport();
+    transport.onRequest = (request) => {
+      if (request.operation === "card.update") throw new CardKitFallbackError("schema", "schema rejected");
+      if (request.operation === "card.create") return { cardId: "card-visible" };
+      if (request.operation === "message.reply") return { messageId: "om-visible" };
+      return {};
+    };
+    const stream = new ReplyStream({ transport, sourceMessageId: "om-source", replyUuid: "configured-reply-key" });
+
+    await stream.append("x".repeat(70_000));
+    await stream.finish();
+
+    const replies = transport.requests.filter(
+      (request): request is Extract<ReplyTransportRequest, { operation: "message.reply" }> => request.operation === "message.reply",
+    );
+    const interactive = replies.find((request) => request.envelope.data.msg_type === "interactive");
+    const fallback = replies.filter((request) => request.envelope.data.msg_type === "post");
+    const fallbackUuids = fallback.map((request) => request.envelope.data.uuid);
+    expect(fallback.length).toBeGreaterThan(1);
+    expect(new Set(fallbackUuids).size).toBe(fallbackUuids.length);
+    expect(fallbackUuids).not.toContain(interactive?.envelope.data.uuid);
+    for (const request of transport.requests) {
+      expect(Buffer.byteLength(JSON.stringify(request.envelope))).toBeLessThanOrEqual(TRANSPORT_BUDGET);
+    }
+  });
+
   it("coalesces appended deltas to two updates per second and finalizes with a monotonic sequence", async () => {
     // Break caught: each token sends independently, sequences repeat, or the terminal cursor remains enabled.
     vi.useFakeTimers();

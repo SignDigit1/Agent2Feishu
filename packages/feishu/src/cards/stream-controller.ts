@@ -582,7 +582,7 @@ export class ReplyStream {
     }
     const replied = await this.#send({
       operation: "message.reply",
-      envelope: interactiveReplyEnvelope(this.#sourceMessageId, cardId, this.#replyUuidFor(chunkIndex)),
+      envelope: interactiveReplyEnvelope(this.#sourceMessageId, cardId, this.#replyUuidFor("visible-card", chunkIndex)),
     });
     if (replied.messageId === undefined || replied.messageId.length === 0) throw new Error("message.reply returned no message ID");
     this.#reservedCards.delete(chunkIndex);
@@ -595,18 +595,20 @@ export class ReplyStream {
     this.#fallbackPosted = true;
     const safeBody = redactForFeishu(this.#rawBody) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
     const chunks = splitToFit(safeBody, (chunk, index, total) => {
-      const envelope = postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, total), chunk, this.#replyUuidFor(index));
+      const envelope = postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, total), chunk, this.#replyUuidFor("fallback-post", index));
       return envelopeBytes(envelope) <= REPLY_TRANSPORT_BUDGET_BYTES;
     });
     for (let index = 0; index < chunks.length; index += 1) {
       await this.#send({
         operation: "message.reply",
-        envelope: postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, chunks.length), chunks[index]!, this.#replyUuidFor(index)),
+        envelope: postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, chunks.length), chunks[index]!, this.#replyUuidFor("fallback-post", index)),
       });
     }
   }
 
-  #replyUuidFor(chunkIndex: number): string | undefined {
-    return this.#replyUuid === undefined ? undefined : createHash("sha256").update(`${this.#replyUuid}:${chunkIndex}`).digest("hex").slice(0, 50);
+  #replyUuidFor(namespace: "visible-card" | "fallback-post", chunkIndex: number): string | undefined {
+    return this.#replyUuid === undefined
+      ? undefined
+      : createHash("sha256").update(`${this.#replyUuid}:${namespace}:${chunkIndex}`).digest("hex").slice(0, 50);
   }
 }
