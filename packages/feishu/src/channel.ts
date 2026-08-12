@@ -68,6 +68,20 @@ interface EventEnvelope {
   event?: Record<string, unknown>;
 }
 
+interface InFlightDeliveryClaim {
+  state: "in-flight";
+  token: symbol;
+  completion: Promise<void>;
+}
+
+interface CompletedDeliveryClaim {
+  state: "completed";
+  token: symbol;
+  expiresAt: number;
+}
+
+type DeliveryClaim = InFlightDeliveryClaim | CompletedDeliveryClaim;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -170,7 +184,7 @@ export class FeishuChannelAdapter {
   readonly #options: FeishuChannelAdapterOptions;
   readonly #transport: FeishuChannelTransport;
   readonly #now: () => number;
-  readonly #seenUntil = new Map<string, number>();
+  readonly #deliveryClaims = new Map<string, DeliveryClaim>();
   readonly #chatTails = new Map<string, Promise<void>>();
   #connectPromise: Promise<void> | undefined;
 
@@ -245,8 +259,8 @@ export class FeishuChannelAdapter {
       now: this.#now(),
       maxAgeMs: TWELVE_HOURS_MS,
     });
-    if (!admission.accepted || !this.#reserve([`event:${eventId}`, `message:${message.messageId}`])) return;
-    await this.#serialize(message.chatId, async () => {
+    if (!admission.accepted) return;
+    await this.#dispatchOnce([`event:${eventId}`, `message:${message.messageId}`], message.chatId, async () => {
       await this.#options.handlers?.message?.(message);
     });
   }
@@ -262,12 +276,11 @@ export class FeishuChannelAdapter {
       normalized === null ||
       normalized.operator.openId !== this.#options.ownerOpenId ||
       this.#options.mappingLookup.findActiveThreadByChatId(normalized.chatId) === null ||
-      this.#isStale(createdAt) ||
-      !this.#reserve([`event:${eventId}`])
+      this.#isStale(createdAt)
     ) {
       return;
     }
-    await this.#serialize(normalized.chatId, async () => {
+    await this.#dispatchOnce([`event:${eventId}`], normalized.chatId, async () => {
       await this.#options.handlers?.cardAction?.({
         eventId,
         chatId: normalized.chatId,
@@ -291,12 +304,11 @@ export class FeishuChannelAdapter {
       chatId === null ||
       operatorId === null ||
       this.#options.mappingLookup.findActiveThreadByChatId(chatId) === null ||
-      this.#isStale(createdAt) ||
-      !this.#reserve([`event:${eventId}`])
+      this.#isStale(createdAt)
     ) {
       return;
     }
-    await this.#serialize(chatId, async () => {
+    await this.#dispatchOnce([`event:${eventId}`], chatId, async () => {
       await this.#options.handlers?.botLeave?.({
         eventId,
         chatId,
@@ -310,15 +322,56 @@ export class FeishuChannelAdapter {
     return !Number.isFinite(createdAt) || createdAt <= 0 || this.#now() - createdAt > TWELVE_HOURS_MS;
   }
 
-  #reserve(keys: string[]): boolean {
+  #dispatchOnce(keys: string[], chatId: string, task: () => Promise<void>): Promise<void> {
     const now = this.#now();
-    for (const [key, expiresAt] of this.#seenUntil) {
-      if (expiresAt <= now) this.#seenUntil.delete(key);
+    for (const [key, claim] of this.#deliveryClaims) {
+      if (claim.state === "completed" && claim.expiresAt <= now) {
+        this.#deliveryClaims.delete(key);
+      }
     }
-    if (keys.some((key) => (this.#seenUntil.get(key) ?? 0) > now)) return false;
-    const expiresAt = now + TWELVE_HOURS_MS;
-    for (const key of keys) this.#seenUntil.set(key, expiresAt);
-    return true;
+
+    const existing = keys.flatMap((key) => {
+      const claim = this.#deliveryClaims.get(key);
+      return claim === undefined ? [] : [claim];
+    });
+    if (existing.some((claim) => claim.state === "completed")) return Promise.resolve();
+    const inFlight = existing.find((claim): claim is InFlightDeliveryClaim => claim.state === "in-flight");
+    if (inFlight !== undefined) return inFlight.completion;
+
+    const token = Symbol("delivery-attempt");
+    let resolveCompletion!: () => void;
+    let rejectCompletion!: (reason: unknown) => void;
+    const completion = new Promise<void>((resolve, reject) => {
+      resolveCompletion = resolve;
+      rejectCompletion = reject;
+    });
+    const claim: InFlightDeliveryClaim = { state: "in-flight", token, completion };
+    for (const key of keys) this.#deliveryClaims.set(key, claim);
+
+    void this.#serialize(chatId, task).then(
+      () => {
+        const completed: CompletedDeliveryClaim = {
+          state: "completed",
+          token,
+          expiresAt: this.#now() + TWELVE_HOURS_MS,
+        };
+        for (const key of keys) {
+          if (this.#deliveryClaims.get(key)?.token === token) {
+            this.#deliveryClaims.set(key, completed);
+          }
+        }
+        resolveCompletion();
+      },
+      (error: unknown) => {
+        for (const key of keys) {
+          if (this.#deliveryClaims.get(key)?.token === token) {
+            this.#deliveryClaims.delete(key);
+          }
+        }
+        rejectCompletion(error);
+      },
+    );
+    return completion;
   }
 
   async #serialize(chatId: string, task: () => Promise<void>): Promise<void> {

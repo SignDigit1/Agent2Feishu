@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   FeishuChannelAdapter,
+  type FeishuChannelHandlers,
   type FeishuChannelTransport,
   type FeishuChannelTransportEvent,
 } from "../src/channel.js";
@@ -28,6 +29,42 @@ class RecordedTransport implements FeishuChannelTransport {
   async emit(event: FeishuChannelTransportEvent, payload: unknown): Promise<void> {
     await this.eventListeners.get(event)?.(payload);
   }
+}
+
+function deferred(): {
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (reason: unknown) => void;
+} {
+  let resolve!: () => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+function createAdapterWithHandlers(
+  transport: FeishuChannelTransport,
+  handlers: FeishuChannelHandlers,
+): FeishuChannelAdapter {
+  return new FeishuChannelAdapter({
+    appId: "cli-redacted",
+    appSecret: "secret-redacted",
+    ownerOpenId: "ou-owner",
+    botOpenId: "ou-bot",
+    mappingLookup: {
+      findActiveThreadByChatId(chatId: string) {
+        return chatId === "oc-mapped"
+          ? { threadId: "thr-mapped", chatId, projectKey: "p-mapped" }
+          : null;
+      },
+    },
+    transportFactory: () => transport,
+    now: () => 2_000_000,
+    handlers,
+  });
 }
 
 const recordedTextMention = {
@@ -300,6 +337,152 @@ describe("FeishuChannelAdapter", () => {
     expect(messages).toMatchObject([
       { eventId: "evt-text-1", messageId: "om-text-1" },
       { eventId: "evt-text-1", messageId: "om-replay-after-window" },
+    ]);
+  });
+
+  it("joins an in-flight duplicate message to the same handler completion", async () => {
+    // Break caught: acknowledging an in-flight duplicate early instead of propagating the active attempt's result.
+    const transport = new RecordedTransport();
+    const firstAttempt = deferred();
+    const failure = new Error("message handler failed");
+    let attempts = 0;
+    const adapter = createAdapterWithHandlers(transport, {
+      async message() {
+        attempts += 1;
+        if (attempts === 1) await firstAttempt.promise;
+      },
+    });
+    await adapter.connect();
+
+    const original = transport.emit("message", recordedTextMention);
+    await vi.waitFor(() => expect(attempts).toBe(1));
+    const duplicate = transport.emit("message", recordedTextMention);
+    const firstDeliveries = Promise.allSettled([original, duplicate]);
+    firstAttempt.reject(failure);
+
+    const results = await firstDeliveries;
+    expect(results).toEqual([
+      { status: "rejected", reason: failure },
+      { status: "rejected", reason: failure },
+    ]);
+    expect(attempts).toBe(1);
+  });
+
+  it("releases event and message claims when the message handler rejects", async () => {
+    // Break caught: poisoning either dedup key after failed message handling and silently swallowing its retry.
+    const transport = new RecordedTransport();
+    const firstFailure = new Error("message handler failed first");
+    const secondFailure = new Error("message handler failed again");
+    let attempts = 0;
+    const adapter = createAdapterWithHandlers(transport, {
+      message() {
+        attempts += 1;
+        if (attempts === 1) throw firstFailure;
+        if (attempts === 2) throw secondFailure;
+      },
+    });
+    await adapter.connect();
+
+    await expect(transport.emit("message", recordedTextMention)).rejects.toBe(firstFailure);
+    await expect(transport.emit("message", recordedTextMention)).rejects.toBe(secondFailure);
+    await expect(transport.emit("message", recordedTextMention)).resolves.toBeUndefined();
+    expect(attempts).toBe(3);
+  });
+
+  it("releases a card-action event claim when the handler rejects", async () => {
+    // Break caught: treating a failed card action as completed and silently swallowing its retry.
+    const transport = new RecordedTransport();
+    const failure = new Error("card handler failed");
+    let attempts = 0;
+    const adapter = createAdapterWithHandlers(transport, {
+      cardAction() {
+        attempts += 1;
+        if (attempts === 1) throw failure;
+      },
+    });
+    await adapter.connect();
+    const payload = {
+      schema: "2.0",
+      header: { event_id: "evt-card-retry", create_time: "1900000" },
+      event: {
+        operator: { open_id: "ou-owner" },
+        context: { open_message_id: "om-card-retry", open_chat_id: "oc-mapped" },
+        action: { tag: "button", value: { action: "stop", turnId: "turn-redacted" } },
+      },
+    };
+
+    await expect(transport.emit("cardAction", payload)).rejects.toBe(failure);
+    await expect(transport.emit("cardAction", payload)).resolves.toBeUndefined();
+
+    expect(attempts).toBe(2);
+  });
+
+  it("releases a bot-leave event claim when the handler rejects", async () => {
+    // Break caught: treating failed bot-removal cleanup as completed and suppressing the redelivery.
+    const transport = new RecordedTransport();
+    const failure = new Error("bot-leave handler failed");
+    let attempts = 0;
+    const adapter = createAdapterWithHandlers(transport, {
+      botLeave() {
+        attempts += 1;
+        if (attempts === 1) throw failure;
+      },
+    });
+    await adapter.connect();
+    const payload = {
+      schema: "2.0",
+      header: { event_id: "evt-leave-retry", create_time: "1950000" },
+      event: { chat_id: "oc-mapped", operator_id: { open_id: "ou-owner" } },
+    };
+
+    await expect(transport.emit("botLeave", payload)).rejects.toBe(failure);
+    await expect(transport.emit("botLeave", payload)).resolves.toBeUndefined();
+
+    expect(attempts).toBe(2);
+  });
+
+  it("delivers a later same-chat message after the preceding handler rejects", async () => {
+    // Break caught: leaving a rejected queue tail that prevents subsequent distinct input in the same chat.
+    const transport = new RecordedTransport();
+    const firstAttempt = deferred();
+    const failure = new Error("first message failed");
+    const order: string[] = [];
+    const adapter = createAdapterWithHandlers(transport, {
+      async message(message) {
+        order.push(`start:${message.messageId}`);
+        if (message.messageId === "om-first-reject") await firstAttempt.promise;
+        order.push(`end:${message.messageId}`);
+      },
+    });
+    await adapter.connect();
+    const firstPayload = {
+      ...recordedTextMention,
+      header: { ...recordedTextMention.header, event_id: "evt-first-reject" },
+      event: {
+        ...recordedTextMention.event,
+        message: { ...recordedTextMention.event.message, message_id: "om-first-reject" },
+      },
+    };
+    const secondPayload = {
+      ...recordedTextMention,
+      header: { ...recordedTextMention.header, event_id: "evt-second-after-reject" },
+      event: {
+        ...recordedTextMention.event,
+        message: { ...recordedTextMention.event.message, message_id: "om-second-after-reject" },
+      },
+    };
+
+    const firstDelivery = transport.emit("message", firstPayload);
+    await vi.waitFor(() => expect(order).toEqual(["start:om-first-reject"]));
+    const secondDelivery = transport.emit("message", secondPayload);
+    const firstResult = expect(firstDelivery).rejects.toBe(failure);
+    firstAttempt.reject(failure);
+
+    await Promise.all([firstResult, secondDelivery]);
+    expect(order).toEqual([
+      "start:om-first-reject",
+      "start:om-second-after-reject",
+      "end:om-second-after-reject",
     ]);
   });
 
