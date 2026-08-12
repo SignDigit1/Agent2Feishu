@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { SyncStore } from "../src/store/store.js";
@@ -45,6 +46,30 @@ describe("SyncStore", () => {
     ).toThrow(/unique/i);
     expect(() =>
       store.bindThreadChat({ threadId: "thr-2", chatId: "oc-1", projectKey: "p-1" }),
+    ).toThrow(/unique/i);
+  });
+
+  it("reactivates the same frozen thread and chat pair", () => {
+    // Break caught: inserting a frozen exact pair again and colliding with the ordinary pair constraint.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-rebind-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const first = openStore(path);
+    first.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "p-1" });
+    first.close();
+    openStores.splice(openStores.indexOf(first), 1);
+
+    const raw = new Database(path);
+    raw.prepare("UPDATE chats SET state = 'frozen' WHERE thread_id = ? AND chat_id = ?").run("thr-1", "oc-1");
+    raw.close();
+
+    const reopened = openStore(path);
+    expect(() =>
+      reopened.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "p-1" }),
+    ).not.toThrow();
+
+    expect(() =>
+      reopened.bindThreadChat({ threadId: "thr-1", chatId: "oc-2", projectKey: "p-1" }),
     ).toThrow(/unique/i);
   });
 

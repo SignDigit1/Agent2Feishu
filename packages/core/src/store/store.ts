@@ -143,20 +143,14 @@ export class SyncStore {
         `)
         .run(binding.threadId, binding.projectKey, Date.now());
 
-      const existing = this.#db
+      this.#db
         .prepare<[string, string]>(`
-          SELECT 1 FROM chats
-          WHERE thread_id = ? AND chat_id = ? AND state = 'active'
+          INSERT INTO chats (chat_id, thread_id, state)
+          VALUES (?, ?, 'active')
+          ON CONFLICT(chat_id, thread_id) DO UPDATE SET
+            state = excluded.state
         `)
-        .get(binding.threadId, binding.chatId);
-      if (existing === undefined) {
-        this.#db
-          .prepare<[string, string]>(`
-            INSERT INTO chats (chat_id, thread_id, state)
-            VALUES (?, ?, 'active')
-          `)
-          .run(binding.chatId, binding.threadId);
-      }
+        .run(binding.chatId, binding.threadId);
     });
     bind(input);
   }
