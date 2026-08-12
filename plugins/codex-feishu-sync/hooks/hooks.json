@@ -1,0 +1,10 @@
+{
+  "description": "Sync Codex desktop lifecycle events to the local Feishu bridge.",
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Library/Application Support/Codex Feishu Sync/bin/codex-feishu-hook\"", "timeout": 2 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Library/Application Support/Codex Feishu Sync/bin/codex-feishu-hook\"", "timeout": 2 }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Library/Application Support/Codex Feishu Sync/bin/codex-feishu-hook\"", "timeout": 2 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Library/Application Support/Codex Feishu Sync/bin/codex-feishu-hook\"", "timeout": 3 }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Library/Application Support/Codex Feishu Sync/bin/codex-feishu-hook\"", "timeout": 3 }] }]
+  }
+}

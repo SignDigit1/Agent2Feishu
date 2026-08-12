@@ -1,0 +1,20 @@
+{
+  "name": "codex-feishu-sync-workspace",
+  "private": true,
+  "packageManager": "pnpm@11.15.1",
+  "engines": { "node": ">=20.20.2" },
+  "scripts": {
+    "build": "pnpm -r build",
+    "test": "vitest run",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm typecheck",
+    "validate:plugin": "python3 $HOME/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py plugins/codex-feishu-sync"
+  },
+  "devDependencies": {
+    "@types/node": "26.2.0",
+    "tsup": "8.5.1",
+    "tsx": "4.23.12",
+    "typescript": "6.0.3",
+    "vitest": "4.1.10"
+  }
+}
