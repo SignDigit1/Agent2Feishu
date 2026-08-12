@@ -28,6 +28,7 @@ describe("startProductionBridge", () => {
     directories.push(root);
     let notificationHandler: ((notification: unknown) => void) | undefined;
     let cardActionHandler: ((action: { operatorOpenId: string; chatId: string; action: unknown }) => Promise<void>) | undefined;
+    let messageHandler: ((message: { senderOpenId: string; chatId: string; text: string; eventId: string; messageId: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
     const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-approval-1" } }));
     const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-approval-1" } }));
     const appServer = {
@@ -47,7 +48,7 @@ describe("startProductionBridge", () => {
       paths: { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: root },
       startAppServer: async () => appServer as never, probeCompatibility: async () => ({ mode: "full" }),
       createClient: (() => ({ im: { v1: { message: { create: messageCreate, reply: vi.fn() } } }, cardkit: { v1: { card: { create: cardCreate, update: vi.fn(), settings: vi.fn() }, cardElement: { content: vi.fn() } } } })) as never,
-      createChannel: ((input: { handlers: { cardAction(action: { operatorOpenId: string; chatId: string; action: unknown }): Promise<void> } }) => { cardActionHandler = input.handlers.cardAction; return channel; }) as never,
+      createChannel: ((input: { handlers: { cardAction(action: { operatorOpenId: string; chatId: string; action: unknown }): Promise<void>; message(message: Parameters<NonNullable<typeof messageHandler>>[0]): Promise<void> } }) => { cardActionHandler = input.handlers.cardAction; messageHandler = input.handlers.message; return channel; }) as never,
       startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: {}, close: async () => { await input.onClose?.(); } })) as never,
     });
     const peer = SyncStore.open(path.join(root, "sync.sqlite"));
@@ -69,6 +70,9 @@ describe("startProductionBridge", () => {
     expect(appServer.respondToApproval).toHaveBeenCalledWith("approval-7", { decision: "accept" });
     await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action: { action: "project-mode-open", threadId: "thr-1" } });
     await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledTimes(2));
+    await messageHandler?.({ senderOpenId: "ou-owner", chatId: "oc-1", text: "权限", eventId: "evt-permissions", messageId: "om-permissions", mentionedBot: true, createdAt: 1, attachments: [] });
+    await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledTimes(3));
+    expect(appServer.startTurn).not.toHaveBeenCalled();
     await bridge.close();
   });
 

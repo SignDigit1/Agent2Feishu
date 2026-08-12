@@ -191,6 +191,23 @@ export interface ApprovalRule {
   createdAt: number;
 }
 
+export interface ProjectModeChallengeInput {
+  projectRef: string;
+  challengeId: string;
+  nonce: string;
+  projectKey: string;
+  threadId: string;
+  chatId: string;
+  ownerOpenId: string;
+  baseMode: AccessMode;
+  expiresAt: number;
+}
+
+export interface ConsumeProjectModeChallengeInput extends ProjectModeChallengeInput {
+  targetMode: "full-access";
+  now: number;
+}
+
 export interface AuditEventInput {
   kind: string;
   projectKey?: string | null;
@@ -1525,6 +1542,59 @@ export class SyncStore {
     return row === undefined
       ? null
       : { projectKey: row.project_key, fingerprint: row.fingerprint, decision: row.decision, createdAt: row.created_at };
+  }
+
+  /** Replaces any prior generation for a project in one SQLite transaction. */
+  createLatestProjectModeChallenge(input: ProjectModeChallengeInput): void {
+    this.#db.transaction((value: ProjectModeChallengeInput) => {
+      this.#db.prepare<[string]>(`UPDATE project_mode_challenges SET state = 'revoked' WHERE project_ref = ? AND state = 'pending'`).run(value.projectRef);
+      this.#db.prepare<[string, string, string, string, string, string, string, AccessMode, number]>(`
+        INSERT INTO project_mode_challenges (
+          project_ref, challenge_id, nonce, project_key, thread_id, chat_id, owner_open_id, base_mode, expires_at, state
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+        ON CONFLICT(project_ref) DO UPDATE SET
+          challenge_id = excluded.challenge_id, nonce = excluded.nonce, project_key = excluded.project_key,
+          thread_id = excluded.thread_id, chat_id = excluded.chat_id, owner_open_id = excluded.owner_open_id,
+          base_mode = excluded.base_mode, expires_at = excluded.expires_at, state = 'pending'
+      `).run(value.projectRef, value.challengeId, value.nonce, value.projectKey, value.threadId, value.chatId, value.ownerOpenId, value.baseMode, value.expiresAt);
+    }).immediate(input);
+  }
+
+  /**
+   * Atomically confirms the latest challenge and mode/mapping identity before
+   * saving full access. A failed predicate leaves the row non-authorizing.
+   */
+  consumeLatestChallengeAndCompareSetPolicy(input: ConsumeProjectModeChallengeInput): boolean {
+    return this.#db.transaction((value: ConsumeProjectModeChallengeInput) => {
+      const challenge = this.#db.prepare<[string, string, string, string, string, string, string, AccessMode, number], { project_ref: string }>(`
+        SELECT project_ref FROM project_mode_challenges
+        WHERE project_ref = ? AND challenge_id = ? AND nonce = ? AND project_key = ? AND thread_id = ? AND chat_id = ?
+          AND owner_open_id = ? AND base_mode = ? AND expires_at > ? AND state = 'pending'
+      `).get(value.projectRef, value.challengeId, value.nonce, value.projectKey, value.threadId, value.chatId, value.ownerOpenId, value.baseMode, value.now);
+      if (challenge === undefined) return false;
+      const mapping = this.#db.prepare<[string, string, string], { chat_id: string }>(`
+        SELECT chats.chat_id FROM chats JOIN threads ON threads.thread_id = chats.thread_id
+        WHERE chats.thread_id = ? AND chats.chat_id = ? AND chats.state = 'active' AND threads.project_key = ?
+      `).get(value.threadId, value.chatId, value.projectKey);
+      if (mapping === undefined) return false;
+      const policy = this.#db.prepare<[string, AccessMode], { project_key: string }>(`
+        SELECT project_key FROM project_policies WHERE project_key = ? AND access_mode = ?
+      `).get(value.projectKey, value.baseMode);
+      if (policy === undefined) return false;
+      const consumed = this.#db.prepare<[string, string]>(`
+        UPDATE project_mode_challenges SET state = 'consumed'
+        WHERE project_ref = ? AND challenge_id = ? AND state = 'pending'
+      `).run(value.projectRef, value.challengeId);
+      if (consumed.changes !== 1) return false;
+      const saved = this.#db.prepare<[AccessMode, number, string, AccessMode]>(`
+        UPDATE project_policies SET access_mode = ?, updated_at = ? WHERE project_key = ? AND access_mode = ?
+      `).run(value.targetMode, value.now, value.projectKey, value.baseMode);
+      return saved.changes === 1;
+    }).immediate(input);
+  }
+
+  revokeLatestProjectModeChallenge(projectRef: string): void {
+    this.#db.prepare<[string]>(`UPDATE project_mode_challenges SET state = 'revoked' WHERE project_ref = ? AND state = 'pending'`).run(projectRef);
   }
 
   appendAuditEvent(input: AuditEventInput): AuditEvent {

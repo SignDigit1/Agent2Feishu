@@ -9,8 +9,9 @@ export class FakeJsonlProcess extends EventEmitter {
   readonly stderr = new PassThrough();
   readonly writes: string[] = [];
   readonly stdin = {
-    write: (chunk: string | Uint8Array): boolean => {
+    write: (chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean => {
       this.writes.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      queueMicrotask(() => callback?.());
       return true;
     },
   };

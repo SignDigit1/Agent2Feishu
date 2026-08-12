@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -9,6 +10,38 @@ import {
 import { FakeJsonlProcess } from "./fake-jsonl-process.js";
 
 describe("JsonRpcClient", () => {
+  it("resolves respondAsync only after stdin's asynchronous write callback succeeds", async () => {
+    // Break caught: treating stream.write() queuing/backpressure as a written JSON-RPC approval response.
+    const fake = new FakeJsonlProcess();
+    const stdin = new EventEmitter() as EventEmitter & { write(chunk: string, callback: (error?: Error | null) => void): boolean };
+    const writes: string[] = [];
+    stdin.write = (chunk, callback) => {
+      writes.push(chunk);
+      queueMicrotask(() => callback());
+      return false;
+    };
+    Object.assign(fake, { stdin });
+    const client = new JsonRpcClient(fake);
+
+    const written = client.respondAsync("approval-async", { decision: "accept" }, 100);
+    expect(writes).toHaveLength(1);
+    await expect(written).resolves.toBeUndefined();
+  });
+
+  it("rejects respondAsync when an async stdin callback reports EPIPE", async () => {
+    // Break caught: a failed async stream write being represented as a successful approval response.
+    const fake = new FakeJsonlProcess();
+    const stdin = new EventEmitter() as EventEmitter & { write(chunk: string, callback: (error?: Error | null) => void): boolean };
+    stdin.write = (_chunk, callback) => {
+      queueMicrotask(() => callback(Object.assign(new Error("broken pipe"), { code: "EPIPE" })));
+      return false;
+    };
+    Object.assign(fake, { stdin });
+    const client = new JsonRpcClient(fake);
+
+    await expect(client.respondAsync("approval-async", { decision: "accept" }, 100)).rejects.toMatchObject({ code: "EPIPE" });
+  });
+
   it("correlates out-of-order responses by request ID", async () => {
     const fake = new FakeJsonlProcess();
     const client = new JsonRpcClient(fake);

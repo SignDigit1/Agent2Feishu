@@ -1,10 +1,11 @@
 export type ApprovalCardKind = "command" | "file" | "permissions";
-export type ApprovalCardButton = "allow-once" | "allow-session" | "always-allow" | "deny" | "cancel";
+export type ApprovalCardButton = "allow-once" | "allow-session" | "always-allow" | "always-allow-exact" | "deny" | "cancel";
 
 export interface ApprovalDecisionCapabilities {
   kind: ApprovalCardKind;
   availableDecisions: readonly string[];
   proposedExecpolicyAmendment?: unknown;
+  canPersistExactRule?: boolean;
 }
 
 export interface ApprovalCallbackValue {
@@ -36,6 +37,7 @@ const labels: Record<ApprovalCardButton, string> = {
   "allow-once": "允许一次",
   "allow-session": "本会话允许",
   "always-allow": "始终允许",
+  "always-allow-exact": "始终允许（仅此操作）",
   deny: "拒绝",
   cancel: "取消",
 };
@@ -47,6 +49,8 @@ export function decisionButtons(input: ApprovalDecisionCapabilities): ApprovalCa
   if (available.has("accept")) buttons.push("allow-once");
   if (input.kind === "command" && input.proposedExecpolicyAmendment != null && available.has("acceptWithExecpolicyAmendment")) {
     buttons.push("always-allow");
+  } else if (input.kind === "command" && input.canPersistExactRule === true && available.has("accept")) {
+    buttons.push("always-allow-exact");
   } else if (available.has("acceptForSession")) {
     buttons.push("allow-session");
   }

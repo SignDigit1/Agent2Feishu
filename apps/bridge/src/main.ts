@@ -191,7 +191,16 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       botOpenId: options.botOpenId,
       mappingLookup: store,
       handlers: {
-        message: (message) => inboundRunner.onMessage(message).then(() => undefined),
+        message: async (message) => {
+          // Task 6 has already established owner/mention/chat admission. The
+          // exact mobile control must not create a Codex turn.
+          if (message.text.trim() === "权限") {
+            const mapping = store.findActiveThreadByChatId(message.chatId);
+            if (mapping !== null) await approvalManager!.sendProjectModeCard({ operatorOpenId: message.senderOpenId, chatId: message.chatId, threadId: mapping.threadId });
+            return;
+          }
+          await inboundRunner.onMessage(message);
+        },
         cardAction: async (action) => {
           const value = action.action as { action?: unknown; turnId?: unknown; threadId?: unknown };
           // Stop and approval cards have disjoint verbs. Never reinterpret an

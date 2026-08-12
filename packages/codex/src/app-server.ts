@@ -141,6 +141,10 @@ export class CodexAppServer {
     this.client.respond(requestId, response);
   }
 
+  respondToApprovalAsync(requestId: RequestId, response: ApprovalResponse, timeoutMs?: number): Promise<void> {
+    return this.client.respondAsync(requestId, response, timeoutMs);
+  }
+
   onNotification(listener: (notification: CodexNotification) => void): () => void {
     return this.client.onNotification((notification) => {
       if (isStableNotification(notification)) {

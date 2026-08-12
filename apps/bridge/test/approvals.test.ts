@@ -132,6 +132,38 @@ describe("ApprovalManager", () => {
     expect(respondToApproval).toHaveBeenNthCalledWith(1, 7, { decision: "accept" });
     expect(respondToApproval).toHaveBeenNthCalledWith(2, "7", { decision: "accept" });
   });
+
+  it("never reopens an approval after a successful async response write when bookkeeping fails", async () => {
+    // Break caught: an audit/intent failure causing a second App Server response after bytes were already written.
+    const value = store();
+    const complete = vi.spyOn(value, "completeOutboundIntent").mockImplementation(() => { throw new Error("disk full after response"); });
+    const respondToApprovalAsync = vi.fn(async () => undefined);
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, now: () => 100 });
+    await manager.onNotification({ id: "bookkeeping", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1 } });
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: false, reason: "unresolved" });
+    expect(respondToApprovalAsync).toHaveBeenCalledOnce();
+    complete.mockRestore();
+    new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync: vi.fn(async () => undefined) }, sendCard: vi.fn(async () => undefined), now: () => 101 });
+    expect(value.findOutboundIntent("feishu-approval:string:bookkeeping")?.state).toBe("needs_confirmation");
+  });
+
+  it("keeps a successful response terminal when only audit persistence fails", async () => {
+    // Break caught: audit outage reauthorizing an already-written JSON-RPC approval on replay.
+    const value = store();
+    const audit = vi.spyOn(value, "appendAuditEvent").mockImplementation(() => { throw new Error("audit unavailable"); });
+    const respondToApprovalAsync = vi.fn(async () => undefined);
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, now: () => 100 });
+    await manager.onNotification({ id: "audit-fail", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1 } });
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action });
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: false, reason: "unresolved" });
+    expect(respondToApprovalAsync).toHaveBeenCalledOnce();
+    audit.mockRestore();
+  });
   it("consumes an approval callback once and returns the exact one-time JSON-RPC response", async () => {
     // Break caught: replayed Feishu buttons causing two App Server approvals, or allow-once becoming a session grant.
     const value = store();
@@ -216,6 +248,28 @@ describe("ApprovalManager", () => {
     expect(respondToApproval).toHaveBeenCalledWith("req-rule", {
       decision: { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["pnpm", "test"] } },
     });
+  });
+
+  it("saves and exactly reuses a local always-allow rule without claiming an App Server amendment", async () => {
+    // Break caught: a local exact rule widening to another command/path/project or returning amendment-shaped protocol data.
+    const value = store();
+    const respondToApproval = vi.fn();
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
+    const notification = (id: string, command = "pnpm test /repo/a.ts") => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command, proposedExecpolicyAmendment: null } });
+    await manager.onNotification(notification("exact-1"));
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
+    expect(respondToApproval).toHaveBeenLastCalledWith("exact-1", { decision: "accept" });
+    await manager.onNotification(notification("exact-2"));
+    expect(respondToApproval).toHaveBeenLastCalledWith("exact-2", { decision: "accept" });
+    expect(sendCard).toHaveBeenCalledOnce();
+    await manager.onNotification(notification("near-miss", "pnpm test /repo/b.ts"));
+    expect(sendCard).toHaveBeenCalledTimes(2);
+    value.bindThreadChat({ threadId: "thr-2", chatId: "oc-2", projectKey: "project-2", cwd: "/repo2" });
+    value.saveProjectPolicy({ projectKey: "project-2", accessMode: "workspace-write" });
+    await manager.onNotification({ ...notification("other-project"), params: { ...notification("other-project").params, threadId: "thr-2", turnId: "turn-2" } });
+    expect(sendCard).toHaveBeenCalledTimes(3);
   });
 
   it("requires a matching 60-second challenge before escalating a project to full access but lowers immediately", async () => {

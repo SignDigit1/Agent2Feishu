@@ -41,12 +41,13 @@ export function requireSecondConfirmation(current: AccessMode, target: AccessMod
   return current !== "full-access" && target === "full-access";
 }
 
-type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordOutboundIntent" | "completeOutboundIntent" | "findPendingOutboundIntents" | "markOutboundIntentNeedsConfirmation">;
+type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordOutboundIntent" | "completeOutboundIntent" | "findPendingOutboundIntents" | "markOutboundIntentNeedsConfirmation" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "saveApprovalRule" | "findApprovalRule">;
 type RequestId = string | number;
 type ApprovalResponse = Record<string, unknown>;
 
 export interface ApprovalCodexFacade {
   respondToApproval(requestId: RequestId, response: ApprovalResponse): void;
+  respondToApprovalAsync?(requestId: RequestId, response: ApprovalResponse): Promise<void>;
 }
 
 export interface ApprovalCardSender {
@@ -79,8 +80,9 @@ interface PendingApproval {
   availableDecisions: string[];
   proposedExecpolicyAmendment: unknown;
   requestedPermissions: Record<string, unknown> | null;
+  operation: string[] | null;
   expiresAt: number;
-  state: "pending" | "resolving" | "resolved" | "expired" | "needs_confirmation";
+  state: "pending" | "resolving" | "resolved" | "responded_needs_repair" | "expired" | "needs_confirmation";
 }
 
 interface PersistedPendingApproval {
@@ -146,12 +148,12 @@ function tokenFingerprint(value: string): string {
 }
 
 /** Exact, scope-bound fallback-rule key; never use it as an App Server decision. */
-export function normalizedOperationFingerprint(input: { projectKey: string; scope: "project" | "session"; command: readonly string[] }): string {
-  const canonical = JSON.stringify({ project: projectRef(input.projectKey), scope: input.scope, command: input.command.map(tokenFingerprint) });
+export function normalizedOperationFingerprint(input: { projectKey: string; scope: "project" | "session"; command: readonly string[]; method?: string }): string {
+  const canonical = JSON.stringify({ project: projectRef(input.projectKey), scope: input.scope, method: input.method ?? "command", command: input.command.map(tokenFingerprint) });
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-export function matchesOperationFingerprint(stored: string, input: { projectKey: string; scope: "project" | "session"; command: readonly string[] }): boolean {
+export function matchesOperationFingerprint(stored: string, input: { projectKey: string; scope: "project" | "session"; command: readonly string[]; method?: string }): boolean {
   return stored === normalizedOperationFingerprint(input);
 }
 
@@ -197,6 +199,9 @@ function responseFor(pending: PendingApproval, decision: ApprovalCardButton): Ap
       ? { permissions: grantedPermissions(pending.requestedPermissions), scope: "turn" }
       : { decision: legacy ? "approved" : "accept" };
   }
+  if (decision === "always-allow-exact" && pending.operation !== null && pending.proposedExecpolicyAmendment == null && pending.availableDecisions.includes("accept")) {
+    return { decision: legacy ? "approved" : "accept" };
+  }
   if (decision === "allow-session" && pending.availableDecisions.includes("acceptForSession")) {
     return pending.kind === "permissions"
       ? { permissions: grantedPermissions(pending.requestedPermissions), scope: "session" }
@@ -232,6 +237,12 @@ function requestedPermissionSubset(candidate: unknown, requested: unknown): bool
 
 function grantedPermissions(requested: Record<string, unknown> | null): Record<string, unknown> {
   return requested === null ? {} : Object.fromEntries(Object.entries(requested).filter(([, value]) => value !== null));
+}
+
+function operationFor(method: string, params: Record<string, unknown>): string[] | null {
+  if (method === "item/commandExecution/requestApproval" && typeof params.command === "string" && params.command.length > 0) return [params.command];
+  if (method === "execCommandApproval" && Array.isArray(params.command) && params.command.every((entry) => typeof entry === "string")) return [...params.command] as string[];
+  return null;
 }
 
 /**
@@ -284,21 +295,39 @@ export class ApprovalManager {
     if (this.#pending.has(key)) return;
     const expiresAt = this.#now() + this.#approvalTtlMs;
     const proposedExecpolicyAmendment = params.proposedExecpolicyAmendment ?? null;
+    const operation = operationFor(notification.method, params);
     const pending: PendingApproval = {
       requestId: notification.id, requestIdKey: key, nonce: this.#randomId(), ownerOpenId: this.#ownerOpenId,
       chatId: bound.chatId, projectKey: bound.projectKey, threadId, turnId, kind, method: notification.method,
       availableDecisions: availableDecisions(params, notification.method, kind, proposedExecpolicyAmendment), proposedExecpolicyAmendment,
       requestedPermissions: kind === "permissions" && isRecord(params.permissions) ? params.permissions : null,
+      operation,
       expiresAt, state: "pending",
     };
     this.#pending.set(key, pending);
     this.#persistPending(pending);
+    if (pending.kind === "command" && pending.operation !== null && pending.proposedExecpolicyAmendment == null) {
+      const fingerprint = normalizedOperationFingerprint({ projectKey: pending.projectKey, scope: "project", method: pending.method, command: pending.operation });
+      if (this.#store.findApprovalRule(pending.projectKey, fingerprint)?.decision === "allow") {
+        pending.state = "resolving";
+        try {
+          await this.#respond(pending.requestId, { decision: pending.method === "execCommandApproval" ? "approved" : "accept" });
+          pending.state = "resolved";
+          this.#completePending(pending, { decision: "always-allow-exact-auto" });
+        } catch (error) {
+          pending.state = ambiguousResponseWrite(error) ? "needs_confirmation" : "pending";
+          throw error;
+        }
+        return;
+      }
+    }
     try {
       await this.#sendCard({
         chatId: pending.chatId,
         idempotencyKey: `approval:${key}:${pending.nonce}`,
         card: renderApprovalCard({ requestId: pending.requestIdKey, nonce: pending.nonce, threadId, turnId, kind,
           availableDecisions: pending.availableDecisions, proposedExecpolicyAmendment: pending.proposedExecpolicyAmendment,
+          canPersistExactRule: pending.operation !== null && pending.proposedExecpolicyAmendment == null,
           expiresAt, summary: summaryFor(kind, params) }),
       });
     } catch (error) {
@@ -345,10 +374,21 @@ export class ApprovalManager {
     // the same process cannot race this one into a second response.
     pending.state = "resolving";
     try {
-      this.#codex.respondToApproval(pending.requestId, response);
-      pending.state = "resolved";
-      this.#completePending(pending, { decision });
-      this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey, decision } });
+      await this.#respond(pending.requestId, response);
+      // Writing the JSON-RPC response is the authorization boundary. Once it
+      // succeeds, no bookkeeping failure may resurrect this button.
+      pending.state = "responded_needs_repair";
+      try {
+        this.#completePending(pending, { decision });
+        if (decision === "always-allow-exact" && pending.operation !== null) {
+          this.#store.saveApprovalRule({ projectKey: pending.projectKey, fingerprint: normalizedOperationFingerprint({ projectKey: pending.projectKey, scope: "project", method: pending.method, command: pending.operation }), decision: "allow", createdAt: this.#now() });
+        }
+        this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey, decision } });
+        pending.state = "resolved";
+      } catch {
+        // A fresh process will mark a persisted, unresolved bookkeeping row
+        // needs_confirmation; it must never answer App Server again.
+      }
       return { accepted: true };
     } catch (error) {
       if (ambiguousResponseWrite(error)) {
@@ -379,6 +419,7 @@ export class ApprovalManager {
     const challenge: PendingChallenge = { challengeId: this.#randomId(), nonce: this.#randomId(), ownerOpenId: this.#ownerOpenId, chatId: input.chatId, projectKey: mapping.projectKey, projectRef: projectRef(mapping.projectKey), threadId: input.threadId, targetMode: "full-access", baseMode: current.accessMode, expiresAt: this.#now() + 60_000, state: "pending" };
     this.#challenges.set(challenge.challengeId, challenge);
     this.#latestChallengeByProject.set(challenge.projectKey, challenge.challengeId);
+    this.#store.createLatestProjectModeChallenge(challenge);
     await this.#sendCard({ chatId: input.chatId, idempotencyKey: `project-mode:${challenge.challengeId}`, card: renderProjectModeConfirmationCard(challenge) });
     return { accepted: true, needsConfirmation: true, challengeId: challenge.challengeId };
   }
@@ -408,6 +449,14 @@ export class ApprovalManager {
   #mappingForThread(threadId: string): { chatId: string; projectKey: string } | null {
     const mapping = this.#store.findThreadChatMapping(threadId);
     return mapping?.state === "active" ? { chatId: mapping.chatId, projectKey: mapping.projectKey } : null;
+  }
+
+  async #respond(requestId: RequestId, response: ApprovalResponse): Promise<void> {
+    if (this.#codex.respondToApprovalAsync !== undefined) {
+      await this.#codex.respondToApprovalAsync(requestId, response);
+      return;
+    }
+    this.#codex.respondToApproval(requestId, response);
   }
 
   #intentKey(pending: Pick<PendingApproval, "requestIdKey">): string {
@@ -446,6 +495,7 @@ export class ApprovalManager {
       if (challenge?.state === "pending") challenge.state = "expired";
     }
     this.#latestChallengeByProject.delete(projectKey);
+    this.#store.revokeLatestProjectModeChallenge(projectRef(projectKey));
   }
 
   async #confirmProjectMode(input: { operatorOpenId: string; chatId: string }, action: Record<string, unknown>): Promise<ApprovalActionResult> {
@@ -464,17 +514,16 @@ export class ApprovalManager {
       challenge.state = "expired";
       return { accepted: false, reason: "expired" };
     }
-    const mapping = this.#mappingForThread(threadId);
-    const current = this.#store.findProjectPolicy(challenge.projectKey);
-    if (mapping === null || mapping.chatId !== input.chatId || mapping.projectKey !== challenge.projectKey || current?.accessMode !== challenge.baseMode) return { accepted: false, reason: "mismatch" };
+    const now = this.#now();
+    const consumed = this.#store.consumeLatestChallengeAndCompareSetPolicy({ ...challenge, targetMode: "full-access", now });
+    if (!consumed) return { accepted: false, reason: "mismatch" };
     challenge.state = "resolved";
     this.#latestChallengeByProject.delete(challenge.projectKey);
-    this.#store.saveProjectPolicy({ projectKey: challenge.projectKey, accessMode: "full-access", updatedAt: this.#now() });
     this.#store.appendAuditEvent({ kind: "project_mode_changed", projectKey: projectRef(challenge.projectKey), threadId, chatId: input.chatId, details: { targetMode: "full-access", challengeId } });
     return { accepted: true };
   }
 }
 
 function isApprovalButton(value: unknown): value is ApprovalCardButton {
-  return value === "allow-once" || value === "allow-session" || value === "always-allow" || value === "deny" || value === "cancel";
+  return value === "allow-once" || value === "allow-session" || value === "always-allow" || value === "always-allow-exact" || value === "deny" || value === "cancel";
 }

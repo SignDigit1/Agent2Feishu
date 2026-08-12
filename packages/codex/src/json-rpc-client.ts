@@ -4,7 +4,8 @@ export const JSONL_MAX_LINE_BYTES = 8 * 1024 * 1024;
 
 export interface JsonlProcess {
   readonly stdin: {
-    write(chunk: string | Uint8Array): unknown;
+    write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): unknown;
+    on?(event: "error" | "close", listener: (error?: Error) => void): unknown;
   };
   readonly stdout: {
     on(event: "data", listener: (chunk: string | Uint8Array) => void): unknown;
@@ -65,12 +66,15 @@ export class JsonRpcClient {
   private partialChunks: Buffer[] = [];
   private partialBytes = 0;
   private terminalError: Error | null = null;
+  private readonly pendingWrites = new Set<(error: Error) => void>();
 
   constructor(private readonly process: JsonlProcess) {
     process.stdout.on("data", (chunk) => this.receiveChunk(chunk));
     process.stdout.on("error", (error) => this.close(error));
     process.stdout.on("end", () => this.closeStdout("ended"));
     process.stdout.on("close", () => this.closeStdout("closed"));
+    process.stdin.on?.("error", (error) => this.close(error ?? new Error("Codex App Server stdin error")));
+    process.stdin.on?.("close", () => this.close(new Error("Codex App Server stdin closed")));
     process.on("error", (error) => this.close(error));
     process.on("exit", (code, signal) => {
       const detail = signal === null ? `code ${String(code)}` : `signal ${signal}`;
@@ -109,6 +113,12 @@ export class JsonRpcClient {
     this.writeMessage({ id, result });
   }
 
+  /** Resolves only when Node's Writable callback confirms the bytes were accepted. */
+  respondAsync(id: RequestId, result: unknown, timeoutMs = 10_000): Promise<void> {
+    this.assertOpen();
+    return this.writeMessageAsync({ id, result }, timeoutMs);
+  }
+
   onNotification(listener: (notification: JsonRpcInboundMethod) => void): () => void {
     this.notificationListeners.add(listener);
     return () => this.notificationListeners.delete(listener);
@@ -116,6 +126,36 @@ export class JsonRpcClient {
 
   private writeMessage(message: object): void {
     this.process.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  private writeMessageAsync(message: object, timeoutMs: number): Promise<void> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.reject(new Error("Invalid JSON-RPC write timeout"));
+    const payload = `${JSON.stringify(message)}\n`;
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      let fail: (error: Error) => void;
+      const settle = (error?: Error | null) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        this.pendingWrites.delete(fail);
+        if (error !== undefined && error !== null) reject(error);
+        else resolve();
+      };
+      fail = (error: Error) => settle(error);
+      this.pendingWrites.add(fail);
+      timer = setTimeout(() => {
+        const error = Object.assign(new Error(`Codex App Server response write timed out after ${timeoutMs} ms`), { code: "ETIMEDOUT" });
+        settle(error);
+      }, timeoutMs);
+      timer.unref();
+      try {
+        this.process.stdin.write(payload, (error) => settle(error));
+      } catch (error) {
+        settle(asError(error));
+      }
+    });
   }
 
   private assertOpen(): void {
@@ -248,6 +288,8 @@ export class JsonRpcClient {
       return;
     }
     this.terminalError = error;
+    for (const fail of this.pendingWrites) fail(error);
+    this.pendingWrites.clear();
     for (const pending of this.pending.values()) {
       pending.reject(error);
     }

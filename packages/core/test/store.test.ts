@@ -51,13 +51,16 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(9);
+    expect(raw.pragma("user_version", { simple: true })).toBe(10);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_rename_operations'").get(),
     ).toEqual({ name: "chat_rename_operations" });
+    expect(
+      raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'project_mode_challenges'").get(),
+    ).toEqual({ name: "project_mode_challenges" });
     raw.close();
   });
 
@@ -586,6 +589,20 @@ describe("SyncStore", () => {
     store.saveApprovalRule({ projectKey: "p-rule", fingerprint: "a".repeat(64), decision: "allow", createdAt: 10 });
     expect(store.findApprovalRule("p-rule", "a".repeat(64))).toEqual({ projectKey: "p-rule", fingerprint: "a".repeat(64), decision: "allow", createdAt: 10 });
     expect(store.findApprovalRule("p-rule", "b".repeat(64))).toBeNull();
+  });
+
+  it("atomically consumes only the latest unexpired full-access challenge across store connections", () => {
+    // Break caught: a peer downgrade being overwritten by a stale confirmation race.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-challenge-cas-"));
+    temporaryDirectories.push(directory);
+    const databasePath = join(directory, "sync.sqlite");
+    const first = openStore(databasePath);
+    const second = openStore(databasePath);
+    first.bindThreadChat({ threadId: "thr-challenge", chatId: "oc-challenge", projectKey: "p-challenge", cwd: "/repo" });
+    first.saveProjectPolicy({ projectKey: "p-challenge", accessMode: "workspace-write" });
+    first.createLatestProjectModeChallenge({ projectRef: "project:hash", challengeId: "challenge-1", nonce: "nonce-1", projectKey: "p-challenge", threadId: "thr-challenge", chatId: "oc-challenge", ownerOpenId: "ou-owner", baseMode: "workspace-write", expiresAt: 1_000 });
+    expect(second.consumeLatestChallengeAndCompareSetPolicy({ projectRef: "project:hash", challengeId: "challenge-1", nonce: "nonce-1", projectKey: "p-challenge", threadId: "thr-challenge", chatId: "oc-challenge", ownerOpenId: "ou-owner", baseMode: "workspace-write", targetMode: "full-access", now: 100 })).toBe(true);
+    expect(first.consumeLatestChallengeAndCompareSetPolicy({ projectRef: "project:hash", challengeId: "challenge-1", nonce: "nonce-1", projectKey: "p-challenge", threadId: "thr-challenge", chatId: "oc-challenge", ownerOpenId: "ou-owner", baseMode: "workspace-write", targetMode: "full-access", now: 100 })).toBe(false);
   });
 
   it("persists the trusted desktop cwd with the chat mapping", () => {

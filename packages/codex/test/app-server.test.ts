@@ -197,6 +197,16 @@ describe("CodexAppServer", () => {
     server.stop();
   });
 
+  it("exposes an awaited approval response write", async () => {
+    // Break caught: facade callers treating a queued stdin write as an approval response delivered to App Server.
+    const { server, fake } = await startFakeServer();
+
+    await expect(server.respondToApprovalAsync("approval-async", { decision: "acceptForSession" })).resolves.toBeUndefined();
+
+    expect(fake.sentMessages().at(-1)).toEqual({ id: "approval-async", result: { decision: "acceptForSession" } });
+    server.stop();
+  });
+
   it("forwards only the stable notification and approval surface", async () => {
     const { server, fake } = await startFakeServer();
     const notifications: unknown[] = [];
