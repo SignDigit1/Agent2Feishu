@@ -61,6 +61,8 @@ export interface ApprovalManagerOptions {
   ownerOpenId: string;
   codex: ApprovalCodexFacade;
   sendCard: ApprovalCardSender["sendApprovalCard"];
+  /** Opaque identity for one Codex App Server process/connection. */
+  approvalConnectionId?: string;
   now?: () => number;
   randomId?: () => string;
   approvalTtlMs?: number;
@@ -69,8 +71,10 @@ export interface ApprovalManagerOptions {
 export type ApprovalActionResult = { accepted: true } | { accepted: false; reason: "malformed" | "not_owner" | "unmapped_chat" | "mismatch" | "expired" | "unresolved" | "unsupported" };
 
 interface PendingApproval {
+  approvalConnectionId: string;
   requestId: RequestId;
   requestIdKey: string;
+  requestRef: string;
   nonce: string;
   ownerOpenId: string;
   chatId: string;
@@ -90,7 +94,7 @@ interface PendingApproval {
 interface ExactOperation {
   command: string[];
   /** Only held in short-lived memory; persistence receives its SHA-256 digest. */
-  cwd: string | null;
+  cwd: string;
 }
 
 type ResponseFinalization =
@@ -142,6 +146,10 @@ function requestIdKey(value: RequestId): string {
   return `${typeof value}:${value}`;
 }
 
+function approvalRequestRef(approvalConnectionId: string, typedRequestId: string): string {
+  return `approval:${createHash("sha256").update(JSON.stringify([approvalConnectionId, typedRequestId])).digest("hex")}`;
+}
+
 function projectRef(projectKey: string): string {
   return `project:${createHash("sha256").update(projectKey).digest("hex")}`;
 }
@@ -157,25 +165,37 @@ function tokenFingerprint(value: string): string {
   return `literal:${value}`;
 }
 
-function normalizedCwdFingerprint(cwd: string | null): string {
-  // Do not resolve relative paths against the bridge process.  The App Server
-  // supplied cwd is the only operation context that is safe to canonicalize.
-  const normalized = cwd === null ? "<unknown-cwd>" : (() => {
-    const portable = cwd.replace(/\\/gu, "/");
-    return /^[A-Za-z]:\//u.test(portable)
-      ? win32.normalize(portable).replace(/\\/gu, "/").toLowerCase()
-      : posix.normalize(portable);
-  })();
-  return createHash("sha256").update(normalized).digest("hex");
+function canonicalAbsoluteCwd(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.includes("\0")) return null;
+  if (process.platform === "win32") {
+    // A rooted path such as `\repo` still depends on the process drive. Only
+    // fully qualified drive or UNC paths are stable enough for an exact rule.
+    const driveAbsolute = /^[A-Za-z]:[\\/]/u.test(value);
+    const uncAbsolute = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+(?:[\\/]|$)/u.test(value);
+    if ((!driveAbsolute && !uncAbsolute) || !win32.isAbsolute(value)) return null;
+    // Preserve case: Windows can enable per-directory case sensitivity, and
+    // treating distinct spellings as identical would widen an exact rule.
+    return win32.normalize(value).replace(/\\/gu, "/");
+  }
+  if (!posix.isAbsolute(value)) return null;
+  return posix.normalize(value);
+}
+
+function normalizedCwdFingerprint(cwd: string): string {
+  // Never resolve relative paths against the bridge process or synthesize an
+  // identity for unknown cwd. Exact rules require an explicit canonical root.
+  const canonical = canonicalAbsoluteCwd(cwd);
+  if (canonical === null) throw new TypeError("Exact approval rules require an absolute cwd");
+  return createHash("sha256").update(canonical).digest("hex");
 }
 
 /** Exact, scope-bound fallback-rule key; never use it as an App Server decision. */
-export function normalizedOperationFingerprint(input: { projectKey: string; scope: "project" | "session"; cwd: string | null; command: readonly string[]; method?: string }): string {
+export function normalizedOperationFingerprint(input: { projectKey: string; scope: "project" | "session"; cwd: string; command: readonly string[]; method?: string }): string {
   const canonical = JSON.stringify({ project: projectRef(input.projectKey), scope: input.scope, method: input.method ?? "command", cwd: `cwd:${normalizedCwdFingerprint(input.cwd)}`, command: input.command.map(tokenFingerprint) });
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-export function matchesOperationFingerprint(stored: string, input: { projectKey: string; scope: "project" | "session"; cwd: string | null; command: readonly string[]; method?: string }): boolean {
+export function matchesOperationFingerprint(stored: string, input: { projectKey: string; scope: "project" | "session"; cwd: string; command: readonly string[]; method?: string }): boolean {
   return stored === normalizedOperationFingerprint(input);
 }
 
@@ -271,11 +291,19 @@ function grantedPermissions(requested: Record<string, unknown> | null): Record<s
   return requested === null ? {} : Object.fromEntries(Object.entries(requested).filter(([, value]) => value !== null));
 }
 
-function operationFor(method: string, params: Record<string, unknown>): ExactOperation | null {
-  const cwd = nonEmptyString(params.cwd);
-  if (method === "item/commandExecution/requestApproval" && typeof params.command === "string" && params.command.length > 0) return { command: [params.command], cwd };
-  if (method === "execCommandApproval" && Array.isArray(params.command) && params.command.every((entry) => typeof entry === "string")) return { command: [...params.command] as string[], cwd };
-  return null;
+function operationFor(method: string, params: Record<string, unknown>, mappedCwd: string | null): ExactOperation | null {
+  const command = method === "item/commandExecution/requestApproval" && typeof params.command === "string" && params.command.length > 0
+    ? [params.command]
+    : method === "execCommandApproval" && Array.isArray(params.command) && params.command.every((entry) => typeof entry === "string")
+      ? [...params.command] as string[]
+      : null;
+  if (command === null) return null;
+  // Optional/null generated cwd may use the exact active mapping persisted for
+  // this request thread. A present but invalid cwd is untrusted and must not be
+  // silently replaced by the mapping.
+  const candidate = params.cwd === undefined || params.cwd === null ? mappedCwd : params.cwd;
+  const cwd = canonicalAbsoluteCwd(candidate);
+  return cwd === null ? null : { command, cwd };
 }
 
 function exactRuleFingerprint(pending: PendingApproval): string | null {
@@ -296,6 +324,7 @@ export class ApprovalManager {
   readonly #ownerOpenId: string;
   readonly #codex: ApprovalCodexFacade;
   readonly #sendCard: ApprovalCardSender["sendApprovalCard"];
+  readonly #approvalConnectionId: string;
   readonly #now: () => number;
   readonly #randomId: () => string;
   readonly #approvalTtlMs: number;
@@ -308,6 +337,8 @@ export class ApprovalManager {
     this.#ownerOpenId = options.ownerOpenId;
     this.#codex = options.codex;
     this.#sendCard = options.sendCard;
+    this.#approvalConnectionId = options.approvalConnectionId ?? randomUUID();
+    if (this.#approvalConnectionId.length === 0) throw new TypeError("approvalConnectionId must be non-empty");
     this.#now = options.now ?? Date.now;
     this.#randomId = options.randomId ?? randomUUID;
     this.#approvalTtlMs = options.approvalTtlMs ?? 60_000;
@@ -319,7 +350,7 @@ export class ApprovalManager {
     if (notification.method === "serverRequest/resolved") {
       const rawRequestId = notification.params.requestId;
       if (typeof rawRequestId === "string" || typeof rawRequestId === "number") {
-        const pending = this.#pending.get(requestIdKey(rawRequestId));
+        const pending = this.#pending.get(approvalRequestRef(this.#approvalConnectionId, requestIdKey(rawRequestId)));
         if (pending?.state === "pending") pending.state = "resolved";
       }
       return;
@@ -334,23 +365,25 @@ export class ApprovalManager {
     const bound = this.#mappingForThread(threadId);
     if (bound === null) return;
     const key = requestIdKey(notification.id);
-    if (this.#pending.has(key)) return;
+    const requestRef = approvalRequestRef(this.#approvalConnectionId, key);
+    if (this.#pending.has(requestRef)) return;
     // A restart converts durable incomplete writes to needs_confirmation. A
     // repeated App Server notification with the same id must never revive it
     // into an authorization path or emit a second response.
-    if (kind !== "permissions" && this.#store.findOutboundIntent(`feishu-approval:${key}`) !== null) return;
+    if (kind !== "permissions" && this.#store.findOutboundIntent(`feishu-approval:${this.#approvalConnectionId}:${key}`) !== null) return;
     const expiresAt = this.#now() + this.#approvalTtlMs;
     const proposedExecpolicyAmendment = params.proposedExecpolicyAmendment ?? null;
-    const operation = operationFor(notification.method, params);
+    const operation = operationFor(notification.method, params, bound.cwd);
     const pending: PendingApproval = {
-      requestId: notification.id, requestIdKey: key, nonce: this.#randomId(), ownerOpenId: this.#ownerOpenId,
+      approvalConnectionId: this.#approvalConnectionId, requestId: notification.id, requestIdKey: key, requestRef,
+      nonce: this.#randomId(), ownerOpenId: this.#ownerOpenId,
       chatId: bound.chatId, projectKey: bound.projectKey, threadId, turnId, kind, method: notification.method,
       availableDecisions: availableDecisions(params, notification.method, kind, proposedExecpolicyAmendment), proposedExecpolicyAmendment,
       requestedPermissions: kind === "permissions" && isRecord(params.permissions) ? params.permissions : null,
       operation,
       expiresAt, state: "pending",
     };
-    this.#pending.set(key, pending);
+    this.#pending.set(requestRef, pending);
     this.#persistPending(pending);
     if (pending.kind === "command" && pending.operation !== null && pending.proposedExecpolicyAmendment == null) {
       const fingerprint = exactRuleFingerprint(pending);
@@ -367,7 +400,7 @@ export class ApprovalManager {
     try {
       await this.#sendApprovalCard(pending, params);
     } catch (error) {
-      this.#pending.delete(key);
+      this.#pending.delete(requestRef);
       throw error;
     }
   }
@@ -431,14 +464,31 @@ export class ApprovalManager {
   }
 
   close(): void {
+    const failures: unknown[] = [];
+    try {
+      for (const intent of this.#store.findPendingOutboundIntents("feishu-approval")) {
+        if (!intent.idempotencyKey.startsWith(this.#intentPrefix())) continue;
+        try {
+          this.#store.markOutboundIntentNeedsConfirmation(intent.idempotencyKey);
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+    } catch (error) {
+      failures.push(error);
+    }
     for (const pending of this.#pending.values()) {
       if (pending.state === "pending") {
         pending.state = "expired";
-        if (pending.kind !== "permissions") this.#store.markOutboundIntentNeedsConfirmation(this.#intentKey(pending));
-        this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey } });
+        try {
+          this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey } });
+        } catch (error) {
+          failures.push(error);
+        }
       }
     }
     for (const challenge of this.#challenges.values()) if (challenge.state === "pending") challenge.state = "expired";
+    if (failures.length > 0) throw new AggregateError(failures, "Approval manager close failed");
   }
 
   /** Sends the mobile project-mode picker for a currently active mapped thread. */
@@ -452,9 +502,11 @@ export class ApprovalManager {
     return { accepted: true };
   }
 
-  #mappingForThread(threadId: string): { chatId: string; projectKey: string } | null {
+  #mappingForThread(threadId: string): { chatId: string; projectKey: string; cwd: string | null } | null {
     const mapping = this.#store.findThreadChatMapping(threadId);
-    return mapping?.state === "active" ? { chatId: mapping.chatId, projectKey: mapping.projectKey } : null;
+    return mapping?.state === "active" && mapping.threadId === threadId
+      ? { chatId: mapping.chatId, projectKey: mapping.projectKey, cwd: mapping.cwd ?? null }
+      : null;
   }
 
   async #respond(requestId: RequestId, response: ApprovalResponse): Promise<void> {
@@ -514,16 +566,20 @@ export class ApprovalManager {
   async #sendApprovalCard(pending: PendingApproval, params: Record<string, unknown>): Promise<void> {
     await this.#sendCard({
       chatId: pending.chatId,
-      idempotencyKey: `approval:${pending.requestIdKey}:${pending.nonce}`,
-      card: renderApprovalCard({ requestId: pending.requestIdKey, nonce: pending.nonce, threadId: pending.threadId, turnId: pending.turnId, kind: pending.kind,
+      idempotencyKey: `approval:${pending.requestRef}:${pending.nonce}`,
+      card: renderApprovalCard({ requestId: pending.requestRef, nonce: pending.nonce, threadId: pending.threadId, turnId: pending.turnId, kind: pending.kind,
         availableDecisions: pending.availableDecisions, proposedExecpolicyAmendment: pending.proposedExecpolicyAmendment,
         canPersistExactRule: pending.operation !== null && pending.proposedExecpolicyAmendment == null,
         expiresAt: pending.expiresAt, summary: summaryFor(pending.kind, params) }),
     });
   }
 
-  #intentKey(pending: Pick<PendingApproval, "requestIdKey">): string {
-    return `feishu-approval:${pending.requestIdKey}`;
+  #intentKey(pending: Pick<PendingApproval, "approvalConnectionId" | "requestIdKey">): string {
+    return `feishu-approval:${pending.approvalConnectionId}:${pending.requestIdKey}`;
+  }
+
+  #intentPrefix(): string {
+    return `feishu-approval:${this.#approvalConnectionId}:`;
   }
 
   #persistPending(pending: PendingApproval): void {

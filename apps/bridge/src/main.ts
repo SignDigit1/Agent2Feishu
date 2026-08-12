@@ -1,4 +1,5 @@
 import { mkdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 
 import { CodexAppServer } from "@codex-feishu/codex/app-server";
 import { probeCompatibility } from "@codex-feishu/codex/compatibility";
@@ -72,6 +73,7 @@ export interface ProductionBridgeOptions {
   paths?: BridgeRuntimePaths;
   createClient?(credentials: { appId: string; appSecret: string }): Pick<Client, "im" | "cardkit">;
   startAppServer?(): Promise<CodexAppServer>;
+  createApprovalConnectionId?(): string;
   probeCompatibility?(appServer: CodexAppServer): Promise<{ mode: "full" | "outbound-only" }>;
   warn?(message: string): void;
   createChannel?(input: ConstructorParameters<typeof FeishuChannelAdapter>[0]): Pick<FeishuChannelAdapter, "connect" | "close">;
@@ -118,6 +120,8 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   };
   try {
     appServer = await (options.startAppServer ?? (() => CodexAppServer.start()))();
+    // JSON-RPC request ids are only unique within this App Server connection.
+    const approvalConnectionId = (options.createApprovalConnectionId ?? randomUUID)();
     const compatibility = await (options.probeCompatibility ?? ((server) => probeCompatibility({ appServer: server })))(appServer);
     const reader: DesktopThreadReader | null =
       compatibility.mode === "full"
@@ -167,6 +171,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       ownerOpenId: options.ownerOpenId,
       codex: appServer,
       sendCard: sendApprovalCard,
+      approvalConnectionId,
     });
     unsubscribe = appServer.onNotification((notification) => {
       if (!acceptingNotifications) return;

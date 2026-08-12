@@ -76,6 +76,80 @@ describe("startProductionBridge", () => {
     await bridge.close();
   });
 
+  it("creates a fresh approval generation for each App Server start with the same request id", async () => {
+    // Break caught: production composition reusing process-local JSON-RPC ids
+    // across App Server restarts, suppressing the new card or letting the old
+    // card answer the new connection.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-production-approval-generation-"));
+    directories.push(root);
+    const databasePath = path.join(root, "sync.sqlite");
+    const seed = SyncStore.open(databasePath);
+    seed.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    seed.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });
+    seed.close();
+
+    const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-generation" } }));
+    const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-generation" } }));
+    const notificationHandlers: Array<(notification: unknown) => void> = [];
+    const responseWriters = [vi.fn(), vi.fn()];
+    let serverIndex = 0;
+    const startAppServer = vi.fn(async () => {
+      const index = serverIndex++;
+      return {
+        stop: vi.fn(),
+        onNotification: vi.fn((handler: (notification: unknown) => void) => { notificationHandlers[index] = handler; return vi.fn(); }),
+        respondToApproval: responseWriters[index],
+      } as never;
+    });
+    let currentCardAction: ((action: { operatorOpenId: string; chatId: string; action: unknown }) => Promise<void>) | undefined;
+    const createChannel = ((input: { handlers: { cardAction(action: { operatorOpenId: string; chatId: string; action: unknown }): Promise<void> } }) => {
+      currentCardAction = input.handlers.cardAction;
+      return { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
+    }) as never;
+    const generations = ["production-generation-old", "production-generation-new"];
+    const createApprovalConnectionId = vi.fn(() => generations.shift() ?? "unexpected-generation");
+    const common = {
+      installationNonce: "0123456789abcdef0123456789abcdef", ownerOpenId: "ou-owner", botOpenId: "ou-bot",
+      credentials: { appId: "app-id", appSecret: "app-secret" },
+      paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
+      startAppServer, createApprovalConnectionId, probeCompatibility: async () => ({ mode: "outbound-only" as const }),
+      createClient: (() => ({ im: { v1: { message: { create: messageCreate, reply: vi.fn() } } }, cardkit: { v1: { card: { create: cardCreate, update: vi.fn(), settings: vi.fn() }, cardElement: { content: vi.fn() } } } })) as never,
+      createChannel,
+      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: {}, close: async () => { await input.onClose?.(); } })) as never,
+    };
+    const notification = { id: "reused-id", method: "item/fileChange/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
+    } };
+
+    const first = await startProductionBridge(common);
+    notificationHandlers[0]?.(notification);
+    await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledOnce());
+    const firstCard = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: Record<string, unknown> }> }> } };
+    const staleAction = firstCard.body.elements.flatMap((element) => element.actions ?? []).find((button) => button.value.decision === "allow-once")?.value;
+    expect(JSON.stringify(staleAction)).not.toContain("production-generation-old");
+    await first.close();
+
+    const second = await startProductionBridge(common);
+    const secondCardAction = currentCardAction;
+    notificationHandlers[1]?.(notification);
+    await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledTimes(2));
+    const newCard = JSON.parse(cardCreate.mock.calls[1]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: Record<string, unknown> }> }> } };
+    const currentAction = newCard.body.elements.flatMap((element) => element.actions ?? []).find((button) => button.value.decision === "allow-once")?.value;
+    expect(JSON.stringify(currentAction)).not.toContain("production-generation-new");
+    await secondCardAction?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action: staleAction });
+    expect(responseWriters[1]).not.toHaveBeenCalled();
+    await secondCardAction?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action: currentAction });
+    expect(responseWriters[1]).toHaveBeenCalledWith("reused-id", { decision: "accept" });
+    expect(responseWriters[0]).not.toHaveBeenCalled();
+    expect(createApprovalConnectionId).toHaveBeenCalledTimes(2);
+    await second.close();
+
+    const inspect = SyncStore.open(databasePath);
+    expect(inspect.findOutboundIntent("feishu-approval:production-generation-old:string:reused-id")?.state).toBe("needs_confirmation");
+    expect(inspect.findOutboundIntent("feishu-approval:production-generation-new:string:reused-id")?.state).toBe("completed");
+    inspect.close();
+  });
+
   it("gates new notifications and drains admitted append and finish handlers before App Server and Store", async () => {
     // Break caught: fire-and-forget App Server notifications outliving the
     // production resources used by ReplyStream append/finish.

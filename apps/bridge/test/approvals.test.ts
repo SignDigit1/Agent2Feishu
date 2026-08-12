@@ -45,6 +45,14 @@ describe("fallback approval-rule fingerprints", () => {
     expect(original).not.toContain("top-secret");
     expect(original).not.toContain("/Users/alice");
   });
+
+  it.runIf(process.platform !== "win32")("preserves POSIX case when canonicalizing a double-slash cwd", () => {
+    // Break caught: a POSIX path being interpreted as a case-insensitive
+    // Windows UNC path and colliding with a different effective directory.
+    const upper = normalizedOperationFingerprint({ projectKey: "project-1", scope: "project", cwd: "//CaseSensitive/Repo", command: ["pnpm test"] });
+    const lower = normalizedOperationFingerprint({ projectKey: "project-1", scope: "project", cwd: "//casesensitive/repo", command: ["pnpm test"] });
+    expect(upper).not.toBe(lower);
+  });
 });
 
 describe("ApprovalManager", () => {
@@ -138,21 +146,108 @@ describe("ApprovalManager", () => {
     expect(respondToApproval).toHaveBeenNthCalledWith(2, "7", { decision: "accept" });
   });
 
+  it("namespaces equal request IDs by App Server connection and rejects a stale prior-generation card", async () => {
+    // Break caught: JSON-RPC request ids restarting at the same value causing
+    // an old durable fence to suppress the new card, or an old card to resolve
+    // the new connection's server request. Reusing the nonce makes generation
+    // binding—not random chance—the boundary under test.
+    const value = store();
+    const sendCard = vi.fn(async () => undefined);
+    const firstRespond = vi.fn();
+    const notification = { id: "connection-local-id", method: "item/fileChange/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
+    } };
+    const first = new ApprovalManager({
+      store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: firstRespond }, sendCard,
+      approvalConnectionId: "generation-old", randomId: () => "shared-nonce", now: () => 100,
+    });
+    await first.onNotification(notification);
+    await first.onNotification(notification);
+    expect(sendCard).toHaveBeenCalledOnce();
+    const staleAction = sendCard.mock.calls[0]?.[0].card.body.elements
+      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .find((button) => button.value.decision === "allow-once")?.value;
+    expect(JSON.stringify(staleAction)).not.toContain("generation-old");
+
+    const secondRespond = vi.fn();
+    const second = new ApprovalManager({
+      store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: secondRespond }, sendCard,
+      approvalConnectionId: "generation-new", randomId: () => "shared-nonce", now: () => 101,
+    });
+    await second.onNotification(notification);
+    expect(sendCard).toHaveBeenCalledTimes(2);
+    const currentAction = sendCard.mock.calls[1]?.[0].card.body.elements
+      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .find((button) => button.value.decision === "allow-once")?.value;
+    expect(JSON.stringify(currentAction)).not.toContain("generation-new");
+
+    await expect(second.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: staleAction })).resolves.toEqual({ accepted: false, reason: "mismatch" });
+    expect(secondRespond).not.toHaveBeenCalled();
+    await expect(second.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: currentAction })).resolves.toEqual({ accepted: true });
+    expect(secondRespond).toHaveBeenCalledWith("connection-local-id", { decision: "accept" });
+    expect(firstRespond).not.toHaveBeenCalled();
+    expect(value.findOutboundIntent("feishu-approval:generation-old:string:connection-local-id")?.state).toBe("needs_confirmation");
+    expect(value.findOutboundIntent("feishu-approval:generation-new:string:connection-local-id")?.state).toBe("completed");
+  });
+
+  it("marks a response-written bookkeeping remainder needs-confirmation on connection close", async () => {
+    // Break caught: a successful App Server response whose durable completion
+    // failed remaining pending after the owning connection closes.
+    const value = store();
+    const complete = vi.spyOn(value, "completeOutboundIntent").mockImplementation(() => { throw new Error("disk full after response"); });
+    const respondToApprovalAsync = vi.fn(async () => undefined);
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({
+      store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard,
+      approvalConnectionId: "close-repair-generation", now: () => 100,
+    });
+    await manager.onNotification({ id: "close-repair", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1 } });
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements
+      .flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? [])
+      .find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
+    expect(value.findOutboundIntent("feishu-approval:close-repair-generation:string:close-repair")?.state).toBe("pending");
+    complete.mockRestore();
+
+    manager.close();
+
+    expect(value.findOutboundIntent("feishu-approval:close-repair-generation:string:close-repair")?.state).toBe("needs_confirmation");
+  });
+
+  it("marks a card-send remainder needs-confirmation on connection close", async () => {
+    // Break caught: deleting failed card state from memory while leaving its
+    // old-generation durable intent pending across a clean shutdown.
+    const value = store();
+    const manager = new ApprovalManager({
+      store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
+      sendCard: vi.fn(async () => { throw new Error("card unavailable"); }),
+      approvalConnectionId: "close-card-generation", now: () => 100,
+    });
+    await expect(manager.onNotification({ id: "close-card", method: "item/fileChange/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
+    } })).rejects.toThrow("card unavailable");
+    expect(value.findOutboundIntent("feishu-approval:close-card-generation:string:close-card")?.state).toBe("pending");
+
+    manager.close();
+
+    expect(value.findOutboundIntent("feishu-approval:close-card-generation:string:close-card")?.state).toBe("needs_confirmation");
+  });
+
   it("never reopens an approval after a successful async response write when bookkeeping fails", async () => {
     // Break caught: an audit/intent failure causing a second App Server response after bytes were already written.
     const value = store();
     const complete = vi.spyOn(value, "completeOutboundIntent").mockImplementation(() => { throw new Error("disk full after response"); });
     const respondToApprovalAsync = vi.fn(async () => undefined);
     const sendCard = vi.fn(async () => undefined);
-    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, now: () => 100 });
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, approvalConnectionId: "bookkeeping-generation", now: () => 100 });
     await manager.onNotification({ id: "bookkeeping", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1 } });
     const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: false, reason: "unresolved" });
     expect(respondToApprovalAsync).toHaveBeenCalledOnce();
     complete.mockRestore();
-    new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync: vi.fn(async () => undefined) }, sendCard: vi.fn(async () => undefined), now: () => 101 });
-    expect(value.findOutboundIntent("feishu-approval:string:bookkeeping")?.state).toBe("needs_confirmation");
+    new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync: vi.fn(async () => undefined) }, sendCard: vi.fn(async () => undefined), approvalConnectionId: "bookkeeping-generation", now: () => 101 });
+    expect(value.findOutboundIntent("feishu-approval:bookkeeping-generation:string:bookkeeping")?.state).toBe("needs_confirmation");
   });
 
   it("keeps a successful response terminal when only audit persistence fails", async () => {
@@ -310,6 +405,112 @@ describe("ApprovalManager", () => {
     expect(sendCard).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    {
+      label: "generated v2",
+      notification: (id: string, threadId: string, turnId: string) => ({
+        id,
+        method: "item/commandExecution/requestApproval",
+        params: { threadId, turnId, itemId: id, startedAtMs: 1, command: "pnpm test relative.ts", proposedExecpolicyAmendment: null },
+      }),
+    },
+    {
+      label: "generated v2 with null cwd",
+      notification: (id: string, threadId: string, turnId: string) => ({
+        id,
+        method: "item/commandExecution/requestApproval",
+        params: { threadId, turnId, itemId: id, startedAtMs: 1, command: "pnpm test relative.ts", cwd: null, proposedExecpolicyAmendment: null },
+      }),
+    },
+    {
+      label: "legacy",
+      notification: (id: string, threadId: string, turnId: string) => ({
+        id,
+        method: "execCommandApproval",
+        params: { conversationId: threadId, callId: turnId, approvalId: null, command: ["pnpm", "test", "relative.ts"], reason: null, parsedCmd: [] },
+      }),
+    },
+  ])("uses the exact active mapping cwd for a $label request that omits cwd", async ({ notification }) => {
+    // Break caught: cwd-less requests sharing a fixed unknown-cwd fingerprint
+    // across two active mappings whose relative commands resolve differently.
+    const value = store();
+    value.bindThreadChat({ threadId: "thr-2", chatId: "oc-2", projectKey: "project-1", cwd: "/other" });
+    const respondToApproval = vi.fn();
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
+
+    await manager.onNotification(notification("mapping-cwd-save", "thr-1", "turn-1"));
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements
+      .flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? [])
+      .find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: true });
+
+    await manager.onNotification(notification("mapping-cwd-same", "thr-1", "turn-2"));
+    expect(respondToApproval).toHaveBeenCalledTimes(2);
+    expect(sendCard).toHaveBeenCalledOnce();
+
+    await manager.onNotification(notification("mapping-cwd-other", "thr-2", "turn-3"));
+    expect(respondToApproval).toHaveBeenCalledTimes(2);
+    expect(sendCard).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps local exact approval unavailable without a trusted cwd but preserves a safe protocol amendment", async () => {
+    // Break caught: an unknown cwd rendering/saving a local permanent rule or
+    // matching that rule later through one shared unknown-cwd hash.
+    const value = SyncStore.open(":memory:");
+    stores.push(value);
+    value.bindThreadChat({ threadId: "thr-no-cwd", chatId: "oc-no-cwd", projectKey: "project-no-cwd" });
+    value.saveProjectPolicy({ projectKey: "project-no-cwd", accessMode: "workspace-write" });
+    const respondToApproval = vi.fn();
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
+    const request = (id: string, proposedExecpolicyAmendment: unknown = null) => ({
+      id,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr-no-cwd", turnId: `turn-${id}`, itemId: id, startedAtMs: 1, command: "pnpm test relative.ts", proposedExecpolicyAmendment },
+    });
+
+    await manager.onNotification(request("unknown-one"));
+    const firstButtons = sendCard.mock.calls[0]?.[0].card.body.elements
+      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? []);
+    expect(firstButtons.map((button) => button.value.decision)).not.toContain("always-allow-exact");
+    const forgedExact = { ...firstButtons.find((button) => button.value.decision === "allow-once")?.value, decision: "always-allow-exact" };
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-no-cwd", action: forgedExact })).resolves.toEqual({ accepted: false, reason: "unsupported" });
+    expect(respondToApproval).not.toHaveBeenCalled();
+
+    await manager.onNotification(request("unknown-two"));
+    expect(sendCard).toHaveBeenCalledTimes(2);
+    expect(respondToApproval).not.toHaveBeenCalled();
+
+    await manager.onNotification(request("protocol-rule", ["pnpm", "test"]));
+    const protocolAction = sendCard.mock.calls[2]?.[0].card.body.elements
+      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .find((button) => button.value.decision === "always-allow")?.value;
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-no-cwd", action: protocolAction })).resolves.toEqual({ accepted: true });
+    expect(respondToApproval).toHaveBeenCalledWith("protocol-rule", {
+      decision: { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["pnpm", "test"] } },
+    });
+  });
+
+  it.each(process.platform === "win32"
+    ? ["", "relative/repo", "C:relative\\repo", "\\root-relative"]
+    : ["", "relative/repo", "C:/repo", "\\tmp\\repo"]
+  )("does not replace an explicit untrusted cwd %j with the mapped cwd", async (cwd) => {
+    // Break caught: empty or relative request cwd silently falling back to a
+    // mapped directory and enabling a local exact rule for untrusted context.
+    const value = store();
+    const sendCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() }, sendCard, now: () => 100 });
+    await manager.onNotification({ id: `untrusted-${cwd}`, method: "item/commandExecution/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
+      command: "pnpm test relative.ts", cwd, proposedExecpolicyAmendment: null,
+    } });
+    const decisions = sendCard.mock.calls[0]?.[0].card.body.elements
+      .flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? [])
+      .map((button) => button.value.decision);
+    expect(decisions).not.toContain("always-allow-exact");
+  });
+
   it("keeps an auto exact-rule request interactive after a deterministic write failure", async () => {
     // Break caught: an exact-rule auto response failing before write and leaving no card for a safe retry.
     const value = store();
@@ -335,7 +536,7 @@ describe("ApprovalManager", () => {
     const value = store();
     const respondToApprovalAsync = vi.fn(async () => undefined);
     const sendCard = vi.fn(async () => undefined);
-    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, now: () => 100 });
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, approvalConnectionId: "repair-generation", now: () => 100 });
     const notification = (id: string) => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null } });
     await manager.onNotification(notification("repair-rule"));
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
@@ -346,10 +547,10 @@ describe("ApprovalManager", () => {
     await manager.onNotification(auto);
     expect(respondToApprovalAsync).toHaveBeenCalledTimes(2);
     complete.mockRestore();
-    const restarted = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, now: () => 101 });
+    const restarted = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, approvalConnectionId: "repair-generation", now: () => 101 });
     await restarted.onNotification(auto);
     expect(respondToApprovalAsync).toHaveBeenCalledTimes(2);
-    expect(value.findOutboundIntent("feishu-approval:string:repair-auto")?.state).toBe("needs_confirmation");
+    expect(value.findOutboundIntent("feishu-approval:repair-generation:string:repair-auto")?.state).toBe("needs_confirmation");
   });
 
   it("requires a matching 60-second challenge before escalating a project to full access but lowers immediately", async () => {
