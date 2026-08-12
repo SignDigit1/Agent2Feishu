@@ -8,6 +8,8 @@ export interface JsonlProcess {
   };
   readonly stdout: {
     on(event: "data", listener: (chunk: string | Uint8Array) => void): unknown;
+    on(event: "end" | "close", listener: () => void): unknown;
+    on(event: "error", listener: (error: Error) => void): unknown;
   };
   readonly stderr?: {
     resume?(): unknown;
@@ -66,6 +68,9 @@ export class JsonRpcClient {
 
   constructor(private readonly process: JsonlProcess) {
     process.stdout.on("data", (chunk) => this.receiveChunk(chunk));
+    process.stdout.on("error", (error) => this.close(error));
+    process.stdout.on("end", () => this.closeStdout("ended"));
+    process.stdout.on("close", () => this.closeStdout("closed"));
     process.on("error", (error) => this.close(error));
     process.on("exit", (code, signal) => {
       const detail = signal === null ? `code ${String(code)}` : `signal ${signal}`;
@@ -178,6 +183,10 @@ export class JsonRpcClient {
     }
 
     if (typeof message.method === "string") {
+      if (hasOwn(message, "id") && !isRequestId(message.id)) {
+        this.close(new JsonRpcProtocolError("Codex App Server method call has an invalid id"));
+        return;
+      }
       const notification: JsonRpcInboundMethod = {
         method: message.method,
         ...(message.params === undefined ? {} : { params: message.params }),
@@ -190,6 +199,22 @@ export class JsonRpcClient {
     }
 
     if (!isRequestId(message.id)) {
+      this.close(new JsonRpcProtocolError("Codex App Server response has an invalid or missing id"));
+      return;
+    }
+
+    const hasResult = hasOwn(message, "result");
+    const hasError = hasOwn(message, "error");
+    let responseError: JsonRpcErrorBody | undefined;
+    if (hasError && isJsonRpcErrorBody(message.error)) {
+      responseError = message.error;
+    }
+    if (hasResult === hasError || (hasError && responseError === undefined)) {
+      this.close(
+        new JsonRpcProtocolError(
+          "Codex App Server response must contain exactly one valid result or error",
+        ),
+      );
       return;
     }
 
@@ -199,11 +224,23 @@ export class JsonRpcClient {
     }
     this.pending.delete(message.id);
 
-    if (isJsonRpcErrorBody(message.error)) {
-      pending.reject(new JsonRpcError(message.error));
+    if (responseError !== undefined) {
+      pending.reject(new JsonRpcError(responseError));
       return;
     }
     pending.resolve(message.result);
+  }
+
+  private closeStdout(state: "ended" | "closed"): void {
+    if (this.partialBytes > 0) {
+      this.close(
+        new JsonRpcProtocolError(
+          `Codex App Server stdout ${state} with an incomplete JSONL line`,
+        ),
+      );
+      return;
+    }
+    this.close(new Error(`Codex App Server stdout ${state}`));
   }
 
   private close(error: Error): void {
@@ -222,6 +259,10 @@ export class JsonRpcClient {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasOwn(value: object, key: PropertyKey): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
 }
 
 function isRequestId(value: unknown): value is RequestId {

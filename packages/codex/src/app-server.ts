@@ -19,18 +19,21 @@ import type { TurnStartParams } from "./generated/v2/TurnStartParams.js";
 import type { TurnStartResponse } from "./generated/v2/TurnStartResponse.js";
 import { JsonRpcClient, type JsonlProcess, type JsonRpcInboundMethod } from "./json-rpc-client.js";
 
-const STABLE_NOTIFICATION_METHODS = new Set([
+const STABLE_SERVER_NOTIFICATION_METHODS = new Set([
   "item/agentMessage/delta",
   "turn/completed",
   "thread/archived",
   "thread/unarchived",
   "thread/name/updated",
+  "serverRequest/resolved",
+]);
+
+const STABLE_APPROVAL_METHODS = new Set([
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
   "item/permissions/requestApproval",
   "applyPatchApproval",
   "execCommandApproval",
-  "serverRequest/resolved",
 ]);
 
 type StableServerNotificationMethod =
@@ -67,8 +70,11 @@ export type SpawnProcess = (
 
 export interface CodexAppServerStartOptions {
   command?: string;
+  initializeTimeoutMs?: number;
   spawnProcess?: SpawnProcess;
 }
+
+const DEFAULT_INITIALIZE_TIMEOUT_MS = 10_000;
 
 export class CodexAppServer {
   private stopped = false;
@@ -87,17 +93,22 @@ export class CodexAppServer {
     const client = new JsonRpcClient(process);
 
     try {
-      await client.request<InitializeResponse>("initialize", {
-        clientInfo: {
-          name: "codex-feishu-sync",
-          title: "Codex Feishu Sync",
-          version: "0.1.0",
-        },
-        capabilities: {
-          experimentalApi: false,
-          requestAttestation: false,
-        },
-      });
+      const initializeTimeoutMs = options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS;
+      await withDeadline(
+        client.request<InitializeResponse>("initialize", {
+          clientInfo: {
+            name: "codex-feishu-sync",
+            title: "Codex Feishu Sync",
+            version: "0.1.0",
+          },
+          capabilities: {
+            experimentalApi: false,
+            requestAttestation: false,
+          },
+        }),
+        initializeTimeoutMs,
+        `Codex App Server initialize timed out after ${initializeTimeoutMs} ms`,
+      );
       client.notify("initialized");
       return new CodexAppServer(client, process);
     } catch (error) {
@@ -151,5 +162,21 @@ const defaultSpawnProcess: SpawnProcess = (command, args, options) =>
   spawn(command, args, options) as JsonlProcess;
 
 function isStableNotification(notification: JsonRpcInboundMethod): notification is CodexNotification {
-  return STABLE_NOTIFICATION_METHODS.has(notification.method);
+  if (STABLE_APPROVAL_METHODS.has(notification.method)) {
+    return typeof notification.id === "string" || typeof notification.id === "number";
+  }
+  return STABLE_SERVER_NOTIFICATION_METHODS.has(notification.method) && notification.id === undefined;
+}
+
+function withDeadline<T>(operation: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    timer.unref();
+  });
+  return Promise.race([operation, timeout]).finally(() => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  });
 }

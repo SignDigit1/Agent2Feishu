@@ -66,6 +66,43 @@ describe("JsonRpcClient", () => {
     });
   });
 
+  it.each([
+    ["missing", { result: { ok: true } }],
+    ["invalid", { id: null, result: { ok: true } }],
+  ] as const)("terminalizes when a response has a %s request ID", async (_label, response) => {
+    const fake = new FakeJsonlProcess();
+    const client = new JsonRpcClient(fake);
+    const pending = client.request("thread/list", {});
+
+    fake.emitLine(response);
+    fake.exit(29, null);
+
+    const error = await pending.catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(JsonRpcProtocolError);
+    expect(error).toMatchObject({ message: "Codex App Server response has an invalid or missing id" });
+    await expect(client.request("thread/read", {})).rejects.toBe(error);
+  });
+
+  it.each([
+    ["missing outcome", { id: 1 }],
+    [
+      "both result and error",
+      { id: 1, result: null, error: { code: -32603, message: "Internal error" } },
+    ],
+    ["malformed error", { id: 1, error: { code: "-32603", message: 7 } }],
+  ] as const)("rejects a response with %s", async (_label, response) => {
+    const fake = new FakeJsonlProcess();
+    const client = new JsonRpcClient(fake);
+    const pending = client.request("initialize", {});
+
+    fake.emitLine(response);
+
+    const error = await pending.catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(JsonRpcProtocolError);
+    expect(error).toMatchObject({ message: "Codex App Server response must contain exactly one valid result or error" });
+    await expect(client.request("thread/list", {})).rejects.toBe(error);
+  });
+
   it("rejects every pending and future request after the process exits", async () => {
     const fake = new FakeJsonlProcess();
     const client = new JsonRpcClient(fake);
@@ -77,6 +114,50 @@ describe("JsonRpcClient", () => {
     await expect(first).rejects.toThrow("exited with code 17");
     await expect(second).rejects.toThrow("exited with code 17");
     await expect(client.request("three", {})).rejects.toThrow("exited with code 17");
+  });
+
+  it("rejects a partial final JSONL line as a protocol error on stdout EOF", async () => {
+    const fake = new FakeJsonlProcess();
+    const client = new JsonRpcClient(fake);
+    const pending = client.request("thread/read", { threadId: "thr-1", includeTurns: false });
+
+    fake.emitRaw('{"id":1,"result":');
+    fake.stdout.emit("end");
+    fake.exit(0, null);
+
+    const error = await pending.catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(JsonRpcProtocolError);
+    expect(error).toMatchObject({ message: "Codex App Server stdout ended with an incomplete JSONL line" });
+    await expect(client.request("thread/list", {})).rejects.toBe(error);
+  });
+
+  it.each([
+    ["end", "ended"],
+    ["close", "closed"],
+  ] as const)("terminalizes on stdout %s before process exit", async (event, word) => {
+    const fake = new FakeJsonlProcess();
+    const client = new JsonRpcClient(fake);
+    const pending = client.request("thread/list", {});
+
+    fake.stdout.emit(event);
+    fake.exit(19, null);
+
+    const error = await pending.catch((cause: unknown) => cause);
+    expect(error).toMatchObject({ message: `Codex App Server stdout ${word}` });
+    await expect(client.request("thread/read", {})).rejects.toBe(error);
+  });
+
+  it("terminalizes on stdout error and preserves the first terminal cause", async () => {
+    const fake = new FakeJsonlProcess();
+    const client = new JsonRpcClient(fake);
+    const pending = client.request("thread/list", {});
+    const streamError = new Error("stdout read failed");
+
+    fake.stdout.emit("error", streamError);
+    fake.exit(23, null);
+
+    await expect(pending).rejects.toBe(streamError);
+    await expect(client.request("thread/read", {})).rejects.toBe(streamError);
   });
 
   it("rejects pending work when a JSONL input line exceeds 8 MiB", async () => {

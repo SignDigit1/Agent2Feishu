@@ -16,6 +16,13 @@ export class FakeJsonlProcess extends EventEmitter {
   };
   killed = false;
 
+  constructor() {
+    super();
+    // Keep deliberately injected stream errors observable without making the
+    // test process itself treat a missing production listener as unhandled.
+    this.stdout.on("error", () => {});
+  }
+
   emitLine(message: unknown): void {
     this.stdout.write(`${JSON.stringify(message)}\n`);
   }

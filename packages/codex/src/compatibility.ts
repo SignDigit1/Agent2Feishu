@@ -8,6 +8,8 @@ import type { ThreadListResponse } from "./generated/v2/ThreadListResponse.js";
 import type { ThreadReadResponse } from "./generated/v2/ThreadReadResponse.js";
 
 const execFileAsync = promisify(execFile);
+const DEFAULT_VERSION_TIMEOUT_MS = 3_000;
+const DEFAULT_OPERATION_TIMEOUT_MS = 10_000;
 
 export interface CompatibilityReport {
   mode: "full" | "outbound-only";
@@ -27,20 +29,37 @@ export interface ProbeCompatibilityOptions {
   appServer?: CompatibilityAppServer;
   codexCommand?: string;
   codexVersion?: string;
+  initializeTimeoutMs?: number;
+  operationTimeoutMs?: number;
+  versionTimeoutMs?: number;
   onDesktopThreadRead?(thread: Thread): void;
-  startAppServer?(): Promise<CompatibilityAppServer>;
+  resolveCodexVersion?(command: string, timeoutMs: number): Promise<string>;
+  startAppServer?(options: { command: string; initializeTimeoutMs?: number }): Promise<CompatibilityAppServer>;
 }
 
 export async function probeCompatibility(
   options: ProbeCompatibilityOptions = {},
 ): Promise<CompatibilityReport> {
-  const codexVersion = (options.codexVersion ?? (await readCodexVersion(options.codexCommand))).trim();
+  const codexCommand = options.codexCommand ?? "codex";
+  const versionTimeoutMs = options.versionTimeoutMs ?? DEFAULT_VERSION_TIMEOUT_MS;
+  const operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
+  const codexVersion = (
+    options.codexVersion ??
+    (await resolveVersion(
+      options.resolveCodexVersion ?? readCodexVersion,
+      codexCommand,
+      versionTimeoutMs,
+    ))
+  ).trim();
   let appServer = options.appServer;
   let ownsAppServer = false;
 
   if (appServer === undefined) {
     try {
-      appServer = await (options.startAppServer ?? (() => CodexAppServer.start()))();
+      appServer = await (options.startAppServer ?? ((startOptions) => CodexAppServer.start(startOptions)))({
+        command: codexCommand,
+        initializeTimeoutMs: options.initializeTimeoutMs,
+      });
       ownsAppServer = true;
     } catch {
       return outboundOnlyReport(codexVersion, false, ["thread/list", "thread/read"]);
@@ -55,7 +74,11 @@ export async function probeCompatibility(
     };
     let listed: ThreadListResponse;
     try {
-      listed = await appServer.listThreads({ ...baseParams, archived: false });
+      listed = await withDeadline(
+        appServer.listThreads({ ...baseParams, archived: false }),
+        operationTimeoutMs,
+        "thread/list",
+      );
     } catch {
       return outboundOnlyReport(codexVersion, false, ["thread/list", "thread/read"]);
     }
@@ -64,7 +87,11 @@ export async function probeCompatibility(
     if (desktopThread === undefined) {
       try {
         desktopThread = findDesktopThread(
-          await appServer.listThreads({ ...baseParams, archived: true }),
+          await withDeadline(
+            appServer.listThreads({ ...baseParams, archived: true }),
+            operationTimeoutMs,
+            "thread/list",
+          ),
         );
       } catch {
         // A successful active list already proves thread/list compatibility.
@@ -76,7 +103,11 @@ export async function probeCompatibility(
     }
 
     try {
-      const response = await appServer.readThread(desktopThread.id, false);
+      const response = await withDeadline(
+        appServer.readThread(desktopThread.id, false),
+        operationTimeoutMs,
+        "thread/read",
+      );
       if (!isReadableDesktopThread(response.thread, desktopThread.id)) {
         return outboundOnlyReport(codexVersion, true, ["thread/read"]);
       }
@@ -99,13 +130,38 @@ export async function probeCompatibility(
   }
 }
 
-async function readCodexVersion(command = "codex"): Promise<string> {
+async function resolveVersion(
+  resolver: (command: string, timeoutMs: number) => Promise<string>,
+  command: string,
+  timeoutMs: number,
+): Promise<string> {
   try {
-    const { stdout } = await execFileAsync(command, ["--version"]);
+    return await withDeadline(resolver(command, timeoutMs), timeoutMs, "codex --version");
+  } catch {
+    return "unknown";
+  }
+}
+
+async function readCodexVersion(command: string, timeoutMs: number): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(command, ["--version"], { timeout: timeoutMs });
     return stdout.trim();
   } catch {
     return "unknown";
   }
+}
+
+function withDeadline<T>(operation: Promise<T>, timeoutMs: number, method: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${method} timed out after ${timeoutMs} ms`)), timeoutMs);
+    timer.unref();
+  });
+  return Promise.race([operation, timeout]).finally(() => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  });
 }
 
 function findDesktopThread(response: ThreadListResponse): Thread | undefined {

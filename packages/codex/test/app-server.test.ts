@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { CodexAppServer } from "../src/app-server.js";
 import { FakeJsonlProcess, makeThread } from "./fake-jsonl-process.js";
@@ -49,6 +49,60 @@ describe("CodexAppServer", () => {
 
     expect(fake.sentMessages()[1]).toEqual({ method: "initialized" });
     server.stop();
+  });
+
+  it("rejects malformed initialize responses and never sends initialized", async () => {
+    const fake = new FakeJsonlProcess();
+    const starting = CodexAppServer.start({ spawnProcess: () => fake });
+
+    fake.emitLine({ id: 1 });
+
+    await expect(starting).rejects.toThrow(
+      "Codex App Server response must contain exactly one valid result or error",
+    );
+    expect(fake.sentMessages()).toHaveLength(1);
+    expect(fake.killed).toBe(true);
+  });
+
+  it("kills the child and rejects when initialize exceeds its deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = new FakeJsonlProcess();
+      const starting = CodexAppServer.start({
+        initializeTimeoutMs: 50,
+        spawnProcess: () => fake,
+      });
+      const rejected = starting.catch((error: unknown) => error);
+
+      await vi.advanceTimersByTimeAsync(50);
+      fake.exit(0, null);
+
+      const error = await rejected;
+      expect(error).toMatchObject({ message: "Codex App Server initialize timed out after 50 ms" });
+      expect(fake.killed).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the initialize deadline after a successful handshake", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = new FakeJsonlProcess();
+      const starting = CodexAppServer.start({
+        initializeTimeoutMs: 50,
+        spawnProcess: () => fake,
+      });
+      fake.emitLine({ id: 1, result: initializeResult });
+
+      const server = await starting;
+
+      expect(vi.getTimerCount()).toBe(0);
+      server.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("maps stable thread and turn methods to their protocol names", async () => {
@@ -237,6 +291,32 @@ describe("CodexAppServer", () => {
     unsubscribe();
     fake.emitLine({ method: "thread/archived", params: { threadId: "thr-1" } });
     expect(notifications).toHaveLength(7);
+    server.stop();
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["invalid", null],
+  ] as const)("does not expose an approval request with a %s ID", async (_label, id) => {
+    const { server, fake } = await startFakeServer();
+    const notifications: unknown[] = [];
+    server.onNotification((notification) => notifications.push(notification));
+    const approval = {
+      method: "item/fileChange/requestApproval",
+      params: {
+        threadId: "thr-1",
+        turnId: "turn-1",
+        itemId: "item-1",
+        startedAtMs: 1_700_000_000_000,
+        reason: null,
+        grantRoot: null,
+      },
+      ...(id === undefined ? {} : { id }),
+    };
+
+    fake.emitLine(approval);
+
+    expect(notifications).toEqual([]);
     server.stop();
   });
 

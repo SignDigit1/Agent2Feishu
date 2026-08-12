@@ -1,8 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { probeCompatibility } from "../src/compatibility.js";
 import type { ThreadListParams } from "../src/generated/v2/ThreadListParams.js";
 import { makeThread } from "./fake-jsonl-process.js";
+
+function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((fulfill) => {
+    resolve = fulfill;
+  });
+  return { promise, resolve };
+}
 
 describe("probeCompatibility", () => {
   it("reports full mode after read-only list and read requests succeed", async () => {
@@ -116,5 +124,172 @@ describe("probeCompatibility", () => {
       { archived: false, limit: 100, sourceKinds: ["vscode"], useStateDbOnly: true },
       { archived: true, limit: 100, sourceKinds: ["vscode"], useStateDbOnly: true },
     ]);
+  });
+
+  it("bounds Codex version discovery and clears its timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const desktopThread = makeThread();
+      const probing = probeCompatibility({
+        appServer: {
+          async listThreads() {
+            return { data: [desktopThread], nextCursor: null, backwardsCursor: null };
+          },
+          async readThread() {
+            return { thread: desktopThread };
+          },
+        },
+        resolveCodexVersion: async () => new Promise<string>(() => {}),
+        versionTimeoutMs: 25,
+      });
+
+      await vi.advanceTimersByTimeAsync(25);
+      const report = await probing;
+
+      expect(report).toMatchObject({ mode: "full", codexVersion: "unknown" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports list as missing when thread/list exceeds its deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = deferred<{
+        data: ReturnType<typeof makeThread>[];
+        nextCursor: null;
+        backwardsCursor: null;
+      }>();
+      const desktopThread = makeThread();
+      const probing = probeCompatibility({
+        appServer: {
+          async listThreads() {
+            return list.promise;
+          },
+          async readThread() {
+            return { thread: desktopThread };
+          },
+        },
+        codexVersion: "codex-cli current",
+        operationTimeoutMs: 25,
+      });
+
+      await vi.advanceTimersByTimeAsync(25);
+      list.resolve({ data: [desktopThread], nextCursor: null, backwardsCursor: null });
+      const report = await probing;
+
+      expect(report).toEqual({
+        mode: "outbound-only",
+        codexVersion: "codex-cli current",
+        canListDesktopThreads: false,
+        canReadDesktopThread: false,
+        missingMethods: ["thread/list", "thread/read"],
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports read as missing when thread/read exceeds its deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const read = deferred<{ thread: ReturnType<typeof makeThread> }>();
+      const desktopThread = makeThread();
+      const probing = probeCompatibility({
+        appServer: {
+          async listThreads() {
+            return { data: [desktopThread], nextCursor: null, backwardsCursor: null };
+          },
+          async readThread() {
+            return read.promise;
+          },
+        },
+        codexVersion: "codex-cli current",
+        operationTimeoutMs: 25,
+      });
+
+      await vi.advanceTimersByTimeAsync(25);
+      read.resolve({ thread: desktopThread });
+      const report = await probing;
+
+      expect(report).toEqual({
+        mode: "outbound-only",
+        codexVersion: "codex-cli current",
+        canListDesktopThreads: true,
+        canReadDesktopThread: false,
+        missingMethods: ["thread/read"],
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops an owned App Server when a compatibility operation times out", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = deferred<{
+        data: ReturnType<typeof makeThread>[];
+        nextCursor: null;
+        backwardsCursor: null;
+      }>();
+      const desktopThread = makeThread();
+      let stopCount = 0;
+      const probing = probeCompatibility({
+        codexVersion: "codex-cli current",
+        operationTimeoutMs: 25,
+        async startAppServer() {
+          return {
+            async listThreads() {
+              return list.promise;
+            },
+            async readThread() {
+              return { thread: desktopThread };
+            },
+            stop() {
+              stopCount += 1;
+            },
+          };
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(25);
+      list.resolve({ data: [desktopThread], nextCursor: null, backwardsCursor: null });
+      const report = await probing;
+
+      expect(report.missingMethods).toEqual(["thread/list", "thread/read"]);
+      expect(stopCount).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses the same custom Codex command for version discovery and App Server startup", async () => {
+    const commands: string[] = [];
+    const desktopThread = makeThread();
+    const report = await probeCompatibility({
+      codexCommand: "custom-codex",
+      async resolveCodexVersion(command) {
+        commands.push(`version:${command}`);
+        return "custom-codex 1.2.3";
+      },
+      async startAppServer(options) {
+        commands.push(`app-server:${options.command}`);
+        return {
+          async listThreads() {
+            return { data: [desktopThread], nextCursor: null, backwardsCursor: null };
+          },
+          async readThread() {
+            return { thread: desktopThread };
+          },
+        };
+      },
+    });
+
+    expect(report).toMatchObject({ mode: "full", codexVersion: "custom-codex 1.2.3" });
+    expect(commands).toEqual(["version:custom-codex", "app-server:custom-codex"]);
   });
 });
