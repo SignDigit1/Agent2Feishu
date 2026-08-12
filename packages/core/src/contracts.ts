@@ -9,6 +9,7 @@ export interface HookEnvelope {
   cwd: string;
   model: string | null;
   prompt: string | null;
+  toolName?: string | null;
   lastAssistantMessage: string | null;
   stopHookActive: boolean;
 }

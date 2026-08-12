@@ -10,6 +10,7 @@ export const hookEnvelopeSchema = z
     cwd: z.string().min(1),
     model: z.string().min(1).nullable(),
     prompt: z.string().nullable(),
+    toolName: z.string().min(1).nullable().optional(),
     lastAssistantMessage: z.string().nullable(),
     stopHookActive: z.boolean(),
   })

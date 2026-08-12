@@ -10,6 +10,7 @@ const rawHookInputSchema = z.object({
   hook_event_name: hookEventSchema,
   model: z.string().min(1).nullish(),
   prompt: z.string().nullish(),
+  tool_name: z.string().min(1).nullish(),
   last_assistant_message: z.string().nullish(),
   stop_hook_active: z.boolean().optional().default(false),
 });
@@ -25,6 +26,7 @@ export function normalizeHookInput(input: unknown): HookEnvelope {
     cwd: parsed.cwd,
     model: parsed.model ?? null,
     prompt: parsed.prompt ?? null,
+    toolName: parsed.tool_name ?? null,
     lastAssistantMessage: parsed.last_assistant_message ?? null,
     stopHookActive: parsed.stop_hook_active,
   };

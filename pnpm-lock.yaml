@@ -26,9 +26,15 @@ importers:
 
   apps/bridge:
     dependencies:
+      '@codex-feishu/codex':
+        specifier: workspace:*
+        version: link:../../packages/codex
       '@codex-feishu/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@codex-feishu/feishu':
+        specifier: workspace:*
+        version: link:../../packages/feishu
       zod:
         specifier: 4.4.3
         version: 4.4.3

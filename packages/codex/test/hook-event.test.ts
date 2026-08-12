@@ -23,6 +23,7 @@ describe("normalizeHookInput", () => {
       cwd: "/repo",
       model: "gpt-5",
       prompt: "fix it",
+      toolName: null,
       lastAssistantMessage: "done",
       stopHookActive: false,
     });
@@ -42,6 +43,7 @@ describe("normalizeHookInput", () => {
       cwd: "/repo",
       model: null,
       prompt: null,
+      toolName: null,
       lastAssistantMessage: null,
       stopHookActive: false,
     });
