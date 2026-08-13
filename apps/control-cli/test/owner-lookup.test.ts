@@ -34,6 +34,14 @@ describe("Feishu owner lookup", () => {
     })).toEqual({ ownerOpenId: "ou_owner" });
   });
 
+  it("accepts an owner Open ID when optional employment status is not returned", () => {
+    // Break caught: requiring the separate employment-information field scope for a phone-to-Open-ID lookup.
+    expect(parseOwnerLookupResponse({
+      code: 0,
+      data: { user_list: [{ user_id: "ou_owner" }] },
+    })).toEqual({ ownerOpenId: "ou_owner" });
+  });
+
   it("rejects malformed, ambiguous, and unsafe owner lookup responses without exposing response data", () => {
     // Break caught: treating API errors, malformed payloads, inactive users, or unsafe account states as a valid owner.
     const unsafeResponses: unknown[] = [
@@ -43,7 +51,7 @@ describe("Feishu owner lookup", () => {
       { code: 0, data: { user_list: [{ user_id: "ou-one", status: { is_activated: true } }, { user_id: "ou-two", status: { is_activated: true } }] } },
       { code: 0, data: { user_list: [{ status: { is_activated: true } }] } },
       { code: 0, data: { user_list: [{ user_id: "on-not-open", status: { is_activated: true } }] } },
-      { code: 0, data: { user_list: [{ user_id: "ou-owner", status: {} }] } },
+      { code: 0, data: { user_list: [{ user_id: "ou-owner", status: { is_activated: false } }] } },
       ...["is_frozen", "is_resigned", "is_exited", "is_unjoin"].map((flag) => ({
         code: 0,
         data: { user_list: [{ user_id: "ou-owner", status: { is_activated: true, [flag]: true } }] },

@@ -32,6 +32,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isSafeOwnerStatus(value: unknown): boolean {
-  if (!isRecord(value) || value.is_activated !== true) return false;
+  if (value === undefined) return true;
+  if (!isRecord(value) || value.is_activated === false) return false;
   return value.is_frozen !== true && value.is_resigned !== true && value.is_exited !== true && value.is_unjoin !== true;
 }
