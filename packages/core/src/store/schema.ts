@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -257,6 +257,33 @@ const SCHEMA_V13 = `
   WHERE kind = 'feishu-approval';
 `;
 
+const SCHEMA_V14 = `
+  CREATE TABLE approval_rule_commits (
+    request_ref TEXT PRIMARY KEY REFERENCES outbound_intents(idempotency_key) ON DELETE CASCADE,
+    approval_generation_ref TEXT NOT NULL COLLATE BINARY,
+    owner_token TEXT NOT NULL,
+    project_ref TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    operation_fingerprint TEXT NOT NULL,
+    mapping_cwd_fingerprint TEXT NOT NULL,
+    protocol_method TEXT NOT NULL,
+    decision_family TEXT NOT NULL CHECK (decision_family = 'once'),
+    expires_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN (
+      'responding', 'response_written', 'committed', 'revoked',
+      'needs_confirmation', 'completed_without_rule'
+    )),
+    terminal_reason TEXT,
+    created_at INTEGER NOT NULL,
+    response_written_at INTEGER,
+    completed_at INTEGER
+  );
+
+  CREATE INDEX approval_rule_commits_generation_state
+  ON approval_rule_commits(approval_generation_ref, state);
+`;
+
 function hasTable(db: Database.Database, name: string): boolean {
   return (
     db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
@@ -391,6 +418,28 @@ export function migrateSchema(db: Database.Database): void {
         rewriteLegacyApprovalKeys(db);
       }
       db.pragma("user_version = 13");
+    })();
+  }
+  if (version < 14) {
+    db.transaction(() => {
+      if (hasTable(db, "outbound_intents")) {
+        if (hasTable(db, "outbound_intent_leases")) {
+          db.exec(`
+            DELETE FROM outbound_intent_leases
+            WHERE idempotency_key IN (
+              SELECT idempotency_key FROM outbound_intents
+              WHERE kind = 'feishu-approval' AND state = 'pending'
+            );
+          `);
+        }
+        db.exec(`
+          UPDATE outbound_intents
+          SET state = 'needs_confirmation'
+          WHERE kind = 'feishu-approval' AND state = 'pending';
+        `);
+      }
+      db.exec(SCHEMA_V14);
+      db.pragma("user_version = 14");
     })();
   }
 }

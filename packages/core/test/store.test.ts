@@ -15,6 +15,92 @@ function openStore(path = ":memory:"): SyncStore {
   return store;
 }
 
+function schemaVersion(db: Database.Database): number {
+  return db.pragma("user_version", { simple: true }) as number;
+}
+
+function tableColumns(db: Database.Database, table: string): string[] {
+  return db
+    .prepare(`SELECT name FROM pragma_table_info(?) ORDER BY cid`)
+    .all(table)
+    .map((row) => (row as { name: string }).name);
+}
+
+const exactApprovalProjectKey = "/private/project-key";
+const exactApprovalCwd = "/private/workspace";
+const exactApprovalProjectRef = `project:${"c".repeat(64)}`;
+const exactApprovalFingerprint = "d".repeat(64);
+const exactApprovalCwdFingerprint = "e".repeat(64);
+const exactApprovalProtocolMethod = "item/commandExecution/requestApproval";
+
+function prepareExactApproval(store: SyncStore, requestDigit = "a", generationDigit = "b") {
+  const requestRef = `approval-request:${requestDigit.repeat(64)}`;
+  const approvalGenerationRef = `approval-generation:${generationDigit.repeat(64)}`;
+  const threadId = "thr-exact-approval";
+  const chatId = "oc-exact-approval";
+  const ownerToken = "approval-response-owner";
+  store.bindThreadChat({
+    threadId,
+    chatId,
+    projectKey: exactApprovalProjectKey,
+    cwd: exactApprovalCwd,
+  });
+  store.recordApprovalIntent({
+    requestRef,
+    approvalGenerationRef,
+    payload: { requestRef },
+    createdAt: 1,
+  });
+  return {
+    requestRef,
+    approvalGenerationRef,
+    ownerToken,
+    claim: {
+      requestRef,
+      approvalGenerationRef,
+      ownerToken,
+      projectKey: exactApprovalProjectKey,
+      projectRef: exactApprovalProjectRef,
+      threadId,
+      chatId,
+      expectedMappingCwd: exactApprovalCwd,
+      mappingCwdFingerprint: exactApprovalCwdFingerprint,
+      operationFingerprint: exactApprovalFingerprint,
+      protocolMethod: exactApprovalProtocolMethod,
+      expiresAt: 100,
+      now: 10,
+    },
+    finalize: {
+      requestRef,
+      approvalGenerationRef,
+      ownerToken,
+      projectKey: exactApprovalProjectKey,
+      projectRef: exactApprovalProjectRef,
+      threadId,
+      chatId,
+      expectedMappingCwd: exactApprovalCwd,
+      mappingCwdFingerprint: exactApprovalCwdFingerprint,
+      finalOperationFingerprint: exactApprovalFingerprint,
+      protocolMethod: exactApprovalProtocolMethod,
+      now: 30,
+    },
+  };
+}
+
+async function raceAtBarrier<A, B>(left: () => A, right: () => B): Promise<[A, B]> {
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const run = async <T>(operation: () => T): Promise<T> => {
+    await barrier;
+    return operation();
+  };
+  const result = Promise.all([run(left), run(right)]);
+  release();
+  return result;
+}
+
 afterEach(() => {
   for (const store of openStores.splice(0)) {
     store.close();
@@ -25,6 +111,63 @@ afterEach(() => {
 });
 
 describe("SyncStore", () => {
+  it("migrates exact approval rule commits to schema v14", () => {
+    // Break caught: an approval response can be written without a durable,
+    // privacy-preserving transaction record fencing the eventual exact rule.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-schema-v14-approval-commit-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const migrated = openStore(path);
+    migrated.close();
+    openStores.splice(openStores.indexOf(migrated), 1);
+
+    const db = new Database(path, { readonly: true });
+    expect(schemaVersion(db)).toBe(14);
+    expect(tableColumns(db, "approval_rule_commits")).toEqual(expect.arrayContaining([
+      "request_ref",
+      "approval_generation_ref",
+      "owner_token",
+      "project_ref",
+      "thread_id",
+      "chat_id",
+      "operation_fingerprint",
+      "mapping_cwd_fingerprint",
+      "protocol_method",
+      "decision_family",
+      "expires_at",
+      "state",
+    ]));
+    expect(tableColumns(db, "approval_rule_commits")).not.toEqual(
+      expect.arrayContaining(["cwd", "command", "project_key", "generation"]),
+    );
+    db.close();
+  });
+
+  it("fails closed existing pending approval intents during the schema v14 migration", () => {
+    // Break caught: an approval request already pending before the durable
+    // commit state machine existed can be claimed without a v14 snapshot.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-schema-v13-pending-approval-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const existing = openStore(path);
+    const scenario = prepareExactApproval(existing);
+    existing.close();
+    openStores.splice(openStores.indexOf(existing), 1);
+
+    const legacy = new Database(path);
+    legacy.exec("DROP TABLE approval_rule_commits");
+    legacy.pragma("user_version = 13");
+    legacy.close();
+
+    const migrated = openStore(path);
+    expect(migrated.findApprovalIntent(scenario.requestRef, scenario.approvalGenerationRef)?.state).toBe(
+      "needs_confirmation",
+    );
+    const raw = new Database(path, { readonly: true });
+    expect(raw.prepare("SELECT COUNT(*) AS count FROM approval_rule_commits").get()).toEqual({ count: 0 });
+    raw.close();
+  });
+
   it("migrates an existing schema-v1 database to persistent hook deliveries", () => {
     // Break caught: bumping the fresh schema without upgrading databases already installed at version 1.
     const directory = mkdtempSync(join(tmpdir(), "codex-feishu-schema-v1-"));
@@ -51,7 +194,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(13);
+    expect(raw.pragma("user_version", { simple: true })).toBe(14);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -157,6 +300,314 @@ describe("SyncStore", () => {
     expect(() => store.completeApprovalIntent(requestRef, wrongGenerationRef, {}, 2)).toThrow(/Unknown approval intent/u);
     expect(store.renewOutboundIntentAttempt(requestRef, "lease-owner", 102)).toBe(true);
     expect(store.findApprovalIntent(requestRef, generationRef)?.state).toBe("pending");
+  });
+
+  it("commits an exact approval rule only after its claimed response is written", () => {
+    // Break caught: a caller can save a permanent rule before it has durably
+    // won the exact response generation and completed the external write.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-exact-approval-success-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const store = openStore(path);
+    const scenario = prepareExactApproval(store);
+
+    expect(store.claimExactApprovalResponse(scenario.claim)).toEqual({ claimed: true });
+    expect(
+      store.claimExactApprovalResponse({ ...scenario.claim, ownerToken: "peer-response-owner" }),
+    ).toEqual({ claimed: false });
+    expect(
+      store.markExactApprovalResponseWritten(
+        scenario.requestRef,
+        scenario.approvalGenerationRef,
+        "peer-response-owner",
+        20,
+      ),
+    ).toBe(false);
+    expect(
+      store.markExactApprovalResponseWritten(
+        scenario.requestRef,
+        scenario.approvalGenerationRef,
+        scenario.ownerToken,
+        20,
+      ),
+    ).toBe(true);
+    expect(store.commitExactRuleFromApproval(scenario.finalize)).toEqual({ committed: true });
+    expect(
+      store.findApprovalRule(
+        exactApprovalProjectRef,
+        exactApprovalFingerprint,
+        exactApprovalProtocolMethod,
+        "once",
+      ),
+    ).toEqual({
+      projectRef: exactApprovalProjectRef,
+      fingerprint: exactApprovalFingerprint,
+      decision: "allow",
+      protocolMethod: exactApprovalProtocolMethod,
+      decisionFamily: "once",
+      createdAt: 30,
+    });
+    expect(store.findApprovalIntent(scenario.requestRef, scenario.approvalGenerationRef)?.state).toBe("completed");
+    expect(
+      store.findApprovalRule(
+        exactApprovalProjectRef,
+        exactApprovalFingerprint,
+        "item/fileChange/requestApproval",
+        "once",
+      ),
+    ).toBeNull();
+    expect(
+      store.findApprovalRule(
+        exactApprovalProjectRef,
+        exactApprovalFingerprint,
+        exactApprovalProtocolMethod,
+        "session",
+      ),
+    ).toBeNull();
+
+    const raw = new Database(path, { readonly: true });
+    const commitRow = raw
+      .prepare("SELECT * FROM approval_rule_commits WHERE request_ref = ?")
+      .get(scenario.requestRef) as { approval_generation_ref: string };
+    expect(commitRow.approval_generation_ref).toMatch(/^approval-generation:[a-f0-9]{64}$/u);
+    const persistedCommit = JSON.stringify(commitRow);
+    expect(persistedCommit).not.toContain(exactApprovalProjectKey);
+    expect(persistedCommit).not.toContain(exactApprovalCwd);
+    expect(persistedCommit).not.toContain("raw-command");
+    expect(persistedCommit).not.toContain("raw-app-server-generation");
+    raw.close();
+  });
+
+  it("claims an exact approval response only for an unexpired pending intent and live mapping snapshot", () => {
+    // Break caught: a stale request, generation, chat/thread/project mapping,
+    // or desktop cwd can acquire authority to answer and later save a rule.
+    const store = openStore();
+    const scenario = prepareExactApproval(store);
+    const wrongGenerationRef = `approval-generation:${"f".repeat(64)}`;
+
+    expect(store.claimExactApprovalResponse({ ...scenario.claim, expiresAt: 10 })).toEqual({ claimed: false });
+    expect(store.claimExactApprovalResponse({ ...scenario.claim, approvalGenerationRef: wrongGenerationRef })).toEqual({ claimed: false });
+    expect(store.claimExactApprovalResponse({ ...scenario.claim, projectKey: "/private/other-project" })).toEqual({ claimed: false });
+    expect(store.claimExactApprovalResponse({ ...scenario.claim, threadId: "thr-other" })).toEqual({ claimed: false });
+    expect(store.claimExactApprovalResponse({ ...scenario.claim, chatId: "oc-other" })).toEqual({ claimed: false });
+    expect(store.claimExactApprovalResponse({ ...scenario.claim, expectedMappingCwd: "/private/other-cwd" })).toEqual({ claimed: false });
+    expect(store.claimExactApprovalResponse(scenario.claim)).toEqual({ claimed: true });
+  });
+
+  it.each([
+    {
+      name: "response has not been written",
+      expectedReason: "wrong_state" as const,
+      prepare: (_store: SyncStore, _scenario: ReturnType<typeof prepareExactApproval>) => undefined,
+      finalize: (scenario: ReturnType<typeof prepareExactApproval>) => scenario.finalize,
+    },
+    {
+      name: "the response owner changed",
+      expectedReason: "lost_owner" as const,
+      prepare: (store: SyncStore, scenario: ReturnType<typeof prepareExactApproval>) => {
+        store.markExactApprovalResponseWritten(scenario.requestRef, scenario.approvalGenerationRef, scenario.ownerToken, 20);
+      },
+      finalize: (scenario: ReturnType<typeof prepareExactApproval>) => ({ ...scenario.finalize, ownerToken: "peer-response-owner" }),
+    },
+    {
+      name: "the approval generation changed",
+      expectedReason: "wrong_state" as const,
+      prepare: (store: SyncStore, scenario: ReturnType<typeof prepareExactApproval>) => {
+        store.markExactApprovalResponseWritten(scenario.requestRef, scenario.approvalGenerationRef, scenario.ownerToken, 20);
+      },
+      finalize: (scenario: ReturnType<typeof prepareExactApproval>) => ({ ...scenario.finalize, approvalGenerationRef: `approval-generation:${"f".repeat(64)}` }),
+    },
+    {
+      name: "the claim expired",
+      expectedReason: "expired" as const,
+      prepare: (store: SyncStore, scenario: ReturnType<typeof prepareExactApproval>) => {
+        store.markExactApprovalResponseWritten(scenario.requestRef, scenario.approvalGenerationRef, scenario.ownerToken, 20);
+      },
+      finalize: (scenario: ReturnType<typeof prepareExactApproval>) => ({ ...scenario.finalize, now: 100 }),
+    },
+    {
+      name: "the mapping cwd fingerprint changed",
+      expectedReason: "snapshot_changed" as const,
+      prepare: (store: SyncStore, scenario: ReturnType<typeof prepareExactApproval>) => {
+        store.markExactApprovalResponseWritten(scenario.requestRef, scenario.approvalGenerationRef, scenario.ownerToken, 20);
+      },
+      finalize: (scenario: ReturnType<typeof prepareExactApproval>) => ({ ...scenario.finalize, mappingCwdFingerprint: "1".repeat(64) }),
+    },
+    {
+      name: "the final operation fingerprint changed",
+      expectedReason: "snapshot_changed" as const,
+      prepare: (store: SyncStore, scenario: ReturnType<typeof prepareExactApproval>) => {
+        store.markExactApprovalResponseWritten(scenario.requestRef, scenario.approvalGenerationRef, scenario.ownerToken, 20);
+      },
+      finalize: (scenario: ReturnType<typeof prepareExactApproval>) => ({ ...scenario.finalize, finalOperationFingerprint: "2".repeat(64) }),
+    },
+  ])("does not commit an exact approval rule when $name", ({ expectedReason, prepare, finalize }) => {
+    const store = openStore();
+    const scenario = prepareExactApproval(store);
+    expect(store.claimExactApprovalResponse(scenario.claim)).toEqual({ claimed: true });
+    prepare(store, scenario);
+
+    expect(store.commitExactRuleFromApproval(finalize(scenario))).toEqual({ committed: false, reason: expectedReason });
+    expect(
+      store.findApprovalRule(
+        exactApprovalProjectRef,
+        exactApprovalFingerprint,
+        exactApprovalProtocolMethod,
+        "once",
+      ),
+    ).toBeNull();
+  });
+
+  it.each([
+    {
+      name: "chat",
+      mutate: (store: SyncStore, scenario: ReturnType<typeof prepareExactApproval>) => {
+        store.markChatMappingState(scenario.claim.chatId, "inactive");
+        store.bindThreadChat({
+          threadId: scenario.claim.threadId,
+          chatId: "oc-exact-approval-replacement",
+          projectKey: scenario.claim.projectKey,
+          cwd: scenario.claim.expectedMappingCwd,
+        });
+      },
+    },
+    {
+      name: "thread",
+      mutate: (store: SyncStore, scenario: ReturnType<typeof prepareExactApproval>) => {
+        store.markChatMappingState(scenario.claim.chatId, "inactive");
+        store.bindThreadChat({
+          threadId: "thr-exact-approval-replacement",
+          chatId: scenario.claim.chatId,
+          projectKey: scenario.claim.projectKey,
+          cwd: scenario.claim.expectedMappingCwd,
+        });
+      },
+    },
+    {
+      name: "project",
+      mutate: (store: SyncStore, scenario: ReturnType<typeof prepareExactApproval>) => {
+        store.bindThreadChat({
+          threadId: scenario.claim.threadId,
+          chatId: scenario.claim.chatId,
+          projectKey: "/private/rebound-project",
+          cwd: scenario.claim.expectedMappingCwd,
+        });
+      },
+    },
+    {
+      name: "persisted cwd",
+      mutate: (store: SyncStore, scenario: ReturnType<typeof prepareExactApproval>) => {
+        store.bindThreadChat({
+          threadId: scenario.claim.threadId,
+          chatId: scenario.claim.chatId,
+          projectKey: scenario.claim.projectKey,
+          cwd: "/private/rebound-cwd",
+        });
+      },
+    },
+  ])("does not commit an exact approval rule after the active $name mapping changes", ({ mutate }) => {
+    // Break caught: response completion authorizes a different live desktop
+    // mapping than the exact snapshot that was claimed before the write.
+    const store = openStore();
+    const scenario = prepareExactApproval(store);
+    expect(store.claimExactApprovalResponse(scenario.claim)).toEqual({ claimed: true });
+    expect(
+      store.markExactApprovalResponseWritten(
+        scenario.requestRef,
+        scenario.approvalGenerationRef,
+        scenario.ownerToken,
+        20,
+      ),
+    ).toBe(true);
+    mutate(store, scenario);
+
+    expect(store.commitExactRuleFromApproval(scenario.finalize)).toEqual({ committed: false, reason: "mapping_changed" });
+    expect(
+      store.findApprovalRule(
+        exactApprovalProjectRef,
+        exactApprovalFingerprint,
+        exactApprovalProtocolMethod,
+        "once",
+      ),
+    ).toBeNull();
+  });
+
+  it("revokes one exact approval commit or every commit in an exact generation", () => {
+    // Break caught: close/recovery invalidation can target another generation,
+    // or a revoked response remains eligible to create a permanent rule.
+    const store = openStore();
+    const first = prepareExactApproval(store, "3", "4");
+    expect(store.claimExactApprovalResponse(first.claim)).toEqual({ claimed: true });
+    expect(store.markExactApprovalResponseWritten(first.requestRef, first.approvalGenerationRef, first.ownerToken, 20)).toBe(true);
+    expect(store.revokeExactApprovalCommit(first.requestRef, first.approvalGenerationRef, "close", 21)).toBe(true);
+    expect(store.revokeExactApprovalCommit(first.requestRef, first.approvalGenerationRef, "duplicate-close", 22)).toBe(false);
+    expect(store.commitExactRuleFromApproval(first.finalize)).toEqual({ committed: false, reason: "revoked" });
+
+    const second = prepareExactApproval(store, "5", "6");
+    expect(store.claimExactApprovalResponse(second.claim)).toEqual({ claimed: true });
+    expect(store.revokeExactApprovalGeneration(`approval-generation:${"7".repeat(64)}`, "wrong-generation", 21)).toBe(0);
+    expect(store.revokeExactApprovalGeneration(second.approvalGenerationRef, "generation-closed", 21)).toBe(1);
+    expect(store.markExactApprovalResponseWritten(second.requestRef, second.approvalGenerationRef, second.ownerToken, 22)).toBe(false);
+    expect(store.commitExactRuleFromApproval(second.finalize)).toEqual({ committed: false, reason: "revoked" });
+    expect(store.findApprovalRule(exactApprovalProjectRef, exactApprovalFingerprint)).toBeNull();
+  });
+
+  it("serializes revoke-first exact approval finalization across two store connections", async () => {
+    // Break caught: two processes both win independent read-then-write paths,
+    // leaving a rule persisted after the same response generation was revoked.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-exact-approval-revoke-race-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const storeA = openStore(path);
+    const storeB = openStore(path);
+    const scenario = prepareExactApproval(storeA);
+    expect(storeA.claimExactApprovalResponse(scenario.claim)).toEqual({ claimed: true });
+    expect(storeA.markExactApprovalResponseWritten(scenario.requestRef, scenario.approvalGenerationRef, scenario.ownerToken, 30)).toBe(true);
+
+    const [revoke, commit] = await raceAtBarrier(
+      () => storeB.revokeExactApprovalCommit(scenario.requestRef, scenario.approvalGenerationRef, "close", 31),
+      () => storeA.commitExactRuleFromApproval({ ...scenario.finalize, now: 31 }),
+    );
+
+    expect(Number(revoke) + Number(commit.committed)).toBe(1);
+    expect(
+      storeA.findApprovalRule(
+        exactApprovalProjectRef,
+        exactApprovalFingerprint,
+        exactApprovalProtocolMethod,
+        "once",
+      ) !== null,
+    ).toBe(commit.committed);
+  });
+
+  it("serializes commit-first exact approval finalization across two store connections", async () => {
+    // Break caught: a late close can report that it revoked authority after
+    // another connection already committed the exact permanent rule.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-exact-approval-commit-race-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const storeA = openStore(path);
+    const storeB = openStore(path);
+    const scenario = prepareExactApproval(storeA);
+    expect(storeA.claimExactApprovalResponse(scenario.claim)).toEqual({ claimed: true });
+    expect(storeA.markExactApprovalResponseWritten(scenario.requestRef, scenario.approvalGenerationRef, scenario.ownerToken, 30)).toBe(true);
+
+    const [commit, revoke] = await raceAtBarrier(
+      () => storeA.commitExactRuleFromApproval({ ...scenario.finalize, now: 31 }),
+      () => storeB.revokeExactApprovalCommit(scenario.requestRef, scenario.approvalGenerationRef, "close", 31),
+    );
+
+    expect(Number(revoke) + Number(commit.committed)).toBe(1);
+    expect(commit).toEqual({ committed: true });
+    expect(revoke).toBe(false);
+    expect(
+      storeB.findApprovalRule(
+        exactApprovalProjectRef,
+        exactApprovalFingerprint,
+        exactApprovalProtocolMethod,
+        "once",
+      ),
+    ).not.toBeNull();
   });
 
   it("claims an inbound event or message only once", () => {

@@ -217,6 +217,44 @@ export interface ApprovalRule {
   createdAt: number;
 }
 
+export interface ExactApprovalResponseClaimInput {
+  requestRef: string;
+  approvalGenerationRef: string;
+  ownerToken: string;
+  projectKey: string;
+  projectRef: string;
+  threadId: string;
+  chatId: string;
+  expectedMappingCwd: string;
+  mappingCwdFingerprint: string;
+  operationFingerprint: string;
+  protocolMethod: string;
+  expiresAt: number;
+  now: number;
+}
+
+export interface ExactApprovalRuleCommitInput {
+  requestRef: string;
+  approvalGenerationRef: string;
+  ownerToken: string;
+  projectKey: string;
+  projectRef: string;
+  threadId: string;
+  chatId: string;
+  expectedMappingCwd: string;
+  mappingCwdFingerprint: string;
+  finalOperationFingerprint: string;
+  protocolMethod: string;
+  now: number;
+}
+
+export type ExactApprovalRuleCommitResult =
+  | { committed: true }
+  | {
+      committed: false;
+      reason: "revoked" | "expired" | "mapping_changed" | "snapshot_changed" | "lost_owner" | "wrong_state";
+    };
+
 export interface ProjectModeChallengeInput {
   projectRef: string;
   challengeId: string;
@@ -322,6 +360,32 @@ interface ChatRenameOperationRow {
   phase: ChatRenameOperationPhase;
   lease_expires_at: number;
   completed_at: number | null;
+}
+
+type ExactApprovalRuleCommitState =
+  | "responding"
+  | "response_written"
+  | "committed"
+  | "revoked"
+  | "needs_confirmation"
+  | "completed_without_rule";
+
+interface ExactApprovalRuleCommitRow {
+  request_ref: string;
+  approval_generation_ref: string;
+  owner_token: string;
+  project_ref: string;
+  thread_id: string;
+  chat_id: string;
+  operation_fingerprint: string;
+  mapping_cwd_fingerprint: string;
+  protocol_method: string;
+  decision_family: "once";
+  expires_at: number;
+  state: ExactApprovalRuleCommitState;
+  intent_kind: string;
+  intent_generation_ref: string | null;
+  intent_state: OutboundIntent["state"];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1007,6 +1071,238 @@ export class SyncStore {
     return { intent: completed.intent, completed: completed.completed };
   }
 
+  claimExactApprovalResponse(input: ExactApprovalResponseClaimInput): { claimed: boolean } {
+    assertApprovalReference("requestRef", input.requestRef, "approval-request:");
+    assertApprovalReference("approvalGenerationRef", input.approvalGenerationRef, "approval-generation:");
+    const claim = this.#db.transaction((value: ExactApprovalResponseClaimInput) => {
+      if (value.expiresAt <= value.now) return { claimed: false };
+      const eligible = this.#db
+        .prepare<
+          [string, string, string, string, string, string],
+          { found: number }
+        >(`
+          SELECT 1 AS found
+          FROM outbound_intents
+          INNER JOIN chats
+            ON chats.thread_id = ? AND chats.chat_id = ? AND chats.state = 'active'
+          INNER JOIN threads ON threads.thread_id = chats.thread_id
+          WHERE outbound_intents.idempotency_key = ?
+            AND outbound_intents.kind = 'feishu-approval'
+            AND outbound_intents.approval_generation_ref = ?
+            AND outbound_intents.state = 'pending'
+            AND threads.project_key = ?
+            AND threads.cwd = ?
+        `)
+        .get(
+          value.threadId,
+          value.chatId,
+          value.requestRef,
+          value.approvalGenerationRef,
+          value.projectKey,
+          value.expectedMappingCwd,
+        );
+      if (eligible === undefined) return { claimed: false };
+      const inserted = this.#db
+        .prepare<
+          [string, string, string, string, string, string, string, string, string, number, number]
+        >(`
+          INSERT OR IGNORE INTO approval_rule_commits (
+            request_ref, approval_generation_ref, owner_token, project_ref,
+            thread_id, chat_id, operation_fingerprint, mapping_cwd_fingerprint,
+            protocol_method, decision_family, expires_at, state, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'once', ?, 'responding', ?)
+        `)
+        .run(
+          value.requestRef,
+          value.approvalGenerationRef,
+          value.ownerToken,
+          value.projectRef,
+          value.threadId,
+          value.chatId,
+          value.operationFingerprint,
+          value.mappingCwdFingerprint,
+          value.protocolMethod,
+          value.expiresAt,
+          value.now,
+        );
+      return { claimed: inserted.changes === 1 };
+    });
+    return claim.immediate(input);
+  }
+
+  markExactApprovalResponseWritten(
+    requestRef: string,
+    approvalGenerationRef: string,
+    ownerToken: string,
+    writtenAt = Date.now(),
+  ): boolean {
+    const mark = this.#db.transaction(() =>
+      this.#db
+        .prepare<[number, string, string, string]>(`
+          UPDATE approval_rule_commits
+          SET state = 'response_written', response_written_at = ?
+          WHERE request_ref = ? AND approval_generation_ref = ?
+            AND owner_token = ? AND state = 'responding'
+        `)
+        .run(writtenAt, requestRef, approvalGenerationRef, ownerToken).changes === 1,
+    );
+    return mark.immediate();
+  }
+
+  commitExactRuleFromApproval(input: ExactApprovalRuleCommitInput): ExactApprovalRuleCommitResult {
+    assertApprovalReference("requestRef", input.requestRef, "approval-request:");
+    assertApprovalReference("approvalGenerationRef", input.approvalGenerationRef, "approval-generation:");
+    const commit = this.#db.transaction((value: ExactApprovalRuleCommitInput): ExactApprovalRuleCommitResult => {
+      const row = this.#db
+        .prepare<[string], ExactApprovalRuleCommitRow>(`
+          SELECT approval_rule_commits.request_ref,
+                 approval_rule_commits.approval_generation_ref,
+                 approval_rule_commits.owner_token,
+                 approval_rule_commits.project_ref,
+                 approval_rule_commits.thread_id,
+                 approval_rule_commits.chat_id,
+                 approval_rule_commits.operation_fingerprint,
+                 approval_rule_commits.mapping_cwd_fingerprint,
+                 approval_rule_commits.protocol_method,
+                 approval_rule_commits.decision_family,
+                 approval_rule_commits.expires_at,
+                 approval_rule_commits.state,
+                 outbound_intents.kind AS intent_kind,
+                 outbound_intents.approval_generation_ref AS intent_generation_ref,
+                 outbound_intents.state AS intent_state
+          FROM approval_rule_commits
+          INNER JOIN outbound_intents
+            ON outbound_intents.idempotency_key = approval_rule_commits.request_ref
+          WHERE approval_rule_commits.request_ref = ?
+        `)
+        .get(value.requestRef);
+      if (
+        row === undefined ||
+        row.approval_generation_ref !== value.approvalGenerationRef ||
+        row.intent_kind !== "feishu-approval" ||
+        row.intent_generation_ref !== value.approvalGenerationRef
+      ) {
+        return { committed: false, reason: "wrong_state" };
+      }
+      if (row.owner_token !== value.ownerToken) return { committed: false, reason: "lost_owner" };
+      if (row.state === "revoked") return { committed: false, reason: "revoked" };
+      if (row.state !== "response_written" || row.intent_state !== "pending") {
+        return { committed: false, reason: "wrong_state" };
+      }
+      if (row.expires_at <= value.now) return { committed: false, reason: "expired" };
+      if (row.thread_id !== value.threadId || row.chat_id !== value.chatId) {
+        return { committed: false, reason: "mapping_changed" };
+      }
+      const liveMapping = this.#db
+        .prepare<[string, string, string, string], { found: number }>(`
+          SELECT 1 AS found
+          FROM chats
+          INNER JOIN threads ON threads.thread_id = chats.thread_id
+          WHERE chats.thread_id = ? AND chats.chat_id = ? AND chats.state = 'active'
+            AND threads.project_key = ? AND threads.cwd = ?
+        `)
+        .get(value.threadId, value.chatId, value.projectKey, value.expectedMappingCwd);
+      if (liveMapping === undefined) return { committed: false, reason: "mapping_changed" };
+      if (
+        row.project_ref !== value.projectRef ||
+        row.mapping_cwd_fingerprint !== value.mappingCwdFingerprint ||
+        row.protocol_method !== value.protocolMethod
+      ) {
+        return { committed: false, reason: "snapshot_changed" };
+      }
+      if (row.operation_fingerprint !== value.finalOperationFingerprint) {
+        return { committed: false, reason: "snapshot_changed" };
+      }
+
+      this.#db
+        .prepare<[string, string, string, number]>(`
+          INSERT INTO approval_rules (
+            project_ref, fingerprint, decision, protocol_method, decision_family, created_at
+          ) VALUES (?, ?, 'allow', ?, 'once', ?)
+          ON CONFLICT(project_ref, fingerprint) DO NOTHING
+        `)
+        .run(value.projectRef, value.finalOperationFingerprint, value.protocolMethod, value.now);
+      const persistedRule = this.#db
+        .prepare<
+          [string, string],
+          { decision: string; protocol_method: string; decision_family: string }
+        >(`
+          SELECT decision, protocol_method, decision_family
+          FROM approval_rules
+          WHERE project_ref = ? AND fingerprint = ?
+        `)
+        .get(value.projectRef, value.finalOperationFingerprint);
+      if (
+        persistedRule === undefined ||
+        persistedRule.decision !== "allow" ||
+        persistedRule.protocol_method !== value.protocolMethod ||
+        persistedRule.decision_family !== "once"
+      ) {
+        return { committed: false, reason: "wrong_state" };
+      }
+
+      const commitChanged = this.#db
+        .prepare<[number, string, string, string]>(`
+          UPDATE approval_rule_commits
+          SET state = 'committed', completed_at = ?
+          WHERE request_ref = ? AND approval_generation_ref = ?
+            AND owner_token = ? AND state = 'response_written'
+        `)
+        .run(value.now, value.requestRef, value.approvalGenerationRef, value.ownerToken).changes;
+      const intentChanged = this.#db
+        .prepare<[number, string, string]>(`
+          UPDATE outbound_intents
+          SET state = 'completed', completed_at = ?
+          WHERE idempotency_key = ? AND kind = 'feishu-approval'
+            AND approval_generation_ref = ? AND state = 'pending'
+        `)
+        .run(value.now, value.requestRef, value.approvalGenerationRef).changes;
+      if (commitChanged !== 1 || intentChanged !== 1) {
+        throw new Error("Exact approval rule commit lost its transactional state");
+      }
+      this.#db.prepare<[string]>("DELETE FROM outbound_intent_leases WHERE idempotency_key = ?").run(value.requestRef);
+      return { committed: true };
+    });
+    return commit.immediate(input);
+  }
+
+  revokeExactApprovalCommit(
+    requestRef: string,
+    approvalGenerationRef: string,
+    reason: string,
+    now = Date.now(),
+  ): boolean {
+    const revoke = this.#db.transaction(() =>
+      this.#db
+        .prepare<[string, number, string, string]>(`
+          UPDATE approval_rule_commits
+          SET state = 'revoked', terminal_reason = ?, completed_at = ?
+          WHERE request_ref = ? AND approval_generation_ref = ?
+            AND state IN ('responding', 'response_written')
+        `)
+        .run(reason, now, requestRef, approvalGenerationRef).changes === 1,
+    );
+    return revoke.immediate();
+  }
+
+  revokeExactApprovalGeneration(
+    approvalGenerationRef: string,
+    reason: string,
+    now = Date.now(),
+  ): number {
+    const revoke = this.#db.transaction(() =>
+      this.#db
+        .prepare<[string, number, string]>(`
+          UPDATE approval_rule_commits
+          SET state = 'revoked', terminal_reason = ?, completed_at = ?
+          WHERE approval_generation_ref = ?
+            AND state IN ('responding', 'response_written')
+        `)
+        .run(reason, now, approvalGenerationRef).changes,
+    );
+    return revoke.immediate();
+  }
+
   /** Returns only unresolved intents so callers can conservatively recover external operations after a restart. */
   findPendingOutboundIntents(kind: string): OutboundIntent[] {
     return this.#db
@@ -1667,14 +1963,21 @@ export class SyncStore {
     return { projectRef: input.projectRef, fingerprint: input.fingerprint, decision: input.decision, protocolMethod: input.protocolMethod, decisionFamily: input.decisionFamily, createdAt };
   }
 
-  findApprovalRule(projectRef: string, fingerprint: string): ApprovalRule | null {
+  findApprovalRule(
+    projectRef: string,
+    fingerprint: string,
+    protocolMethod?: string,
+    decisionFamily?: string,
+  ): ApprovalRule | null {
     const row = this.#db
-      .prepare<[string, string], { project_ref: string; fingerprint: string; decision: string; protocol_method: string; decision_family: string; created_at: number }>(`
+      .prepare<[string, string, string | null, string | null], { project_ref: string; fingerprint: string; decision: string; protocol_method: string; decision_family: string; created_at: number }>(`
         SELECT project_ref, fingerprint, decision, protocol_method, decision_family, created_at
         FROM approval_rules
         WHERE project_ref = ? AND fingerprint = ?
+          AND protocol_method = COALESCE(?, protocol_method)
+          AND decision_family = COALESCE(?, decision_family)
       `)
-      .get(projectRef, fingerprint);
+      .get(projectRef, fingerprint, protocolMethod ?? null, decisionFamily ?? null);
     return row === undefined
       ? null
       : { projectRef: row.project_ref, fingerprint: row.fingerprint, decision: row.decision, protocolMethod: row.protocol_method, decisionFamily: row.decision_family, createdAt: row.created_at };
