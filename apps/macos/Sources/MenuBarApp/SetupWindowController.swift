@@ -6,7 +6,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
     private let client: ControlClient
     private let appIdField = NSTextField()
     private let appSecretField = NSSecureTextField()
-    private let ownerOpenIdField = NSTextField()
+    private let mobileField = NSTextField()
     private let statusLabel = NSTextField(labelWithString: "")
     private let submitButton = NSButton(title: "验证并连接", target: nil, action: nil)
     private var presentationState = SetupPresentationState()
@@ -41,11 +41,12 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         let form = NSGridView(views: [
             [NSTextField(labelWithString: "App ID"), appIdField],
             [NSTextField(labelWithString: "App Secret"), appSecretField],
-            [NSTextField(labelWithString: "Owner Open ID"), ownerOpenIdField],
+            [NSTextField(labelWithString: "飞书手机号"), mobileField],
         ])
         form.column(at: 0).xPlacement = .trailing
         form.column(at: 1).width = 285
         form.rowSpacing = 12
+        mobileField.placeholderString = "13800138000 或 +41446681800"
         statusLabel.textColor = .systemRed
         statusLabel.maximumNumberOfLines = 2
         submitButton.target = self
@@ -71,9 +72,10 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func submit() {
         presentationState.appSecret = appSecretField.stringValue
+        presentationState.mobile = mobileField.stringValue
         guard presentationState.beginSubmission() else { return }
-        let payload = SetupPayload(appId: appIdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), appSecret: appSecretField.stringValue, ownerOpenId: ownerOpenIdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard !payload.appId.isEmpty, !payload.appSecret.isEmpty, !payload.ownerOpenId.isEmpty else {
+        let payload = SetupPayload(appId: appIdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), appSecret: appSecretField.stringValue, mobile: mobileField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !payload.appId.isEmpty, !payload.appSecret.isEmpty, !payload.mobile.isEmpty else {
             finish(succeeded: false, message: "请完整填写三个字段。")
             return
         }
@@ -85,7 +87,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
                 try client.configureBot(payload)
                 await self?.finish(succeeded: true, message: "")
             } catch {
-                await self?.finish(succeeded: false, message: "验证失败，请检查飞书应用配置后重试。")
+                await self?.finish(succeeded: false, message: "验证失败，请检查手机号、应用权限和数据范围后重试。")
             }
         }
     }
@@ -96,6 +98,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         statusLabel.stringValue = message
         if succeeded {
             appSecretField.stringValue = ""
+            mobileField.stringValue = ""
             close()
         }
     }

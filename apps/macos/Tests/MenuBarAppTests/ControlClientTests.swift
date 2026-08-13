@@ -25,12 +25,13 @@ final class ControlClientTests: XCTestCase {
     }
 
     func testSetupPayloadTravelsOnlyThroughStandardInput() throws {
-        // Break caught: App Secret becoming visible in argv or being omitted from the protected stdin payload.
-        let payload = SetupPayload(appId: "cli-app", appSecret: "secret-value", ownerOpenId: "ou-owner")
+        // Break caught: a phone number leaking into argv or being omitted from the protected stdin payload.
+        let payload = SetupPayload(appId: "cli-app", appSecret: "secret-value", mobile: "13800138000")
         let invocation = try ControlClient.setupInvocation(for: payload)
 
         XCTAssertEqual(invocation.arguments, ["setup", "--json-stdin"])
         XCTAssertFalse(invocation.arguments.joined().contains("secret-value"))
+        XCTAssertFalse(invocation.arguments.joined().contains("13800138000"))
         XCTAssertEqual(try JSONDecoder().decode(SetupPayload.self, from: invocation.standardInput), payload)
     }
 
@@ -41,27 +42,29 @@ final class ControlClientTests: XCTestCase {
         XCTAssertEqual(try SetupStatus.parse(Data(#"{"configured":false}"#.utf8)), SetupStatus(configured: false))
     }
 
-    func testPresentationStatePreventsDuplicateSubmissionAndClearsSecretOnSuccess() {
-        // Break caught: two setup processes racing, or the native password field retaining a promoted Secret.
-        var state = SetupPresentationState(appSecret: "secret-value")
+    func testPresentationStatePreventsDuplicateSubmissionAndClearsSensitiveFieldsOnSuccess() {
+        // Break caught: two setup processes racing, or native fields retaining a promoted Secret or phone number.
+        var state = SetupPresentationState(appSecret: "secret-value", mobile: "13800138000")
         XCTAssertTrue(state.beginSubmission())
         XCTAssertFalse(state.beginSubmission())
         state.finishSubmission(succeeded: true)
         XCTAssertFalse(state.isSubmitting)
         XCTAssertEqual(state.appSecret, "")
+        XCTAssertEqual(state.mobile, "")
     }
 
     func testPresentationStateRetainsFieldsForRetryAfterFailure() {
         // Break caught: a validation failure discarding the form before the user can correct it.
-        var state = SetupPresentationState(appSecret: "secret-value")
+        var state = SetupPresentationState(appSecret: "secret-value", mobile: "13800138000")
         XCTAssertTrue(state.beginSubmission())
         state.finishSubmission(succeeded: false)
         XCTAssertFalse(state.isSubmitting)
         XCTAssertEqual(state.appSecret, "secret-value")
+        XCTAssertEqual(state.mobile, "13800138000")
     }
 
     func testStandardEditingMenuRoutesCommandPasteToNativeFields() throws {
-        // Break caught: the accessory menu app swallowing Command-V in App ID, Secret, and owner fields.
+        // Break caught: the accessory menu app swallowing Command-V in App ID, Secret, and phone fields.
         let menu = EditingMenuFactory.make()
         let editMenu = try XCTUnwrap(menu.items.first?.submenu)
         let paste = try XCTUnwrap(editMenu.items.first(where: { $0.action == #selector(NSText.paste(_:)) }))

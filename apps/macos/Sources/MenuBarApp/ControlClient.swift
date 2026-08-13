@@ -3,7 +3,7 @@ import Foundation
 struct SetupPayload: Codable, Equatable {
     let appId: String
     let appSecret: String
-    let ownerOpenId: String
+    let mobile: String
 }
 
 struct SetupStatus: Codable, Equatable {
@@ -21,6 +21,7 @@ struct SetupInvocation: Equatable {
 
 struct SetupPresentationState: Equatable {
     var appSecret: String = ""
+    var mobile: String = ""
     private(set) var isSubmitting = false
 
     static func shouldAutoPresent(_ status: SetupStatus) -> Bool { !status.configured }
@@ -33,7 +34,10 @@ struct SetupPresentationState: Equatable {
 
     mutating func finishSubmission(succeeded: Bool) {
         isSubmitting = false
-        if succeeded { appSecret = "" }
+        if succeeded {
+            appSecret = ""
+            mobile = ""
+        }
     }
 }
 
@@ -69,6 +73,7 @@ enum MenuAction {
 
 enum ControlClientError: Error {
     case failed(Int32, Data)
+    case setupNotConfigured
 }
 
 final class ControlClient: @unchecked Sendable {
@@ -100,7 +105,9 @@ final class ControlClient: @unchecked Sendable {
 
     func configureBot(_ payload: SetupPayload) throws {
         let invocation = try Self.setupInvocation(for: payload)
-        _ = try run(arguments: invocation.arguments, standardInput: invocation.standardInput)
+        guard try SetupStatus.parse(run(arguments: invocation.arguments, standardInput: invocation.standardInput)).configured else {
+            throw ControlClientError.setupNotConfigured
+        }
     }
 
     func status() throws -> BridgeMenuStatus {
