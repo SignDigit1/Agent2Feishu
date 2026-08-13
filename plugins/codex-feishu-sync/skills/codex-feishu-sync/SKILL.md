@@ -12,9 +12,9 @@ CTL="$HOME/Library/Application Support/Codex Feishu Sync/bin/codex-feishu-ctl"
 "$CTL" status --json
 ```
 
-For first-time setup, use the macOS menu-bar action `配置机器人…`. The native window sends the App Secret only through stdin to the local control process, which stores it in macOS Keychain. Use the terminal `setup` command only as a recovery fallback when the menu app cannot open.
+For first-time setup, direct the user to the macOS menu-bar action `配置机器人…` and have them enter App ID, App Secret, and their Feishu phone number in the native window. Use 11 digits for mainland China numbers and include the `+` country/region code for overseas numbers. The native window sends the App Secret only through stdin to the local control process, which stores it in macOS Keychain. Use the terminal `setup` command only as a recovery fallback when the menu app cannot open.
 
-Use `pause`/`resume` for global synchronization, `project` for project selection, `project --permissions` for access settings, `replace-bot` for a two-phase robot change, and `doctor --logs --redacted` for diagnostics. Never request or print App Secret; setup writes it from stdin to macOS Keychain.
+Use `pause`/`resume` for global synchronization, `project` for project selection, `project --permissions` for access settings, `replace-bot` for a two-phase robot change, and `doctor --logs --redacted` for diagnostics. Never request or print App Secret or the user's phone number; setup accepts them only through the native window and writes the secret from stdin to macOS Keychain.
 
 When diagnosing:
 
