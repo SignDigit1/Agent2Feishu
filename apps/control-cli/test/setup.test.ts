@@ -20,8 +20,12 @@ class MemoryKeychain implements CredentialStore {
   readonly values = new Map<string, Uint8Array>();
   readonly operations: string[] = [];
 
+  constructor(private readonly onOperation?: (operation: string) => void) {}
+
   async set(service: string, secret: Uint8Array): Promise<void> {
-    this.operations.push(`set:${service}`);
+    const operation = `set:${service}`;
+    this.operations.push(operation);
+    this.onOperation?.(operation);
     this.values.set(service, secret.slice());
   }
 
@@ -31,7 +35,9 @@ class MemoryKeychain implements CredentialStore {
   }
 
   async delete(service: string): Promise<void> {
-    this.operations.push(`delete:${service}`);
+    const operation = `delete:${service}`;
+    this.operations.push(operation);
+    this.onOperation?.(operation);
     this.values.delete(service);
   }
 }
@@ -39,6 +45,7 @@ class MemoryKeychain implements CredentialStore {
 function robot(overrides: Partial<RobotSetupGateway> = {}): RobotSetupGateway {
   return {
     validateCredentials: vi.fn(async () => ({ botOpenId: "ou-new-bot" })),
+    lookupOwnerByMobile: vi.fn(async () => ({ ownerOpenId: "ou-resolved-owner" })),
     confirmOwner: vi.fn(async () => true),
     pauseIngress: vi.fn(async () => undefined),
     resumeIngress: vi.fn(async () => undefined),
@@ -68,22 +75,65 @@ describe("secure setup and robot replacement", () => {
     expect(JSON.stringify([...keychain.values.keys()])).not.toContain("secret-value");
   });
 
-  it("validates staged setup before promoting active keys and owner binding", async () => {
-    // Break caught: activating unverified credentials or losing owner/install identity during promotion.
-    const keychain = new MemoryKeychain();
-    const gateway = robot();
-    const writeConfig = vi.fn(async () => undefined);
+  it("uses the owner lookup after validating staged credentials before promoting", async () => {
+    // Break caught: initial setup accepting a caller-provided owner Open ID instead of resolving its mobile through Feishu.
+    const operations: string[] = [];
+    const keychain = new MemoryKeychain((operation) => {
+      if (operation === `set:${KEYCHAIN_SERVICES.stagedAppId}`) operations.push("stage");
+      if (operation === `set:${KEYCHAIN_SERVICES.appId}`) operations.push("promote");
+    });
+    const gateway = robot({
+      validateCredentials: vi.fn(async () => {
+        operations.push("validateCredentials");
+        return { botOpenId: "ou-new-bot" };
+      }),
+      lookupOwnerByMobile: vi.fn(async () => {
+        operations.push("lookupOwnerByMobile");
+        return { ownerOpenId: "ou-resolved-owner" };
+      }),
+    });
+    const writeConfig = vi.fn(async () => {
+      operations.push("writeConfig");
+    });
     const setup = new SetupController({ keychain, robot: gateway, writeConfig, createInstallNonce: () => "nonce-redacted" });
 
-    await setup.setup({ appId: "cli_new", appSecret: "secret-value", ownerOpenId: "ou-owner" });
+    await setup.setup({ appId: "cli_new", appSecret: "secret-value", mobile: "+8613812345678" });
 
     expect(gateway.validateCredentials).toHaveBeenCalledWith({ appId: "cli_new", appSecret: "secret-value" });
-    expect(gateway.confirmOwner).toHaveBeenCalledWith({ ownerOpenId: "ou-owner", botOpenId: "ou-new-bot" });
+    expect(gateway.lookupOwnerByMobile).toHaveBeenCalledWith({ appId: "cli_new", appSecret: "secret-value", mobile: "+8613812345678" });
+    expect(gateway.confirmOwner).not.toHaveBeenCalled();
     expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.appSecret)!)).toEqual(Buffer.from("secret-value"));
-    expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.ownerOpenId)!)).toEqual(Buffer.from("ou-owner"));
+    expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.ownerOpenId)!)).toEqual(Buffer.from("ou-resolved-owner"));
     expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.installNonce)!)).toEqual(Buffer.from("nonce-redacted"));
     expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppSecret)).toBe(false);
     expect(JSON.stringify(writeConfig.mock.calls)).not.toContain("secret-value");
+    expect(operations).toEqual(["stage", "validateCredentials", "lookupOwnerByMobile", "promote", "writeConfig"]);
+  });
+
+  it.each([
+    ["bot validation failure", robot({ validateCredentials: vi.fn(async () => { throw new Error("validation failed"); }) })],
+    ["owner lookup failure", robot({ lookupOwnerByMobile: vi.fn(async () => { throw new Error("Unable to resolve Feishu owner"); }) })],
+    ["config write failure", robot()],
+  ])("removes staged keys and restores active keys after %s", async (name, gateway) => {
+    // Break caught: a failed setup replacing any byte of an existing active binding or leaving staged credentials behind.
+    const keychain = new MemoryKeychain();
+    const active = new Map([
+      [KEYCHAIN_SERVICES.appId, Buffer.from("cli-previous")],
+      [KEYCHAIN_SERVICES.appSecret, Buffer.from("previous-secret")],
+      [KEYCHAIN_SERVICES.ownerOpenId, Buffer.from("ou-previous-owner")],
+      [KEYCHAIN_SERVICES.installNonce, Buffer.from("previous-nonce")],
+    ]);
+    for (const [service, value] of active) keychain.values.set(service, value);
+    const writeConfig = vi.fn(async () => {
+      if (name === "config write failure") throw new Error("config write failed");
+    });
+    const setup = new SetupController({ keychain, robot: gateway, writeConfig });
+
+    await expect(setup.setup({ appId: "cli-new", appSecret: "new-secret", mobile: "+8613812345678" })).rejects.toThrow();
+
+    expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppId)).toBe(false);
+    expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppSecret)).toBe(false);
+    for (const [service, expected] of active) expect(keychain.values.get(service)).toEqual(expected);
   });
 
   it("pauses, marks unmovable chats, confirms, promotes, reconnects, and resumes replacement", async () => {
@@ -122,7 +172,7 @@ describe("secure setup and robot replacement", () => {
     expect(CONTROL_COMMANDS).toContain("replace-bot");
   });
 
-  it("runs installed setup without writing the App Secret outside Keychain", async () => {
+  it("runs installed setup from a mobile without writing the App Secret outside Keychain", async () => {
     // Break caught: the installed `setup` command being a placeholder that can never configure the daemon.
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-setup-"));
     const keychain = new MemoryKeychain();
@@ -130,18 +180,43 @@ describe("secure setup and robot replacement", () => {
     const result = await runInstalledSetup({
       applicationSupportDirectory: root,
       keychain,
-      prompt: vi.fn(async (label) => label === "App ID" ? "cli-app" : "ou-owner"),
+      prompt: vi.fn(async (label) => label === "App ID" ? "cli-app" : "+8613812345678"),
       promptSecret: vi.fn(async () => "secret-value"),
-      confirm: vi.fn(async () => true),
       requestBotInfo: vi.fn(async () => ({ code: 0, bot: { open_id: "ou-bot", activate_status: 2 } })),
+      requestOwnerLookup: vi.fn(async () => ({ code: 0, data: { user_list: [{ user_id: "ou_owner", status: { is_activated: true } }] } })),
       restart,
     });
 
-    expect(result).toEqual({ botOpenId: "ou-bot" });
+    expect(result).toEqual({ configured: true });
     expect(restart).toHaveBeenCalledOnce();
     expect(await readFile(path.join(root, "config.json"), "utf8")).toBe('{"botOpenId":"ou-bot"}\n');
     expect(await readFile(path.join(root, "config.json"), "utf8")).not.toContain("secret-value");
     expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.appSecret)!)).toEqual(Buffer.from("secret-value"));
+  });
+
+  it("removes staged keys and preserves active keys when Feishu returns a malformed owner lookup response", async () => {
+    // Break caught: malformed official lookup data promoting a new app or overwriting a working active binding.
+    const keychain = new MemoryKeychain();
+    const active = new Map([
+      [KEYCHAIN_SERVICES.appId, Buffer.from("cli-previous")],
+      [KEYCHAIN_SERVICES.appSecret, Buffer.from("previous-secret")],
+      [KEYCHAIN_SERVICES.ownerOpenId, Buffer.from("ou-previous-owner")],
+      [KEYCHAIN_SERVICES.installNonce, Buffer.from("previous-nonce")],
+    ]);
+    for (const [service, value] of active) keychain.values.set(service, value);
+
+    await expect(runInstalledSetup({
+      keychain,
+      prompt: async (label) => label === "App ID" ? "cli-new" : "+8613812345678",
+      promptSecret: async () => "new-secret",
+      requestBotInfo: async () => ({ code: 0, bot: { open_id: "ou-bot", activate_status: 2 } }),
+      requestOwnerLookup: async () => ({ code: 0, data: { user_list: [] } }),
+      restart: async () => undefined,
+    })).rejects.toThrow(/Unable to resolve Feishu owner/u);
+
+    expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppId)).toBe(false);
+    expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppSecret)).toBe(false);
+    for (const [service, expected] of active) expect(keychain.values.get(service)).toEqual(expected);
   });
 
   it("reports only whether all active Keychain credentials are configured", async () => {
@@ -162,14 +237,19 @@ describe("secure setup and robot replacement", () => {
     // Break caught: GUI setup bypassing validation/Keychain promotion or persisting the Secret in config.
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-json-setup-"));
     const keychain = new MemoryKeychain();
-    const result = await runInstalledSetupJson(JSON.stringify({ appId: "cli-app", appSecret: "secret-value", ownerOpenId: "ou-owner" }), {
+    const result = await runInstalledSetupJson(JSON.stringify({ appId: "cli-app", appSecret: "secret-value", mobile: "  +8613812345678  " }), {
       applicationSupportDirectory: root,
       keychain,
       requestBotInfo: async () => ({ code: 0, bot: { open_id: "ou-bot", activate_status: 2 } }),
+      requestOwnerLookup: async (credentials, mobile) => {
+        expect(credentials).toEqual({ appId: "cli-app", appSecret: "secret-value" });
+        expect(mobile).toBe("+8613812345678");
+        return { code: 0, data: { user_list: [{ user_id: "ou_owner", status: { is_activated: true } }] } };
+      },
       restart: async () => undefined,
     });
 
-    expect(result).toEqual({ botOpenId: "ou-bot" });
+    expect(result).toEqual({ configured: true });
     expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.appSecret)!)).toEqual(Buffer.from("secret-value"));
     expect(await readFile(path.join(root, "config.json"), "utf8")).toBe('{"botOpenId":"ou-bot"}\n');
   });
@@ -178,9 +258,11 @@ describe("secure setup and robot replacement", () => {
     // Break caught: unknown, empty, or missing fields reaching Keychain from a compromised menu payload.
     for (const payload of [
       "not-json",
-      JSON.stringify({ appId: "", appSecret: "secret", ownerOpenId: "ou-owner" }),
-      JSON.stringify({ appId: "app", appSecret: "secret", ownerOpenId: "ou-owner", token: "unexpected" }),
-      JSON.stringify({ appId: "app", ownerOpenId: "ou-owner" }),
+      JSON.stringify({ appId: "", appSecret: "secret", mobile: "+8613812345678" }),
+      JSON.stringify({ appId: "app", appSecret: "secret", mobile: "+8613812345678", token: "unexpected" }),
+      JSON.stringify({ appId: "app", appSecret: "secret", ownerOpenId: "ou-owner" }),
+      JSON.stringify({ appId: "app", appSecret: "secret", mobile: "   " }),
+      JSON.stringify({ appId: "app", mobile: "+8613812345678" }),
     ]) {
       const keychain = new MemoryKeychain();
       await expect(runInstalledSetupJson(payload, { keychain })).rejects.toThrow(/Invalid setup request/u);

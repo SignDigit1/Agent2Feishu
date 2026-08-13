@@ -11,9 +11,17 @@ import { fileURLToPath } from "node:url";
 
 import { Client } from "@larksuiteoapi/node-sdk";
 import { CredentialManager, KEYCHAIN_SERVICES, KeychainHelperClient, type CredentialStore } from "@codex-feishu/bridge/credentials";
+import { normalizeFeishuMobile, parseOwnerLookupResponse, requestOfficialOwnerLookup } from "./owner-lookup.js";
 
 export const CONTROL_COMMANDS = ["setup", "replace-bot", "status", "pause", "resume", "project", "doctor"] as const;
 export type ControlCommand = (typeof CONTROL_COMMANDS)[number];
+
+const ACTIVE_KEYCHAIN_SERVICES = [
+  KEYCHAIN_SERVICES.appId,
+  KEYCHAIN_SERVICES.appSecret,
+  KEYCHAIN_SERVICES.ownerOpenId,
+  KEYCHAIN_SERVICES.installNonce,
+] as const;
 
 export interface ControlRuntime {
   status(): Promise<unknown>;
@@ -45,6 +53,7 @@ export async function dispatchControlCommand(argv: string[], runtime: ControlRun
 
 export interface RobotSetupGateway {
   validateCredentials(input: { appId: string; appSecret: string }): Promise<{ botOpenId: string }>;
+  lookupOwnerByMobile(input: { appId: string; appSecret: string; mobile: string }): Promise<{ ownerOpenId: string }>;
   confirmOwner(input: { ownerOpenId: string; botOpenId: string }): Promise<boolean>;
   pauseIngress(): Promise<void>;
   resumeIngress(): Promise<void>;
@@ -64,12 +73,14 @@ export interface SetupControllerOptions {
 
 export class SetupController {
   readonly #credentials: CredentialManager;
+  readonly #keychain: CredentialStore;
   readonly #robot: RobotSetupGateway;
   readonly #writeConfig: SetupControllerOptions["writeConfig"];
   readonly #createInstallNonce: () => string;
 
   constructor(options: SetupControllerOptions) {
     this.#credentials = new CredentialManager(options.keychain);
+    this.#keychain = options.keychain;
     this.#robot = options.robot;
     this.#writeConfig = options.writeConfig;
     this.#createInstallNonce = options.createInstallNonce ?? randomUUID;
@@ -79,20 +90,34 @@ export class SetupController {
     return this.#credentials.stage(input);
   }
 
-  async setup(input: { appId: string; appSecret: string; ownerOpenId: string }): Promise<{ botOpenId: string }> {
+  async setup(input: { appId: string; appSecret: string; mobile: string }): Promise<{ botOpenId: string }> {
+    const activeCredentials = await this.#captureActiveCredentials();
+    let promotionAttempted = false;
     await this.stageCredentials(input);
     try {
       const identity = await this.#robot.validateCredentials({ appId: input.appId, appSecret: input.appSecret });
-      if (!(await this.#robot.confirmOwner({ ownerOpenId: input.ownerOpenId, botOpenId: identity.botOpenId }))) {
-        throw new Error("Owner confirmation was declined");
-      }
-      await this.#credentials.promote({ ownerOpenId: input.ownerOpenId, installNonce: this.#createInstallNonce() });
+      const { ownerOpenId } = await this.#robot.lookupOwnerByMobile({ appId: input.appId, appSecret: input.appSecret, mobile: input.mobile });
+      promotionAttempted = true;
+      await this.#credentials.promote({ ownerOpenId, installNonce: this.#createInstallNonce() });
       await this.#writeConfig({ botOpenId: identity.botOpenId });
       return identity;
     } catch (error) {
       await this.#credentials.discardStaged().catch(() => undefined);
+      if (promotionAttempted) await this.#restoreActiveCredentials(activeCredentials).catch(() => undefined);
       throw error;
     }
+  }
+
+  async #captureActiveCredentials(): Promise<Map<string, Uint8Array | null>> {
+    const entries = await Promise.all(ACTIVE_KEYCHAIN_SERVICES.map(async (service) => [service, await this.#keychain.get(service)] as const));
+    return new Map(entries.map(([service, value]) => [service, value?.slice() ?? null]));
+  }
+
+  async #restoreActiveCredentials(values: Map<string, Uint8Array | null>): Promise<void> {
+    await Promise.all([...values].map(async ([service, value]) => {
+      if (value === null) await this.#keychain.delete(service);
+      else await this.#keychain.set(service, value);
+    }));
   }
 
   async replaceBot(input: { appId: string; appSecret: string; ownerOpenId: string }): Promise<{ replaced: boolean; awaitingManualBot: string[] }> {
@@ -130,10 +155,10 @@ export class SetupController {
 export interface InstalledSetupOptions {
   applicationSupportDirectory?: string;
   keychain?: CredentialStore;
-  prompt?(label: "App ID" | "Owner Open ID"): Promise<string>;
+  prompt?(label: "App ID" | "Feishu Mobile"): Promise<string>;
   promptSecret?(): Promise<string>;
-  confirm?(input: { ownerOpenId: string; botOpenId: string }): Promise<boolean>;
   requestBotInfo?(credentials: { appId: string; appSecret: string }): Promise<unknown>;
+  requestOwnerLookup?(credentials: { appId: string; appSecret: string }, mobile: string): Promise<unknown>;
   restart?(): Promise<void>;
 }
 
@@ -147,7 +172,7 @@ export async function readInstalledSetupStatus(store: CredentialStore): Promise<
   return { configured: values.every((value) => value !== null && value.byteLength > 0) };
 }
 
-export async function runInstalledSetupJson(text: string, options: InstalledSetupOptions = {}): Promise<{ botOpenId: string }> {
+export async function runInstalledSetupJson(text: string, options: InstalledSetupOptions = {}): Promise<{ configured: true }> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -157,35 +182,35 @@ export async function runInstalledSetupJson(text: string, options: InstalledSetu
   if (!isStrictSetupInput(parsed)) throw new Error("Invalid setup request");
   return runInstalledSetup({
     ...options,
-    prompt: async (label) => label === "App ID" ? parsed.appId : parsed.ownerOpenId,
+    prompt: async (label) => label === "App ID" ? parsed.appId : parsed.mobile,
     promptSecret: async () => parsed.appSecret,
-    confirm: async () => true,
   });
 }
 
-function isStrictSetupInput(value: unknown): value is { appId: string; appSecret: string; ownerOpenId: string } {
+function isStrictSetupInput(value: unknown): value is { appId: string; appSecret: string; mobile: string } {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).sort().join(",") !== "appId,appSecret,ownerOpenId") return false;
-  return [record.appId, record.appSecret, record.ownerOpenId].every((field) => typeof field === "string" && field.trim() !== "");
+  if (Object.keys(record).sort().join(",") !== "appId,appSecret,mobile") return false;
+  return [record.appId, record.appSecret, record.mobile].every((field) => typeof field === "string" && field.trim() !== "");
 }
 
-export async function runInstalledSetup(options: InstalledSetupOptions = {}): Promise<{ botOpenId: string }> {
+export async function runInstalledSetup(options: InstalledSetupOptions = {}): Promise<{ configured: true }> {
   const support = options.applicationSupportDirectory ?? path.join(homedir(), "Library", "Application Support", "Codex Feishu Sync");
   const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
   const keychain = options.keychain ?? new KeychainHelperClient(path.resolve(moduleDirectory, "../bin/codex-feishu-keychain"));
   const prompt = options.prompt ?? promptText;
   const appId = (await prompt("App ID")).trim();
   const appSecret = await (options.promptSecret ?? promptHiddenSecret)();
-  const ownerOpenId = (await prompt("Owner Open ID")).trim();
-  if (!appId || !appSecret || !ownerOpenId) throw new Error("App ID, App Secret, and owner Open ID are required");
+  const mobile = normalizeFeishuMobile(await prompt("Feishu Mobile"));
+  if (!appId || !appSecret.trim()) throw new Error("App ID, App Secret, and Feishu Mobile are required");
   const requestBotInfo = options.requestBotInfo ?? requestOfficialBotInfo;
-  const confirm = options.confirm ?? confirmOwnerBinding;
+  const requestOwnerLookup = options.requestOwnerLookup ?? requestOfficialOwnerLookup;
   const controller = new SetupController({
     keychain,
     robot: {
       validateCredentials: async (credentials) => parseBotInfo(await requestBotInfo(credentials)),
-      confirmOwner: confirm,
+      lookupOwnerByMobile: async ({ appId, appSecret, mobile: ownerMobile }) => parseOwnerLookupResponse(await requestOwnerLookup({ appId, appSecret }, ownerMobile)),
+      confirmOwner: async () => false,
       pauseIngress: async () => undefined,
       resumeIngress: async () => undefined,
       reconnect: async () => undefined,
@@ -202,15 +227,15 @@ export async function runInstalledSetup(options: InstalledSetupOptions = {}): Pr
       await rename(temporary, path.join(support, "config.json"));
     },
   });
-  const result = await controller.setup({ appId, appSecret, ownerOpenId });
+  await controller.setup({ appId, appSecret, mobile });
   await (options.restart ?? restartInstalledBridge)();
-  return result;
+  return { configured: true as const };
 }
 
 function parseBotInfo(value: unknown): { botOpenId: string } {
-  const response = value as { code?: unknown; msg?: unknown; bot?: { open_id?: unknown; activate_status?: unknown } };
+  const response = value as { code?: unknown; bot?: { open_id?: unknown; activate_status?: unknown } };
   if (response.code !== 0 || typeof response.bot?.open_id !== "string" || response.bot.open_id === "") {
-    throw new Error(`Unable to validate Feishu bot credentials${typeof response.msg === "string" ? `: ${response.msg}` : ""}`);
+    throw new Error("Unable to validate Feishu bot credentials");
   }
   if (response.bot.activate_status !== 2) throw new Error("Feishu bot is not active in this tenant");
   return { botOpenId: response.bot.open_id };
@@ -228,11 +253,6 @@ async function promptText(label: string): Promise<string> {
   } finally {
     readline.close();
   }
-}
-
-async function confirmOwnerBinding(input: { ownerOpenId: string; botOpenId: string }): Promise<boolean> {
-  const answer = await promptText(`Bind owner ${input.ownerOpenId} to bot ${input.botOpenId}? [y/N]`);
-  return /^(?:y|yes)$/iu.test(answer.trim());
 }
 
 async function promptHiddenSecret(): Promise<string> {

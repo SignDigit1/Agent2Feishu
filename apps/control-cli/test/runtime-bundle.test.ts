@@ -19,10 +19,19 @@ it("runs the installed setup-status command without loading TypeScript sources",
   await chmod(helper, 0o700);
   await symlink(path.join(workspaceRoot, "apps/control-cli/dist/main.js"), installedEntry);
 
-  const result = await execFileAsync(process.execPath, [installedEntry, "setup", "--status", "--json"], {
-    env: { ...process.env, CODEX_FEISHU_KEYCHAIN_HELPER: helper },
+  const fixtureMobile = "+8613812345678";
+  const fixtureSecret = "secret-value";
+  const argv = [installedEntry, "setup", "--status", "--json"];
+  const environmentAdditions = { CODEX_FEISHU_KEYCHAIN_HELPER: helper };
+  const configJson = JSON.stringify({ botOpenId: "ou-bot" });
+  const result = await execFileAsync(process.execPath, argv, {
+    env: { ...process.env, ...environmentAdditions },
   });
 
   expect(result.stderr).toBe("");
   expect(JSON.parse(result.stdout)).toEqual({ configured: false });
+  for (const artifact of [JSON.stringify(argv), JSON.stringify(environmentAdditions), configJson, result.stdout, result.stderr]) {
+    expect(artifact).not.toContain(fixtureMobile);
+    expect(artifact).not.toContain(fixtureSecret);
+  }
 });
