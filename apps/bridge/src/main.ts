@@ -74,6 +74,8 @@ export interface ProductionBridgeOptions {
   createClient?(credentials: { appId: string; appSecret: string }): Pick<Client, "im" | "cardkit">;
   startAppServer?(): Promise<CodexAppServer>;
   createApprovalConnectionId?(): string;
+  /** Raw id of one explicitly known disconnected App Server generation. */
+  recoverApprovalConnectionId?: string;
   probeCompatibility?(appServer: CodexAppServer): Promise<{ mode: "full" | "outbound-only" }>;
   warn?(message: string): void;
   createChannel?(input: ConstructorParameters<typeof FeishuChannelAdapter>[0]): Pick<FeishuChannelAdapter, "connect" | "close">;
@@ -172,6 +174,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       codex: appServer,
       sendCard: sendApprovalCard,
       approvalConnectionId,
+      recoverApprovalConnectionId: options.recoverApprovalConnectionId,
     });
     unsubscribe = appServer.onNotification((notification) => {
       if (!acceptingNotifications) return;

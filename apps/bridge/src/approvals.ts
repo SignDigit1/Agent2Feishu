@@ -44,7 +44,7 @@ export function requireSecondConfirmation(current: AccessMode, target: AccessMod
   return current !== "full-access" && target === "full-access";
 }
 
-type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "saveApprovalRule" | "findApprovalRule">;
+type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "claimExactApprovalResponse" | "markExactApprovalResponseWritten" | "commitExactRuleFromApproval" | "revokeExactApprovalCommit" | "revokeExactApprovalGeneration" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "findApprovalRule">;
 type RequestId = string | number;
 type ApprovalResponse = Record<string, unknown>;
 
@@ -92,8 +92,15 @@ interface PendingApproval {
   proposedExecpolicyAmendment: unknown;
   requestedPermissions: Record<string, unknown> | null;
   operation: ExactOperation | null;
+  mapping: ActiveMapping;
   expiresAt: number;
   state: "preparing" | "pending" | "validating" | "resolving" | "resolved" | "responded_needs_repair" | "expired" | "needs_confirmation";
+}
+
+interface ActiveMapping {
+  chatId: string;
+  projectKey: string;
+  cwd: string | null;
 }
 
 interface ExactOperation {
@@ -113,6 +120,7 @@ const trustedCanonicalCwds = new WeakSet<TrustedCanonicalCwd>();
 
 type ResponseFinalization =
   | { state: "responded" }
+  | { state: "unresolved" }
   | { state: "retryable" | "ambiguous"; error: unknown };
 
 interface PersistedPendingApproval {
@@ -420,7 +428,9 @@ export class ApprovalManager {
     this.#randomId = options.randomId ?? randomUUID;
     this.#approvalTtlMs = options.approvalTtlMs ?? 60_000;
     if (options.recoverApprovalConnectionId !== undefined) {
-      this.#store.markPendingApprovalGenerationNeedsConfirmation(approvalGenerationRef(options.recoverApprovalConnectionId));
+      const recoveredGenerationRef = approvalGenerationRef(options.recoverApprovalConnectionId);
+      this.#store.revokeExactApprovalGeneration(recoveredGenerationRef, "disconnected_generation", this.#now());
+      this.#store.markPendingApprovalGenerationNeedsConfirmation(recoveredGenerationRef);
     }
   }
 
@@ -429,8 +439,26 @@ export class ApprovalManager {
     if (notification.method === "serverRequest/resolved") {
       const rawRequestId = notification.params.requestId;
       if (typeof rawRequestId === "string" || typeof rawRequestId === "number") {
-        const pending = this.#pending.get(approvalRequestRef(this.#approvalGenerationRef, requestIdKey(rawRequestId)));
-        if (pending?.state === "preparing" || pending?.state === "pending" || pending?.state === "validating" || pending?.state === "resolving") pending.state = "resolved";
+        const requestRef = approvalRequestRef(this.#approvalGenerationRef, requestIdKey(rawRequestId));
+        const failures: unknown[] = [];
+        try {
+          this.#store.revokeExactApprovalCommit(requestRef, this.#approvalGenerationRef, "server_resolved", this.#now());
+        } catch (error) {
+          failures.push(error);
+        }
+        try {
+          const intent = this.#store.findApprovalIntent(requestRef, this.#approvalGenerationRef);
+          if (intent?.state === "pending") {
+            this.#store.completeApprovalIntent(requestRef, this.#approvalGenerationRef, { decision: "server_resolved" }, this.#now());
+          }
+        } catch (error) {
+          failures.push(error);
+        }
+        const pending = this.#pending.get(requestRef);
+        if (pending?.state === "preparing" || pending?.state === "pending" || pending?.state === "validating" || pending?.state === "resolving" || pending?.state === "responded_needs_repair") {
+          pending.state = "resolved";
+        }
+        if (failures.length > 0) throw new AggregateError(failures, "Approval server resolution failed");
       }
       return;
     }
@@ -459,27 +487,20 @@ export class ApprovalManager {
       availableDecisions: availableDecisions(params, notification.method, kind, proposedExecpolicyAmendment), proposedExecpolicyAmendment,
       requestedPermissions: kind === "permissions" && isRecord(params.permissions) ? params.permissions : null,
       operation: null,
+      mapping: bound,
       expiresAt, state: "preparing",
     };
     // Reserve before filesystem I/O so duplicate notifications and
     // serverRequest/resolved share one authorization lifecycle.
     this.#pending.set(requestRef, pending);
-    pending.operation = await operationFor(notification.method, params, bound.cwd, this.#realpath);
-    if (pending.state !== "preparing") return;
-    if (this.#now() >= expiresAt) {
-      pending.state = "expired";
-      return;
-    }
-    const currentMapping = this.#mappingForThread(threadId);
-    if (currentMapping === null || currentMapping.chatId !== bound.chatId ||
-      currentMapping.projectKey !== bound.projectKey || currentMapping.cwd !== bound.cwd) {
-      pending.state = "resolved";
-      return;
-    }
+    pending.operation = proposedExecpolicyAmendment === null
+      ? await operationFor(notification.method, params, bound.cwd, this.#realpath)
+      : null;
+    if (!this.#applyFence(pending, "preparing")) return;
     pending.state = "pending";
     if (pending.operation !== null) {
       const matches = await this.#operationSnapshotMatches(pending);
-      if (pending.state !== "pending") return;
+      if (!this.#applyFence(pending, "pending")) return;
       if (!matches) pending.operation = null;
     }
     if (!this.#persistPending(pending)) {
@@ -491,11 +512,7 @@ export class ApprovalManager {
       const rule = fingerprint === null ? null : this.#store.findApprovalRule(projectRef(pending.projectKey), fingerprint);
       if (fingerprint !== null && hasOnceCapability(pending) && rule?.decision === "allow" && rule.protocolMethod === pending.method && rule.decisionFamily === "once") {
         const matches = await this.#operationSnapshotMatches(pending);
-        if (pending.state !== "pending") return;
-        if (this.#now() >= pending.expiresAt) {
-          pending.state = "expired";
-          return;
-        }
+        if (!this.#applyFence(pending, "pending")) return;
         if (matches) {
           const finalized = await this.#respondAndFinalize(
             pending,
@@ -510,11 +527,13 @@ export class ApprovalManager {
     }
     if (pending.operation !== null) {
       const matches = await this.#operationSnapshotMatches(pending);
-      if (pending.state !== "pending") return;
+      if (!this.#applyFence(pending, "pending")) return;
       if (!matches) pending.operation = null;
     }
+    if (!this.#applyFence(pending, "pending")) return;
     try {
       await this.#sendApprovalCard(pending, params);
+      this.#applyFence(pending, "pending");
     } catch (error) {
       this.#pending.delete(requestRef);
       throw error;
@@ -546,7 +565,7 @@ export class ApprovalManager {
     if (input.chatId !== pending.chatId || this.#mappingForThread(threadId)?.chatId !== input.chatId) return { accepted: false, reason: "unmapped_chat" };
     if (pending.state !== "pending") return { accepted: false, reason: "unresolved" };
     if (this.#now() >= pending.expiresAt) {
-      pending.state = "expired";
+      this.#revokePending(pending, "expired", "expired");
       this.#store.appendAuditEvent({ kind: "approval_expired", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey } });
       return { accepted: false, reason: "expired" };
     }
@@ -558,10 +577,15 @@ export class ApprovalManager {
       // both cross the final authorization fence.
       pending.state = "validating";
       const matches = await this.#operationSnapshotMatches(pending);
-      if (pending.state !== "validating") return { accepted: false, reason: "unresolved" };
+      if (!this.#applyFence(pending, "validating")) {
+        if (this.#now() >= pending.expiresAt) return { accepted: false, reason: "expired" };
+        if (!this.#mappingMatches(pending)) return { accepted: false, reason: "unsupported" };
+        return { accepted: false, reason: "unresolved" };
+      }
       if (!matches || this.#now() >= pending.expiresAt) {
         pending.operation = null;
-        pending.state = this.#now() < pending.expiresAt ? "pending" : "expired";
+        if (this.#now() < pending.expiresAt) pending.state = "pending";
+        else this.#revokePending(pending, "expired", "expired");
         return { accepted: false, reason: matches ? "expired" : "unsupported" };
       }
       pending.state = "pending";
@@ -570,6 +594,7 @@ export class ApprovalManager {
     if (response === null) return { accepted: false, reason: "unsupported" };
     const finalized = await this.#respondAndFinalize(pending, response, decision);
     if (finalized.state === "responded") return { accepted: true };
+    if (finalized.state === "unresolved") return { accepted: false, reason: "unresolved" };
     throw finalized.error;
   }
 
@@ -595,12 +620,17 @@ export class ApprovalManager {
   close(): void {
     const failures: unknown[] = [];
     try {
+      this.#store.revokeExactApprovalGeneration(this.#approvalGenerationRef, "close", this.#now());
+    } catch (error) {
+      failures.push(error);
+    }
+    try {
       this.#store.markPendingApprovalGenerationNeedsConfirmation(this.#approvalGenerationRef);
     } catch (error) {
       failures.push(error);
     }
     for (const pending of this.#pending.values()) {
-      if (pending.state === "preparing" || pending.state === "pending" || pending.state === "validating" || pending.state === "resolving") {
+      if (pending.state === "preparing" || pending.state === "pending" || pending.state === "validating" || pending.state === "resolving" || pending.state === "responded_needs_repair") {
         pending.state = "expired";
         try {
           this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey } });
@@ -631,6 +661,75 @@ export class ApprovalManager {
       : null;
   }
 
+  #mappingMatches(pending: PendingApproval): boolean {
+    const current = this.#mappingForThread(pending.threadId);
+    return current !== null && current.chatId === pending.mapping.chatId &&
+      current.projectKey === pending.mapping.projectKey && current.cwd === pending.mapping.cwd;
+  }
+
+  #revokePending(
+    pending: PendingApproval,
+    reason: "expired" | "resolved",
+    durableReason: string,
+  ): void {
+    pending.state = reason;
+    this.#store.revokeExactApprovalCommit(
+      pending.requestRef,
+      pending.approvalGenerationRef,
+      durableReason,
+      this.#now(),
+    );
+    const intent = this.#store.findApprovalIntent(pending.requestRef, pending.approvalGenerationRef);
+    if (intent?.state === "pending") {
+      this.#store.markApprovalIntentNeedsConfirmation(pending.requestRef, pending.approvalGenerationRef);
+    }
+  }
+
+  #applyFence(pending: PendingApproval, expectedState: PendingApproval["state"]): boolean {
+    if (pending.state !== expectedState) return false;
+    if (this.#now() >= pending.expiresAt) {
+      this.#revokePending(pending, "expired", "expired");
+      return false;
+    }
+    if (!this.#mappingMatches(pending)) {
+      this.#revokePending(pending, "resolved", "mapping_changed");
+      return false;
+    }
+    const intent = this.#store.findApprovalIntent(pending.requestRef, pending.approvalGenerationRef);
+    if (intent !== null && intent.state !== "pending") {
+      this.#store.revokeExactApprovalCommit(
+        pending.requestRef,
+        pending.approvalGenerationRef,
+        "generation_inactive",
+        this.#now(),
+      );
+      pending.state = intent.state === "needs_confirmation" ? "needs_confirmation" : "resolved";
+      return false;
+    }
+    return true;
+  }
+
+  #terminalizeExact(pending: PendingApproval, reason: string): void {
+    try {
+      this.#store.revokeExactApprovalCommit(
+        pending.requestRef,
+        pending.approvalGenerationRef,
+        reason,
+        this.#now(),
+      );
+      const intent = this.#store.findApprovalIntent(pending.requestRef, pending.approvalGenerationRef);
+      if (intent?.state === "pending") {
+        this.#store.markApprovalIntentNeedsConfirmation(pending.requestRef, pending.approvalGenerationRef);
+      }
+    } catch {
+      // Response success is already terminal in memory. Explicit close or
+      // disconnected-generation recovery can retry the durable cleanup.
+    }
+    if (pending.state !== "resolved" && pending.state !== "expired") {
+      pending.state = "needs_confirmation";
+    }
+  }
+
   async #respond(requestId: RequestId, response: ApprovalResponse): Promise<void> {
     if (this.#codex.respondToApprovalAsync !== undefined) {
       await this.#codex.respondToApprovalAsync(requestId, response);
@@ -657,6 +756,33 @@ export class ApprovalManager {
     // Claim before the async transport boundary: a concurrent callback sees
     // `resolving` and cannot write a second response.
     pending.state = "resolving";
+    const exactOperation = decision === "always-allow-exact" ? pending.operation : null;
+    const ownerToken = exactOperation === null ? null : this.#randomId();
+    const operationFingerprint = exactOperation === null ? null : exactRuleFingerprint(pending);
+    const mappingCwdFingerprint = exactOperation === null
+      ? null
+      : createHash("sha256").update(pending.mapping.cwd ?? "").digest("hex");
+    if (exactOperation !== null && ownerToken !== null && operationFingerprint !== null && mappingCwdFingerprint !== null) {
+      const claim = this.#store.claimExactApprovalResponse({
+        requestRef: pending.requestRef,
+        approvalGenerationRef: pending.approvalGenerationRef,
+        ownerToken,
+        projectKey: pending.projectKey,
+        projectRef: projectRef(pending.projectKey),
+        threadId: pending.threadId,
+        chatId: pending.chatId,
+        expectedMappingCwd: pending.mapping.cwd ?? "",
+        mappingCwdFingerprint,
+        operationFingerprint,
+        protocolMethod: pending.method,
+        expiresAt: pending.expiresAt,
+        now: this.#now(),
+      });
+      if (!claim.claimed) {
+        pending.state = "resolved";
+        return { state: "unresolved" };
+      }
+    }
     try {
       await this.#respond(pending.requestId, response);
     } catch (error) {
@@ -664,7 +790,8 @@ export class ApprovalManager {
       // pending. A later deterministic rejection must not revive that card.
       if (pending.state !== "resolving") return { state: "retryable", error };
       if (ambiguousResponseWrite(error)) {
-        pending.state = "needs_confirmation";
+        if (ownerToken !== null) this.#terminalizeExact(pending, "response_write_ambiguous");
+        else pending.state = "needs_confirmation";
         try {
           this.#store.markApprovalIntentNeedsConfirmation(pending.requestRef, pending.approvalGenerationRef);
           this.#store.appendAuditEvent({ kind: "approval_needs_confirmation", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey, phase: "response_write" } });
@@ -672,6 +799,10 @@ export class ApprovalManager {
           // The in-memory terminal state is still the safety boundary.
         }
         return { state: "ambiguous", error };
+      }
+      if (ownerToken !== null) {
+        this.#terminalizeExact(pending, "response_write_failed");
+        return { state: "retryable", error };
       }
       pending.state = this.#now() < pending.expiresAt ? "pending" : "expired";
       try {
@@ -684,19 +815,89 @@ export class ApprovalManager {
     }
 
     const responseFence = pending.state;
+    try {
+      if (responseFence === "resolving" && !this.#applyFence(pending, "resolving")) {
+        if (ownerToken !== null) this.#terminalizeExact(pending, "post_response_fence");
+        return { state: "responded" };
+      }
+    } catch {
+      pending.state = "responded_needs_repair";
+      if (ownerToken !== null) this.#terminalizeExact(pending, "post_response_fence_failed");
+      return { state: "responded" };
+    }
+    if (ownerToken !== null) {
+      try {
+        if (!this.#store.markExactApprovalResponseWritten(
+          pending.requestRef,
+          pending.approvalGenerationRef,
+          ownerToken,
+          this.#now(),
+        )) {
+          this.#terminalizeExact(pending, "response_written_bookkeeping_lost");
+          return { state: "responded" };
+        }
+      } catch {
+        this.#terminalizeExact(pending, "response_written_bookkeeping_failed");
+        return { state: "responded" };
+      }
+    }
     if (responseFence !== "resolving" && responseFence !== "resolved") return { state: "responded" };
 
     // Callback success is the authorization boundary. Bookkeeping can be
     // repaired, but can never place this request back into `pending`.
     pending.state = "responded_needs_repair";
+    if (ownerToken !== null && exactOperation !== null && mappingCwdFingerprint !== null) {
+      try {
+        if (responseFence !== "resolving" || !this.#applyFence(pending, "responded_needs_repair")) {
+          this.#terminalizeExact(pending, "terminal");
+          return { state: "responded" };
+        }
+        const source = exactOperation.cwdSource.kind === "request"
+          ? exactOperation.cwdSource.value
+          : pending.mapping.cwd;
+        const finalCwd = await resolveTrustedCanonicalCwd(source, this.#realpath);
+        if (!this.#applyFence(pending, "responded_needs_repair")) {
+          this.#terminalizeExact(pending, "terminal");
+          return { state: "responded" };
+        }
+        if (finalCwd === null) {
+          this.#terminalizeExact(pending, "cwd_unavailable");
+          return { state: "responded" };
+        }
+        const finalOperationFingerprint = normalizedOperationFingerprint({
+          projectKey: pending.projectKey,
+          scope: "project",
+          method: pending.method,
+          cwd: finalCwd,
+          command: exactOperation.command,
+        });
+        this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey, decision } });
+        const committed = this.#store.commitExactRuleFromApproval({
+          requestRef: pending.requestRef,
+          approvalGenerationRef: pending.approvalGenerationRef,
+          ownerToken,
+          projectKey: pending.projectKey,
+          projectRef: projectRef(pending.projectKey),
+          threadId: pending.threadId,
+          chatId: pending.chatId,
+          expectedMappingCwd: pending.mapping.cwd ?? "",
+          mappingCwdFingerprint,
+          finalOperationFingerprint,
+          protocolMethod: pending.method,
+          now: this.#now(),
+        });
+        if (!committed.committed) {
+          this.#terminalizeExact(pending, `commit_${committed.reason}`);
+          return { state: "responded" };
+        }
+        pending.state = "resolved";
+      } catch {
+        this.#terminalizeExact(pending, "commit_failed");
+      }
+      return { state: "responded" };
+    }
     try {
       this.#completePending(pending, { decision });
-      // A server resolution racing a successful write completes bookkeeping,
-      // but only an uninterrupted local callback may create durable authority.
-      if (responseFence === "resolving" && decision === "always-allow-exact" && pending.operation !== null && await this.#operationSnapshotMatches(pending)) {
-        const fingerprint = exactRuleFingerprint(pending);
-        if (fingerprint !== null) this.#store.saveApprovalRule({ projectRef: projectRef(pending.projectKey), fingerprint, decision: "allow", protocolMethod: pending.method, decisionFamily: "once", createdAt: this.#now() });
-      }
       this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey, decision } });
       pending.state = "resolved";
     } catch {

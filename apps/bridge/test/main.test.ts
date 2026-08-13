@@ -154,6 +154,74 @@ describe("startProductionBridge", () => {
     inspect.close();
   });
 
+  it("recovers only an explicitly disconnected approval generation after IPC ownership succeeds", async () => {
+    // Break caught: recovery running before the process singleton is owned,
+    // marking a current generation before revoking its response-written rows,
+    // or deriving recovery authority from a newly generated connection id.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-production-approval-recovery-"));
+    directories.push(root);
+    const databasePath = path.join(root, "sync.sqlite");
+    const rawDisconnectedGeneration = "explicit-disconnected-generation";
+    const generationRef = approvalGenerationRef(rawDisconnectedGeneration);
+    const requestRef = `approval-request:${"a".repeat(64)}`;
+    const seed = SyncStore.open(databasePath);
+    seed.bindThreadChat({ threadId: "thr-recovery", chatId: "oc-recovery", projectKey: "/private/project", cwd: "/private/cwd" });
+    seed.recordApprovalIntent({ requestRef, approvalGenerationRef: generationRef, payload: {}, createdAt: 1 });
+    expect(seed.claimExactApprovalResponse({
+      requestRef,
+      approvalGenerationRef: generationRef,
+      ownerToken: "response-owner",
+      projectKey: "/private/project",
+      projectRef: `project:${"b".repeat(64)}`,
+      threadId: "thr-recovery",
+      chatId: "oc-recovery",
+      expectedMappingCwd: "/private/cwd",
+      mappingCwdFingerprint: "c".repeat(64),
+      operationFingerprint: "d".repeat(64),
+      protocolMethod: "item/commandExecution/requestApproval",
+      expiresAt: 1_000,
+      now: 10,
+    })).toEqual({ claimed: true });
+    expect(seed.markExactApprovalResponseWritten(requestRef, generationRef, "response-owner", 20)).toBe(true);
+    seed.close();
+
+    const revoke = vi.spyOn(SyncStore.prototype, "revokeExactApprovalGeneration");
+    const mark = vi.spyOn(SyncStore.prototype, "markPendingApprovalGenerationNeedsConfirmation");
+    const appServer = { stop: vi.fn(), onNotification: vi.fn(() => vi.fn()) };
+    let bridge: Awaited<ReturnType<typeof startProductionBridge>> | undefined;
+    try {
+      bridge = await startProductionBridge({
+        installationNonce: "0123456789abcdef0123456789abcdef",
+        ownerOpenId: "ou-owner",
+        botOpenId: "ou-bot",
+        credentials: { appId: "app-id", appSecret: "app-secret" },
+        paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
+        startAppServer: async () => appServer as never,
+        createApprovalConnectionId: () => "current-connected-generation",
+        recoverApprovalConnectionId: rawDisconnectedGeneration,
+        probeCompatibility: async () => ({ mode: "outbound-only" }),
+        createClient: (() => ({ im: {}, cardkit: {} })) as never,
+        createChannel: (() => ({ connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) })) as never,
+        startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => {
+          expect(revoke).not.toHaveBeenCalled();
+          expect(mark).not.toHaveBeenCalled();
+          return { orchestrator: {}, close: async () => { await input.onClose?.(); } } as never;
+        }),
+      });
+
+      expect(revoke).toHaveBeenCalledWith(generationRef, "disconnected_generation", expect.any(Number));
+      expect(mark).toHaveBeenCalledWith(generationRef);
+      expect(revoke.mock.invocationCallOrder[0]).toBeLessThan(mark.mock.invocationCallOrder[0] ?? 0);
+      const inspect = SyncStore.open(databasePath);
+      expect(inspect.findApprovalIntent(requestRef, generationRef)?.state).toBe("needs_confirmation");
+      inspect.close();
+    } finally {
+      await bridge?.close();
+      revoke.mockRestore();
+      mark.mockRestore();
+    }
+  });
+
   it("gates new notifications and drains admitted append and finish handlers before App Server and Store", async () => {
     // Break caught: fire-and-forget App Server notifications outliving the
     // production resources used by ReplyStream append/finish.
