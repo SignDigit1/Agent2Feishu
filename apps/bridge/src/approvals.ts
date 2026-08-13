@@ -871,28 +871,39 @@ export class ApprovalManager {
           cwd: finalCwd,
           command: exactOperation.command,
         });
-        this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey, decision } });
-        const committed = this.#store.commitExactRuleFromApproval({
-          requestRef: pending.requestRef,
-          approvalGenerationRef: pending.approvalGenerationRef,
-          ownerToken,
-          projectKey: pending.projectKey,
-          projectRef: projectRef(pending.projectKey),
-          threadId: pending.threadId,
-          chatId: pending.chatId,
-          expectedMappingCwd: pending.mapping.cwd ?? "",
-          mappingCwdFingerprint,
-          finalOperationFingerprint,
-          protocolMethod: pending.method,
-          now: this.#now(),
-        });
-        if (!committed.committed) {
-          this.#terminalizeExact(pending, `commit_${committed.reason}`);
-          return { state: "responded" };
+        let committed = false;
+        let terminalReason = "commit_failed";
+        try {
+          const result = this.#store.commitExactRuleFromApproval({
+            requestRef: pending.requestRef,
+            approvalGenerationRef: pending.approvalGenerationRef,
+            ownerToken,
+            projectKey: pending.projectKey,
+            projectRef: projectRef(pending.projectKey),
+            threadId: pending.threadId,
+            chatId: pending.chatId,
+            expectedMappingCwd: pending.mapping.cwd ?? "",
+            mappingCwdFingerprint,
+            finalOperationFingerprint,
+            protocolMethod: pending.method,
+            now: this.#now(),
+          });
+          committed = result.committed;
+          if (!result.committed) terminalReason = `commit_${result.reason}`;
+        } catch {
+          // The response is already written; a failed transaction must remain
+          // terminal and must never fall back to direct rule persistence.
         }
-        pending.state = "resolved";
+        if (committed) pending.state = "resolved";
+        else this.#terminalizeExact(pending, terminalReason);
+        try {
+          this.#store.appendAuditEvent({ kind: "approval_resolved", projectKey: projectRef(pending.projectKey), threadId: pending.threadId, chatId: pending.chatId, details: { requestId: pending.requestIdKey, decision } });
+        } catch {
+          // Audit is post-transaction bookkeeping. It cannot revoke committed
+          // authority or reopen the successful App Server response.
+        }
       } catch {
-        this.#terminalizeExact(pending, "commit_failed");
+        this.#terminalizeExact(pending, "finalization_failed");
       }
       return { state: "responded" };
     }

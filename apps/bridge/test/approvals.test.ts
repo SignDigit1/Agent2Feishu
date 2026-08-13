@@ -804,7 +804,7 @@ describe("ApprovalManager", () => {
     expect(sendCard).toHaveBeenCalledTimes(4);
   });
 
-  it.each(["response-written", "commit", "audit"] as const)("keeps an exact response terminal without authority when %s bookkeeping fails", async (failure) => {
+  it.each(["response-written", "commit"] as const)("keeps an exact response terminal without authority when %s bookkeeping fails", async (failure) => {
     // Break caught: successful response bytes being replayed or converted into
     // a permanent rule after the post-write commit/audit boundary fails.
     const value = store();
@@ -821,9 +821,7 @@ describe("ApprovalManager", () => {
     });
     const failureSpy = failure === "response-written"
       ? vi.spyOn(value, "markExactApprovalResponseWritten").mockImplementation(() => { throw new Error("response bookkeeping unavailable"); })
-      : failure === "commit"
-        ? vi.spyOn(value, "commitExactRuleFromApproval").mockImplementation(() => { throw new Error("commit unavailable"); })
-        : vi.spyOn(value, "appendAuditEvent").mockImplementation(() => { throw new Error("audit unavailable"); });
+      : vi.spyOn(value, "commitExactRuleFromApproval").mockImplementation(() => { throw new Error("commit unavailable"); });
     await manager.onNotification({ id: `exact-${failure}`, method: "item/commandExecution/requestApproval", params: {
       threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
@@ -845,6 +843,118 @@ describe("ApprovalManager", () => {
     expect(value.findApprovalRule(exactProjectRef, fingerprint, "item/commandExecution/requestApproval", "once")).toBeNull();
     expect(respondToApprovalAsync).toHaveBeenCalledOnce();
     failureSpy.mockRestore();
+  });
+
+  it("commits exact authority before a best-effort audit and never replays the successful response", async () => {
+    // Break caught: approval_resolved audit running before the Task 1
+    // transaction, so an audit outage bypasses the atomic authority decision.
+    const value = store();
+    const respondToApprovalAsync = vi.fn(async () => undefined);
+    const sendCard = vi.fn(async () => undefined);
+    const commit = vi.spyOn(value, "commitExactRuleFromApproval");
+    const appendAuditEvent = value.appendAuditEvent.bind(value);
+    const audit = vi.spyOn(value, "appendAuditEvent").mockImplementation((input) => {
+      if (input.kind === "approval_resolved") throw new Error("audit unavailable");
+      return appendAuditEvent(input);
+    });
+    const generation = "exact-audit-after-commit";
+    const manager = new ApprovalManager({
+      store: value,
+      ownerOpenId: "ou-owner",
+      codex: { respondToApproval: vi.fn(), respondToApprovalAsync },
+      sendCard,
+      approvalConnectionId: generation,
+      realpath: identityRealpath,
+      now: () => 100,
+    });
+    await manager.onNotification({ id: "exact-audit-after-commit", method: "item/commandExecution/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
+      command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
+    } });
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements
+      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .find((button) => button.value.decision === "always-allow-exact")?.value;
+
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: true });
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: false, reason: "unresolved" });
+
+    const canonicalCwd = await resolveTrustedCanonicalCwd("/repo", identityRealpath);
+    if (canonicalCwd === null) throw new Error("test setup did not resolve canonical cwd");
+    const fingerprint = normalizedOperationFingerprint({
+      projectKey: "project-1", scope: "project", method: "item/commandExecution/requestApproval",
+      cwd: canonicalCwd, command: ["pnpm test"],
+    });
+    const exactProjectRef = `project:${createHash("sha256").update("project-1").digest("hex")}`;
+    expect(commit).toHaveBeenCalledOnce();
+    expect(commit.mock.invocationCallOrder[0]).toBeLessThan(audit.mock.invocationCallOrder[0] ?? 0);
+    expect(value.findApprovalRule(exactProjectRef, fingerprint, "item/commandExecution/requestApproval", "once")).not.toBeNull();
+    expect(value.findApprovalIntent(exact?.requestId as string, approvalGenerationRef(generation))?.state).toBe("completed");
+    expect(respondToApprovalAsync).toHaveBeenCalledOnce();
+
+    manager.close();
+    await manager.onNotification({ method: "serverRequest/resolved", params: { requestId: "exact-audit-after-commit" } });
+    expect(value.findApprovalRule(exactProjectRef, fingerprint, "item/commandExecution/requestApproval", "once")).not.toBeNull();
+    expect(value.findApprovalIntent(exact?.requestId as string, approvalGenerationRef(generation))?.state).toBe("completed");
+    commit.mockRestore();
+    audit.mockRestore();
+  });
+
+  it("terminalizes a rejected exact commit before best-effort audit without creating authority", async () => {
+    // Break caught: audit running before a rejected transaction, or commit
+    // rejection leaving the written response replayable or authority present.
+    const value = store();
+    const order: string[] = [];
+    const respondToApprovalAsync = vi.fn(async () => undefined);
+    const sendCard = vi.fn(async () => undefined);
+    const commit = vi.spyOn(value, "commitExactRuleFromApproval").mockImplementation(() => {
+      order.push("commit");
+      return { committed: false, reason: "snapshot_changed" };
+    });
+    const revokeExactApprovalCommit = value.revokeExactApprovalCommit.bind(value);
+    const revoke = vi.spyOn(value, "revokeExactApprovalCommit").mockImplementation((...input) => {
+      order.push("revoke");
+      return revokeExactApprovalCommit(...input);
+    });
+    const appendAuditEvent = value.appendAuditEvent.bind(value);
+    const audit = vi.spyOn(value, "appendAuditEvent").mockImplementation((input) => {
+      if (input.kind === "approval_resolved") order.push("audit");
+      return appendAuditEvent(input);
+    });
+    const generation = "exact-rejected-commit";
+    const manager = new ApprovalManager({
+      store: value,
+      ownerOpenId: "ou-owner",
+      codex: { respondToApproval: vi.fn(), respondToApprovalAsync },
+      sendCard,
+      approvalConnectionId: generation,
+      realpath: identityRealpath,
+      now: () => 100,
+    });
+    await manager.onNotification({ id: "exact-rejected-commit", method: "item/commandExecution/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
+      command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
+    } });
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements
+      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .find((button) => button.value.decision === "always-allow-exact")?.value;
+
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: true });
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: false, reason: "unresolved" });
+
+    const canonicalCwd = await resolveTrustedCanonicalCwd("/repo", identityRealpath);
+    if (canonicalCwd === null) throw new Error("test setup did not resolve canonical cwd");
+    const fingerprint = normalizedOperationFingerprint({
+      projectKey: "project-1", scope: "project", method: "item/commandExecution/requestApproval",
+      cwd: canonicalCwd, command: ["pnpm test"],
+    });
+    const exactProjectRef = `project:${createHash("sha256").update("project-1").digest("hex")}`;
+    expect(order).toEqual(["commit", "revoke", "audit"]);
+    expect(value.findApprovalRule(exactProjectRef, fingerprint, "item/commandExecution/requestApproval", "once")).toBeNull();
+    expect(value.findApprovalIntent(exact?.requestId as string, approvalGenerationRef(generation))?.state).toBe("needs_confirmation");
+    expect(respondToApprovalAsync).toHaveBeenCalledOnce();
+    commit.mockRestore();
+    revoke.mockRestore();
+    audit.mockRestore();
   });
 
   it("does not commit exact authority when the final trusted cwd snapshot changes after response success", async () => {
