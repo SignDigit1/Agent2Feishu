@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@larksuiteoapi/node-sdk";
 import { CredentialManager, KEYCHAIN_SERVICES, KeychainHelperClient, type CredentialStore } from "@codex-feishu/bridge/credentials";
 import { normalizeFeishuMobile, parseOwnerLookupResponse, requestOfficialOwnerLookup } from "./owner-lookup.js";
+import { SILENT_SDK_LOGGER } from "./sdk-privacy.js";
 
 export const CONTROL_COMMANDS = ["setup", "replace-bot", "status", "pause", "resume", "project", "doctor"] as const;
 export type ControlCommand = (typeof CONTROL_COMMANDS)[number];
@@ -292,7 +293,7 @@ function parseBotInfo(value: unknown): { botOpenId: string } {
 }
 
 async function requestOfficialBotInfo(credentials: { appId: string; appSecret: string }): Promise<unknown> {
-  const client = new Client(credentials);
+  const client = new Client({ ...credentials, logger: SILENT_SDK_LOGGER });
   return client.request({ method: "GET", url: "https://open.feishu.cn/open-apis/bot/v3/info" });
 }
 

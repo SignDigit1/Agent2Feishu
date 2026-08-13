@@ -71,7 +71,17 @@ describe("Feishu owner lookup", () => {
 
     const response = await requestOfficialOwnerLookup({ appId: "cli-app", appSecret: "secret-value" }, "13800138000");
 
-    expect(Client).toHaveBeenCalledWith({ appId: "cli-app", appSecret: "secret-value" });
+    expect(Client).toHaveBeenCalledWith({
+      appId: "cli-app",
+      appSecret: "secret-value",
+      logger: expect.objectContaining({
+        error: expect.any(Function),
+        warn: expect.any(Function),
+        info: expect.any(Function),
+        debug: expect.any(Function),
+        trace: expect.any(Function),
+      }),
+    });
     expect(batchGetId).toHaveBeenCalledWith({
       params: { user_id_type: "open_id" },
       data: { mobiles: ["13800138000"], include_resigned: false },
