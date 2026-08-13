@@ -1,0 +1,79 @@
+# Codex Feishu Sync 安装与飞书配置
+
+## 1. 创建飞书企业自建应用
+
+在飞书开放平台创建企业自建应用，并启用“机器人”能力。应用可用范围必须包含唯一 owner；本桥接不支持多人共同控制。
+
+在“权限管理”中按应用身份开通以下权限点。飞书后台显示名称可能随语言变化，括号内是权限标识：
+
+- 创建群聊（`im:chat:create`）
+- 获取与更新群组信息（`im:chat`、`im:chat:readonly`）
+- 更新应用所创建群的群信息（`im:chat:operate_as_owner`）
+- 获取群组中所有消息（`im:message`）
+- 以应用身份发消息（`im:message:send_as_bot`）
+- 接收群聊中 @ 机器人的消息（`im:message.group_at_msg:readonly`）
+- 获取消息中的资源文件（`im:resource`）
+- 创建与更新卡片实体（`cardkit:card`）
+
+只开通上述实际使用的权限，不要授予通讯录、云文档、日历或用户访问令牌权限。创建群、拉机器人进群和更新群名还要求机器人仍在对应群中。
+
+## 2. 事件与回调
+
+“事件与回调”选择“使用长连接接收事件”，不要配置公网 webhook、Cloudflare Tunnel 或其他穿透地址。
+
+订阅：
+
+- 接收消息 `im.message.receive_v1`
+- 机器人被移出群 `im.chat.member.bot.deleted_v1`
+- 卡片回传交互（Card JSON 2.0 卡片回调）
+
+发布一个包含上述权限和订阅的应用版本，并等待管理员审核生效。
+
+## 3. 安装本地插件与后台服务
+
+在本仓库根目录运行：
+
+```bash
+codex plugin marketplace add "$PWD"
+codex plugin add codex-feishu-sync@personal
+pnpm --filter @codex-feishu/installer start -- install
+```
+
+安装器只写入：
+
+- `~/Library/Application Support/Codex Feishu Sync`
+- `~/Library/LaunchAgents/com.codex-feishu-sync.bridge.plist`
+- `~/Library/LaunchAgents/com.codex-feishu-sync.menu.plist`
+
+源 Git 仓库不会被复制、删除或改写。LaunchAgent 与安装计划不包含 App Secret。
+
+## 4. 首次绑定（无需终端）
+
+安装完成后，菜单栏会出现“Codex ↔ 飞书”。当检测到尚未配置时，“配置飞书机器人”窗口会自动打开；也可以随时从菜单中点击“配置机器人…”。
+
+在窗口中填写 App ID、App Secret 和 owner Open ID，然后点击“验证并连接”。App Secret 使用原生密码框，只通过子进程 stdin 写入 macOS Keychain，不进入命令参数、配置文件或日志。设置流程先验证飞书机器人身份与启用状态，再绑定 owner、保存非敏感 bot Open ID，并自动重启后台同步。
+
+只有菜单程序异常时，才使用以下终端恢复入口：
+
+```bash
+"$HOME/Library/Application Support/Codex Feishu Sync/bin/codex-feishu-ctl" setup
+```
+
+完成后新建一个 Codex 任务：首条回复出现前不会创建飞书群；首条有效回复产生后创建 `项目名 | 任务名` 群并发送富文本请求和流式回复卡。
+
+## 5. 更换机器人
+
+运行：
+
+```bash
+"$HOME/Library/Application Support/Codex Feishu Sync/bin/codex-feishu-ctl" replace-bot
+```
+
+桥接会暂停入站，验证新凭据，尝试把新机器人加入每个现有映射群。无法自动迁移的群会标记为 `awaiting_manual_bot`。确认清单后才提升新凭据、重连并恢复；取消时继续使用旧凭据。
+
+## 安全边界
+
+- 仅 owner 在已映射群里 `@机器人` 的消息会进入 Codex。
+- 普通群消息不会启动回合。
+- 插件不上传源码；只发送允许的请求摘要、回复卡和受限附件。
+- App Secret、完整提示词/回复、diff、终端输出和绝对路径不进入 doctor 或后台 plist。

@@ -8,11 +8,14 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
     private let menu = NSMenu()
     private let statusMenuItem = NSMenuItem(title: BridgeMenuStatus.codexUnavailable.label, action: nil, keyEquivalent: "")
     private var timer: Timer?
+    private lazy var setupWindowController = SetupWindowController(client: client)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.mainMenu = EditingMenuFactory.make()
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
         menu.addItem(.separator())
+        add("配置机器人…", action: #selector(configureBot))
         add("暂停同步", action: #selector(pause))
         add("恢复同步", action: #selector(resume))
         add("项目设置", action: #selector(projectSettings))
@@ -24,6 +27,7 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
         statusItem.button?.title = "Codex ↔ 飞书"
         refreshStatus()
+        setupWindowController.presentIfNeeded()
         timer = Timer(timeInterval: 2, target: self, selector: #selector(refreshStatus), userInfo: nil, repeats: true)
         RunLoop.main.add(timer!, forMode: .common)
     }
@@ -54,6 +58,7 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
     }
 
     @objc private func pause() { invoke(.pause) }
+    @objc private func configureBot() { setupWindowController.present() }
     @objc private func resume() { invoke(.resume) }
     @objc private func projectSettings() { invoke(.projectSettings) }
     @objc private func permissionSettings() { invoke(.permissionSettings) }

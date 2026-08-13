@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import MenuBarApp
@@ -21,5 +22,50 @@ final class ControlClientTests: XCTestCase {
         XCTAssertEqual(ControlClient.arguments(for: .replaceBot), ["replace-bot"])
         XCTAssertEqual(ControlClient.arguments(for: .redactedLogs), ["doctor", "--logs", "--redacted"])
         XCTAssertFalse(ControlClient.arguments(for: .replaceBot).joined().localizedCaseInsensitiveContains("secret"))
+    }
+
+    func testSetupPayloadTravelsOnlyThroughStandardInput() throws {
+        // Break caught: App Secret becoming visible in argv or being omitted from the protected stdin payload.
+        let payload = SetupPayload(appId: "cli-app", appSecret: "secret-value", ownerOpenId: "ou-owner")
+        let invocation = try ControlClient.setupInvocation(for: payload)
+
+        XCTAssertEqual(invocation.arguments, ["setup", "--json-stdin"])
+        XCTAssertFalse(invocation.arguments.joined().contains("secret-value"))
+        XCTAssertEqual(try JSONDecoder().decode(SetupPayload.self, from: invocation.standardInput), payload)
+    }
+
+    func testUnconfiguredStatusAutoPresentsSetupAndConfiguredStatusDoesNot() throws {
+        // Break caught: first launch remaining invisible, or repeatedly opening setup after a successful binding.
+        XCTAssertTrue(SetupPresentationState.shouldAutoPresent(SetupStatus(configured: false)))
+        XCTAssertFalse(SetupPresentationState.shouldAutoPresent(SetupStatus(configured: true)))
+        XCTAssertEqual(try SetupStatus.parse(Data(#"{"configured":false}"#.utf8)), SetupStatus(configured: false))
+    }
+
+    func testPresentationStatePreventsDuplicateSubmissionAndClearsSecretOnSuccess() {
+        // Break caught: two setup processes racing, or the native password field retaining a promoted Secret.
+        var state = SetupPresentationState(appSecret: "secret-value")
+        XCTAssertTrue(state.beginSubmission())
+        XCTAssertFalse(state.beginSubmission())
+        state.finishSubmission(succeeded: true)
+        XCTAssertFalse(state.isSubmitting)
+        XCTAssertEqual(state.appSecret, "")
+    }
+
+    func testPresentationStateRetainsFieldsForRetryAfterFailure() {
+        // Break caught: a validation failure discarding the form before the user can correct it.
+        var state = SetupPresentationState(appSecret: "secret-value")
+        XCTAssertTrue(state.beginSubmission())
+        state.finishSubmission(succeeded: false)
+        XCTAssertFalse(state.isSubmitting)
+        XCTAssertEqual(state.appSecret, "secret-value")
+    }
+
+    func testStandardEditingMenuRoutesCommandPasteToNativeFields() throws {
+        // Break caught: the accessory menu app swallowing Command-V in App ID, Secret, and owner fields.
+        let menu = EditingMenuFactory.make()
+        let editMenu = try XCTUnwrap(menu.items.first?.submenu)
+        let paste = try XCTUnwrap(editMenu.items.first(where: { $0.action == #selector(NSText.paste(_:)) }))
+        XCTAssertEqual(paste.keyEquivalent, "v")
+        XCTAssertEqual(paste.keyEquivalentModifierMask, .command)
     }
 }

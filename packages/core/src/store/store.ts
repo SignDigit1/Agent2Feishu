@@ -456,6 +456,16 @@ export class SyncStore {
     }
   }
 
+  checkpointWal(): void {
+    if (this.#closed) throw new Error("SyncStore is closed");
+    this.#db.pragma("wal_checkpoint(TRUNCATE)");
+  }
+
+  async backupTo(destination: string): Promise<void> {
+    if (this.#closed) throw new Error("SyncStore is closed");
+    await this.#db.backup(destination);
+  }
+
   claimInboundMessage(input: InboundMessageClaim): boolean {
     const claim = this.#db.transaction((claimInput: InboundMessageClaim) => {
       const result = this.#db

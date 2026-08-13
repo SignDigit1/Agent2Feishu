@@ -1,5 +1,42 @@
 import Foundation
 
+struct SetupPayload: Codable, Equatable {
+    let appId: String
+    let appSecret: String
+    let ownerOpenId: String
+}
+
+struct SetupStatus: Codable, Equatable {
+    let configured: Bool
+
+    static func parse(_ data: Data) throws -> SetupStatus {
+        try JSONDecoder().decode(SetupStatus.self, from: data)
+    }
+}
+
+struct SetupInvocation: Equatable {
+    let arguments: [String]
+    let standardInput: Data
+}
+
+struct SetupPresentationState: Equatable {
+    var appSecret: String = ""
+    private(set) var isSubmitting = false
+
+    static func shouldAutoPresent(_ status: SetupStatus) -> Bool { !status.configured }
+
+    mutating func beginSubmission() -> Bool {
+        guard !isSubmitting else { return false }
+        isSubmitting = true
+        return true
+    }
+
+    mutating func finishSubmission(succeeded: Bool) {
+        isSubmitting = false
+        if succeeded { appSecret = "" }
+    }
+}
+
 enum BridgeMenuStatus: String, Codable, Equatable {
     case connected
     case paused
@@ -53,6 +90,19 @@ final class ControlClient: @unchecked Sendable {
         }
     }
 
+    static func setupInvocation(for payload: SetupPayload) throws -> SetupInvocation {
+        SetupInvocation(arguments: ["setup", "--json-stdin"], standardInput: try JSONEncoder().encode(payload))
+    }
+
+    func setupStatus() throws -> SetupStatus {
+        try SetupStatus.parse(run(arguments: ["setup", "--status", "--json"]))
+    }
+
+    func configureBot(_ payload: SetupPayload) throws {
+        let invocation = try Self.setupInvocation(for: payload)
+        _ = try run(arguments: invocation.arguments, standardInput: invocation.standardInput)
+    }
+
     func status() throws -> BridgeMenuStatus {
         try BridgeMenuStatus.parse(run(arguments: ["status", "--json"]))
     }
@@ -62,15 +112,21 @@ final class ControlClient: @unchecked Sendable {
         try run(arguments: Self.arguments(for: action))
     }
 
-    private func run(arguments: [String]) throws -> Data {
+    private func run(arguments: [String], standardInput: Data? = nil) throws -> Data {
         let process = Process()
         let stdout = Pipe()
         let stderr = Pipe()
+        let stdin = standardInput == nil ? nil : Pipe()
         process.executableURL = executableURL
         process.arguments = arguments
+        process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = stderr
         try process.run()
+        if let standardInput, let stdin {
+            stdin.fileHandleForWriting.write(standardInput)
+            try? stdin.fileHandleForWriting.close()
+        }
         process.waitUntilExit()
         let output = stdout.fileHandleForReading.readDataToEndOfFile()
         let errorOutput = stderr.fileHandleForReading.readDataToEndOfFile()

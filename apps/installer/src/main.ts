@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 
 const BRIDGE_LABEL = "com.codex-feishu-sync.bridge";
 const MENU_LABEL = "com.codex-feishu-sync.menu";
@@ -52,6 +53,35 @@ export interface InstallPlan {
   bridgePlistPath: string;
   menuPlistPath: string;
   actions: InstallAction[];
+}
+
+export function runtimeArtifactPaths(workspaceRoot: string): {
+  bridge: string;
+  hook: string;
+  control: string;
+  menu: string;
+  keychain: string;
+} {
+  return {
+    bridge: path.join(workspaceRoot, "apps", "bridge", "dist", "main.js"),
+    hook: path.join(workspaceRoot, "apps", "hook-client", "dist", "main.js"),
+    control: path.join(workspaceRoot, "apps", "control-cli", "dist", "main.js"),
+    menu: path.join(workspaceRoot, "apps", "macos", ".build", "release", "CodexFeishuMenu"),
+    keychain: path.join(workspaceRoot, "apps", "macos", ".build", "release", "codex-feishu-keychain"),
+  };
+}
+
+export function resolveSqliteNativeArtifact(workspaceRoot: string): string {
+  const requireFromCore = createRequire(path.join(workspaceRoot, "packages", "core", "package.json"));
+  const moduleEntry = requireFromCore.resolve("better-sqlite3");
+  return path.resolve(path.dirname(moduleEntry), "../build/Release/better_sqlite3.node");
+}
+
+export function bridgeBundleArguments(): string[] {
+  return [
+    "exec", "tsup", "apps/bridge/src/main.ts", "--format", "cjs", "--platform", "node",
+    "--out-dir", "apps/bridge/dist", "--clean", "--external", "better-sqlite3",
+  ];
 }
 
 export function renderLaunchAgent(input: LaunchAgentInput): string {
@@ -155,25 +185,26 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
   await mkdir(plan.applicationSupportDirectory, { recursive: true, mode: 0o700 });
   await rm(plan.stagingDirectory, { recursive: true, force: true });
   await run("pnpm", ["build"], context.workspaceRoot);
-  await run("pnpm", ["exec", "tsup", "apps/bridge/src/main.ts", "--format", "esm", "--platform", "node", "--out-dir", "apps/bridge/dist", "--clean"], context.workspaceRoot);
+  await run("pnpm", bridgeBundleArguments(), context.workspaceRoot);
   await run("swift", ["build", "-c", "release", "--package-path", path.join(context.workspaceRoot, "apps", "macos")], context.workspaceRoot);
   await run("pnpm", ["validate:plugin"], context.workspaceRoot);
-  await run("pnpm", ["--filter", "@codex-feishu/bridge", "deploy", "--prod", "--legacy", plan.stagingDirectory], context.workspaceRoot);
+  await run("pnpm", ["--filter", "@codex-feishu/bridge", "deploy", "--prod", plan.stagingDirectory], context.workspaceRoot);
   await mkdir(path.join(plan.stagingDirectory, "bin"), { recursive: true, mode: 0o700 });
   await mkdir(path.join(plan.stagingDirectory, "js"), { recursive: true, mode: 0o700 });
 
-  await copyRuntimeArtifact(path.join(context.workspaceRoot, "apps", "bridge", "dist", "main.js"), path.join(plan.stagingDirectory, "js", "bridge.js"));
-  await copyRuntimeArtifact(path.join(context.workspaceRoot, "apps", "hook-client", "dist", "main.js"), path.join(plan.stagingDirectory, "js", "hook.js"));
-  await copyRuntimeArtifact(path.join(context.workspaceRoot, "apps", "control-cli", "dist", "main.js"), path.join(plan.stagingDirectory, "js", "control.js"));
-  await copyRuntimeArtifact(path.join(context.workspaceRoot, "apps", "macos", ".build", "release", "CodexFeishuMenu"), path.join(plan.stagingDirectory, "bin", "CodexFeishuMenu"), 0o700);
-  await copyRuntimeArtifact(path.join(context.workspaceRoot, "apps", "macos", ".build", "release", "codex-feishu-keychain"), path.join(plan.stagingDirectory, "bin", "codex-feishu-keychain"), 0o700);
+  const artifacts = runtimeArtifactPaths(context.workspaceRoot);
+  await copyRuntimeArtifact(artifacts.bridge, path.join(plan.stagingDirectory, "js", "bridge.cjs"));
+  await copyRuntimeArtifact(artifacts.hook, path.join(plan.stagingDirectory, "js", "hook.js"));
+  await copyRuntimeArtifact(artifacts.control, path.join(plan.stagingDirectory, "js", "control.js"));
+  await copyRuntimeArtifact(artifacts.menu, path.join(plan.stagingDirectory, "bin", "CodexFeishuMenu"), 0o700);
+  await copyRuntimeArtifact(artifacts.keychain, path.join(plan.stagingDirectory, "bin", "codex-feishu-keychain"), 0o700);
   await publishStagedRuntime(plan);
 
   const binDirectory = path.join(plan.applicationSupportDirectory, "bin");
   const logsDirectory = path.join(plan.applicationSupportDirectory, "logs");
   await mkdir(binDirectory, { recursive: true, mode: 0o700 });
   await mkdir(logsDirectory, { recursive: true, mode: 0o700 });
-  await writeExecutable(path.join(binDirectory, "codex-feishu-bridge"), renderNodeWrapper(context.nodePath, path.join(plan.currentLink, "js", "bridge.js")));
+  await writeExecutable(path.join(binDirectory, "codex-feishu-bridge"), renderNodeWrapper(context.nodePath, path.join(plan.currentLink, "js", "bridge.cjs")));
   await writeExecutable(path.join(binDirectory, "codex-feishu-hook"), renderNodeWrapper(context.nodePath, path.join(plan.currentLink, "js", "hook.js")));
   await writeExecutable(path.join(binDirectory, "codex-feishu-ctl"), renderNodeWrapper(context.nodePath, path.join(plan.currentLink, "js", "control.js")));
 
@@ -198,6 +229,10 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
     version: plan.version,
     paths: [plan.bridgePlistPath, plan.menuPlistPath, binDirectory, plan.currentLink, plan.versionDirectory, plan.manifestPath],
   }, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await Promise.allSettled([
+    run("launchctl", ["bootout", `gui/${context.uid}/${BRIDGE_LABEL}`], context.workspaceRoot),
+    run("launchctl", ["bootout", `gui/${context.uid}/${MENU_LABEL}`], context.workspaceRoot),
+  ]);
   await run("launchctl", ["bootstrap", `gui/${context.uid}`, plan.bridgePlistPath], context.workspaceRoot);
   await run("launchctl", ["kickstart", "-k", `gui/${context.uid}/${BRIDGE_LABEL}`], context.workspaceRoot);
   await run("launchctl", ["bootstrap", `gui/${context.uid}`, plan.menuPlistPath], context.workspaceRoot);

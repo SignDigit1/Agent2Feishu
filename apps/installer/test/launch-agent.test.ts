@@ -5,11 +5,14 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  bridgeBundleArguments,
   createInstallPlan,
   main,
   publishStagedRuntime,
   renderLaunchAgent,
   renderNodeWrapper,
+  resolveSqliteNativeArtifact,
+  runtimeArtifactPaths,
   validateUninstallPaths,
 } from "../src/main.js";
 
@@ -104,5 +107,20 @@ describe("macOS installer", () => {
       "/Users/test/Library/LaunchAgents/com.codex-feishu-sync.bridge.plist",
     ], home)).toHaveLength(2);
     expect(() => validateUninstallPaths(["/Users/test/source-repository"], home)).toThrow(/unsafe path/);
+  });
+
+  it("copies the actual ESM bridge bundle emitted by tsup", () => {
+    // Break caught: installation succeeding through build then copying nonexistent main.js instead of main.mjs.
+    expect(runtimeArtifactPaths("/repo").bridge).toBe("/repo/apps/bridge/dist/main.js");
+  });
+
+  it("resolves the native SQLite addon included with the installed bridge", () => {
+    // Break caught: bundling better-sqlite3 JavaScript while omitting its required native addon.
+    expect(resolveSqliteNativeArtifact(path.resolve(import.meta.dirname, "../../.."))).toMatch(/better_sqlite3\.node$/u);
+  });
+
+  it("injects a Node require bridge into the ESM daemon bundle", () => {
+    // Break caught: bundled CommonJS dependencies throwing `Dynamic require of fs is not supported` at launch.
+    expect(bridgeBundleArguments()).toEqual(expect.arrayContaining(["--external", "better-sqlite3"]));
   });
 });

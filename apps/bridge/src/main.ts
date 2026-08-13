@@ -1,4 +1,5 @@
-import { mkdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
@@ -22,6 +23,8 @@ import { InboundRunner } from "./inbound-runner.js";
 import { createHookIpcServer, type HookIpcServer } from "./ipc/server.js";
 import { DesktopOutboundOrchestrator, type DesktopOutboundOrchestratorOptions, type DesktopThreadReader } from "./orchestrator.js";
 import { bridgeRuntimePaths, type BridgeRuntimePaths } from "./runtime-paths.js";
+import { startDailyDatabaseMaintenance } from "./diagnostics.js";
+import { CredentialManager, KeychainHelperClient, type CredentialStore } from "./credentials.js";
 
 export interface StartBridgeOptions extends DesktopOutboundOrchestratorOptions {
   installationNonce: string;
@@ -90,6 +93,48 @@ export interface ProductionBridgeOptions {
   startBridge?(options: StartBridgeOptions): Promise<RunningBridge>;
 }
 
+export interface InstalledBridgeOptions {
+  paths?: BridgeRuntimePaths;
+  credentialStore?: CredentialStore;
+  startProductionBridge?: typeof startProductionBridge;
+  codexCommand?: string;
+}
+
+/** Loads only the non-secret bot id from disk; all credentials remain in Keychain. */
+export async function startInstalledBridge(options: InstalledBridgeOptions = {}): Promise<RunningBridge> {
+  const paths = options.paths ?? bridgeRuntimePaths();
+  const moduleDirectory = path.dirname(path.resolve(process.argv[1] ?? "."));
+  const keychainExecutable = path.resolve(moduleDirectory, "../bin/codex-feishu-keychain");
+  const credentials = await new CredentialManager(options.credentialStore ?? new KeychainHelperClient(keychainExecutable)).readActive();
+  const config = JSON.parse(await readFile(path.join(paths.applicationSupportDirectory, "config.json"), "utf8")) as { botOpenId?: unknown };
+  if (typeof config.botOpenId !== "string" || config.botOpenId.trim() === "") throw new Error("Missing configured bot Open ID");
+  const bundledCodex = "/Applications/ChatGPT.app/Contents/Resources/codex";
+  const codexCommand = options.codexCommand ?? process.env.CODEX_FEISHU_CODEX_COMMAND ?? (existsSync(bundledCodex) ? bundledCodex : "codex");
+  return (options.startProductionBridge ?? startProductionBridge)({
+    installationNonce: credentials.installNonce,
+    ownerOpenId: credentials.ownerOpenId,
+    botOpenId: config.botOpenId,
+    credentials: { appId: credentials.appId, appSecret: credentials.appSecret },
+    paths,
+    startAppServer: () => CodexAppServer.start({ command: codexCommand }),
+  });
+}
+
+/** Runs until launchd requests termination, then drains the bridge once. */
+export async function runInstalledBridgeDaemon(options: InstalledBridgeOptions = {}): Promise<void> {
+  const running = await startInstalledBridge(options);
+  await new Promise<void>((resolve, reject) => {
+    let closing = false;
+    const close = () => {
+      if (closing) return;
+      closing = true;
+      void running.close().then(resolve, reject);
+    };
+    process.once("SIGTERM", close);
+    process.once("SIGINT", close);
+  });
+}
+
 /**
  * Production composition for components available through Task 9. Credentials
  * stay injected so later Keychain wiring remains outside this task.
@@ -98,6 +143,11 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   const paths = options.paths ?? bridgeRuntimePaths();
   await mkdir(paths.applicationSupportDirectory, { recursive: true, mode: 0o700 });
   const store = SyncStore.open(paths.databasePath);
+  const databaseMaintenance = startDailyDatabaseMaintenance({
+    store,
+    backupDirectory: path.join(paths.applicationSupportDirectory, "backups"),
+    onError: () => options.warn?.("Database backup maintenance failed"),
+  });
   let appServer: CodexAppServer | undefined;
   let unsubscribe: (() => void) | undefined;
   let channel: Pick<FeishuChannelAdapter, "connect" | "close"> | undefined;
@@ -122,6 +172,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       await Promise.allSettled([...notificationHandlers]);
       await collect(() => approvalManager?.close());
       failures.push(...notificationFailures);
+      databaseMaintenance.close();
       await collect(() => appServer?.stop());
       await collect(() => store.close());
       if (failures.length > 0) throw new AggregateError(failures, "Production dependency close failed");
@@ -129,6 +180,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
     return cleanup;
   };
   try {
+    await databaseMaintenance.initial;
     appServer = await (options.startAppServer ?? (() => CodexAppServer.start()))();
     // JSON-RPC request ids are only unique within this App Server connection.
     const approvalConnectionId = (options.createApprovalConnectionId ?? randomUUID)();
@@ -286,4 +338,11 @@ function desktopThread(thread: {
     preview: thread.preview,
     source: thread.source === "vscode" ? "vscode" : "unknown",
   };
+}
+
+if (typeof require !== "undefined" && require.main === module) {
+  void runInstalledBridgeDaemon().catch(() => {
+    process.stderr.write("Codex Feishu bridge unavailable; run setup or doctor.\n");
+    process.exitCode = 1;
+  });
 }

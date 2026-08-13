@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   ReplyStream,
   createOfficialReplyTransport,
+  createRetryingReplyTransport,
 } from "@codex-feishu/feishu/cards/stream-controller";
 import type { ApprovalCard } from "@codex-feishu/feishu/cards/approval-card";
 import type { SyncStore } from "@codex-feishu/core/store";
@@ -57,7 +58,7 @@ export function createOfficialDesktopOutboundSender(
   client: Pick<Client, "im" | "cardkit">,
   store?: Pick<SyncStore, "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
 ): DesktopOutboundSender {
-  const transport = createOfficialReplyTransport(client);
+  const transport = createRetryingReplyTransport(createOfficialReplyTransport(client));
   const streams = new Map<string, ReplyStream>();
   return {
     async sendDesktopRequest(input) {

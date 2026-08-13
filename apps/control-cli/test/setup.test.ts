@@ -1,7 +1,20 @@
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import { KEYCHAIN_SERVICES, type CredentialStore } from "@codex-feishu/bridge/credentials";
-import { CONTROL_COMMANDS, SetupController, dispatchControlCommand, type ControlRuntime, type RobotSetupGateway } from "../src/main.js";
+import {
+  CONTROL_COMMANDS,
+  SetupController,
+  dispatchControlCommand,
+  readInstalledSetupStatus,
+  runInstalledSetup,
+  runInstalledSetupJson,
+  type ControlRuntime,
+  type RobotSetupGateway,
+} from "../src/main.js";
 
 class MemoryKeychain implements CredentialStore {
   readonly values = new Map<string, Uint8Array>();
@@ -107,5 +120,71 @@ describe("secure setup and robot replacement", () => {
     await expect(dispatchControlCommand(["doctor"], runtime)).resolves.toEqual({ healthy: true });
     expect(CONTROL_COMMANDS).toContain("setup");
     expect(CONTROL_COMMANDS).toContain("replace-bot");
+  });
+
+  it("runs installed setup without writing the App Secret outside Keychain", async () => {
+    // Break caught: the installed `setup` command being a placeholder that can never configure the daemon.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-setup-"));
+    const keychain = new MemoryKeychain();
+    const restart = vi.fn(async () => undefined);
+    const result = await runInstalledSetup({
+      applicationSupportDirectory: root,
+      keychain,
+      prompt: vi.fn(async (label) => label === "App ID" ? "cli-app" : "ou-owner"),
+      promptSecret: vi.fn(async () => "secret-value"),
+      confirm: vi.fn(async () => true),
+      requestBotInfo: vi.fn(async () => ({ code: 0, bot: { open_id: "ou-bot", activate_status: 2 } })),
+      restart,
+    });
+
+    expect(result).toEqual({ botOpenId: "ou-bot" });
+    expect(restart).toHaveBeenCalledOnce();
+    expect(await readFile(path.join(root, "config.json"), "utf8")).toBe('{"botOpenId":"ou-bot"}\n');
+    expect(await readFile(path.join(root, "config.json"), "utf8")).not.toContain("secret-value");
+    expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.appSecret)!)).toEqual(Buffer.from("secret-value"));
+  });
+
+  it("reports only whether all active Keychain credentials are configured", async () => {
+    // Break caught: the setup-status probe returning credential values or accepting a partial binding as configured.
+    const keychain = new MemoryKeychain();
+    keychain.values.set(KEYCHAIN_SERVICES.appId, Buffer.from("cli-app"));
+    keychain.values.set(KEYCHAIN_SERVICES.appSecret, Buffer.from("secret-value"));
+    keychain.values.set(KEYCHAIN_SERVICES.ownerOpenId, Buffer.from("ou-owner"));
+
+    expect(await readInstalledSetupStatus(keychain)).toEqual({ configured: false });
+    keychain.values.set(KEYCHAIN_SERVICES.installNonce, Buffer.from("nonce"));
+    const status = await readInstalledSetupStatus(keychain);
+    expect(status).toEqual({ configured: true });
+    expect(JSON.stringify(status)).not.toMatch(/cli-app|secret-value|ou-owner|nonce/u);
+  });
+
+  it("accepts one strict JSON stdin payload and promotes it through the safe setup flow", async () => {
+    // Break caught: GUI setup bypassing validation/Keychain promotion or persisting the Secret in config.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-json-setup-"));
+    const keychain = new MemoryKeychain();
+    const result = await runInstalledSetupJson(JSON.stringify({ appId: "cli-app", appSecret: "secret-value", ownerOpenId: "ou-owner" }), {
+      applicationSupportDirectory: root,
+      keychain,
+      requestBotInfo: async () => ({ code: 0, bot: { open_id: "ou-bot", activate_status: 2 } }),
+      restart: async () => undefined,
+    });
+
+    expect(result).toEqual({ botOpenId: "ou-bot" });
+    expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.appSecret)!)).toEqual(Buffer.from("secret-value"));
+    expect(await readFile(path.join(root, "config.json"), "utf8")).toBe('{"botOpenId":"ou-bot"}\n');
+  });
+
+  it("rejects malformed JSON setup before staging any credential", async () => {
+    // Break caught: unknown, empty, or missing fields reaching Keychain from a compromised menu payload.
+    for (const payload of [
+      "not-json",
+      JSON.stringify({ appId: "", appSecret: "secret", ownerOpenId: "ou-owner" }),
+      JSON.stringify({ appId: "app", appSecret: "secret", ownerOpenId: "ou-owner", token: "unexpected" }),
+      JSON.stringify({ appId: "app", ownerOpenId: "ou-owner" }),
+    ]) {
+      const keychain = new MemoryKeychain();
+      await expect(runInstalledSetupJson(payload, { keychain })).rejects.toThrow(/Invalid setup request/u);
+      expect(keychain.operations).toEqual([]);
+    }
   });
 });

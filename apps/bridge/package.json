@@ -9,6 +9,7 @@
     "./inbound-runner": "./src/inbound-runner.ts",
     "./approvals": "./src/approvals.ts",
     "./credentials": "./src/credentials.ts",
+    "./diagnostics": "./src/diagnostics.ts",
     "./orchestrator": "./src/orchestrator.ts",
     "./runtime-paths": "./src/runtime-paths.ts",
     "./ipc/protocol": "./src/ipc/protocol.ts",
@@ -23,6 +24,7 @@
     "@codex-feishu/core": "workspace:*",
     "@codex-feishu/feishu": "workspace:*",
     "@larksuiteoapi/node-sdk": "1.73.0",
+    "better-sqlite3": "12.6.2",
     "zod": "4.4.3"
   }
 }

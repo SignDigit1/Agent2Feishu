@@ -67,6 +67,51 @@ export interface ReplyTransport {
   request(request: ReplyTransportRequest): Promise<ReplyTransportResponse>;
 }
 
+export interface ReplyRetryOptions {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  jitter?: () => number;
+}
+
+function retryableTransportError(error: unknown): boolean {
+  const value = isRecord(error) ? error : {};
+  const responseStatus = nestedProperty(error, ["response", "status"]);
+  const code = value.code ?? nestedProperty(error, ["response", "data", "code"]);
+  return code === "rate_limited" || code === "unknown" || code === "ECONNRESET" || code === "ETIMEDOUT" ||
+    code === "ECONNABORTED" || value.status === 429 || responseStatus === 429;
+}
+
+/** Retries only transient, UUID-fenced reply mutations with bounded exponential backoff. */
+export function createRetryingReplyTransport(transport: ReplyTransport, options: ReplyRetryOptions = {}): ReplyTransport {
+  const maxAttempts = options.maxAttempts ?? 5;
+  const baseDelayMs = options.baseDelayMs ?? 250;
+  const jitter = options.jitter ?? Math.random;
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 5) throw new Error("maxAttempts must be between 1 and 5");
+  if (!Number.isFinite(baseDelayMs) || baseDelayMs < 0) throw new Error("baseDelayMs must be non-negative");
+  return {
+    async request(request) {
+      let lastError: unknown;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          return await transport.request(request);
+        } catch (error) {
+          lastError = error;
+          const retrySafe = request.operation !== "card.create" &&
+            (request.operation !== "message.reply" || typeof request.envelope.data.uuid === "string");
+          if (attempt === maxAttempts || !retrySafe || !retryableTransportError(error)) throw error;
+          const exponential = baseDelayMs * (2 ** (attempt - 1));
+          const delay = Math.floor(exponential + exponential * 0.25 * Math.max(0, Math.min(1, jitter())));
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, delay);
+            timer.unref?.();
+          });
+        }
+      }
+      throw lastError;
+    },
+  };
+}
+
 export type CardKitFallbackReason = "schema" | "permission" | "unsupported-client";
 
 export class CardKitFallbackError extends Error {
