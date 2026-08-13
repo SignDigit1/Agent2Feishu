@@ -42,6 +42,12 @@ importers:
         specifier: 4.4.3
         version: 4.4.3
 
+  apps/control-cli:
+    dependencies:
+      '@codex-feishu/bridge':
+        specifier: workspace:*
+        version: link:../bridge
+
   apps/hook-client:
     dependencies:
       '@codex-feishu/bridge':

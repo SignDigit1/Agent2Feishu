@@ -1,0 +1,16 @@
+{
+  "name": "@codex-feishu/control-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "codex-feishu-ctl": "./dist/main.js"
+  },
+  "scripts": {
+    "build": "tsup src/main.ts --format esm --platform node --out-dir dist --clean",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@codex-feishu/bridge": "workspace:*"
+  }
+}

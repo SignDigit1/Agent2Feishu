@@ -1,0 +1,111 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { KEYCHAIN_SERVICES, type CredentialStore } from "@codex-feishu/bridge/credentials";
+import { CONTROL_COMMANDS, SetupController, dispatchControlCommand, type ControlRuntime, type RobotSetupGateway } from "../src/main.js";
+
+class MemoryKeychain implements CredentialStore {
+  readonly values = new Map<string, Uint8Array>();
+  readonly operations: string[] = [];
+
+  async set(service: string, secret: Uint8Array): Promise<void> {
+    this.operations.push(`set:${service}`);
+    this.values.set(service, secret.slice());
+  }
+
+  async get(service: string): Promise<Uint8Array | null> {
+    const value = this.values.get(service);
+    return value?.slice() ?? null;
+  }
+
+  async delete(service: string): Promise<void> {
+    this.operations.push(`delete:${service}`);
+    this.values.delete(service);
+  }
+}
+
+function robot(overrides: Partial<RobotSetupGateway> = {}): RobotSetupGateway {
+  return {
+    validateCredentials: vi.fn(async () => ({ botOpenId: "ou-new-bot" })),
+    confirmOwner: vi.fn(async () => true),
+    pauseIngress: vi.fn(async () => undefined),
+    resumeIngress: vi.fn(async () => undefined),
+    reconnect: vi.fn(async () => undefined),
+    mappedChatIds: vi.fn(async () => ["oc-movable", "oc-manual"]),
+    addBotToChat: vi.fn(async (chatId) => chatId === "oc-movable"),
+    markAwaitingManualBot: vi.fn(async () => undefined),
+    confirmReplacement: vi.fn(async () => true),
+    ...overrides,
+  };
+}
+
+describe("secure setup and robot replacement", () => {
+  it("stages credentials only in Keychain and never writes the secret to config", async () => {
+    // Break caught: setup persisting a Feishu App Secret in JSON or process-visible arguments.
+    const keychain = new MemoryKeychain();
+    const writeConfig = vi.fn(async () => undefined);
+    const setup = new SetupController({ keychain, robot: robot(), writeConfig });
+
+    await setup.stageCredentials({ appId: "cli_new", appSecret: "secret-value" });
+
+    expect(keychain.operations).toEqual([
+      `set:${KEYCHAIN_SERVICES.stagedAppId}`,
+      `set:${KEYCHAIN_SERVICES.stagedAppSecret}`,
+    ]);
+    expect(writeConfig).not.toHaveBeenCalled();
+    expect(JSON.stringify([...keychain.values.keys()])).not.toContain("secret-value");
+  });
+
+  it("validates staged setup before promoting active keys and owner binding", async () => {
+    // Break caught: activating unverified credentials or losing owner/install identity during promotion.
+    const keychain = new MemoryKeychain();
+    const gateway = robot();
+    const writeConfig = vi.fn(async () => undefined);
+    const setup = new SetupController({ keychain, robot: gateway, writeConfig, createInstallNonce: () => "nonce-redacted" });
+
+    await setup.setup({ appId: "cli_new", appSecret: "secret-value", ownerOpenId: "ou-owner" });
+
+    expect(gateway.validateCredentials).toHaveBeenCalledWith({ appId: "cli_new", appSecret: "secret-value" });
+    expect(gateway.confirmOwner).toHaveBeenCalledWith({ ownerOpenId: "ou-owner", botOpenId: "ou-new-bot" });
+    expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.appSecret)!)).toEqual(Buffer.from("secret-value"));
+    expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.ownerOpenId)!)).toEqual(Buffer.from("ou-owner"));
+    expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.installNonce)!)).toEqual(Buffer.from("nonce-redacted"));
+    expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppSecret)).toBe(false);
+    expect(JSON.stringify(writeConfig.mock.calls)).not.toContain("secret-value");
+  });
+
+  it("pauses, marks unmovable chats, confirms, promotes, reconnects, and resumes replacement", async () => {
+    // Break caught: switching credentials before chat migration or leaving ingress paused after a confirmed replacement.
+    const keychain = new MemoryKeychain();
+    const gateway = robot();
+    const setup = new SetupController({ keychain, robot: gateway, writeConfig: vi.fn(async () => undefined) });
+
+    const result = await setup.replaceBot({ appId: "cli_replacement", appSecret: "replacement-secret", ownerOpenId: "ou-owner" });
+
+    expect(result).toEqual({ replaced: true, awaitingManualBot: ["oc-manual"] });
+    expect(gateway.pauseIngress).toHaveBeenCalledBefore(gateway.validateCredentials as ReturnType<typeof vi.fn>);
+    expect(gateway.addBotToChat).toHaveBeenCalledWith("oc-movable", "cli_replacement");
+    expect(gateway.markAwaitingManualBot).toHaveBeenCalledWith("oc-manual");
+    expect(gateway.confirmReplacement).toHaveBeenCalledWith({ botOpenId: "ou-new-bot", awaitingManualBot: ["oc-manual"] });
+    expect(gateway.reconnect).toHaveBeenCalledBefore(gateway.resumeIngress as ReturnType<typeof vi.fn>);
+    expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppSecret)).toBe(false);
+  });
+
+  it("dispatches every non-interactive control command to the local runtime", async () => {
+    // Break caught: a CLI printing success without actually pausing, resuming, selecting a project, or diagnosing the bridge.
+    const runtime: ControlRuntime = {
+      status: vi.fn(async () => ({ state: "connected" })),
+      pause: vi.fn(async () => ({ state: "paused" })),
+      resume: vi.fn(async () => ({ state: "connected" })),
+      project: vi.fn(async (projectKey) => ({ projectKey })),
+      doctor: vi.fn(async () => ({ healthy: true })),
+    };
+
+    await expect(dispatchControlCommand(["status"], runtime)).resolves.toEqual({ state: "connected" });
+    await expect(dispatchControlCommand(["pause"], runtime)).resolves.toEqual({ state: "paused" });
+    await expect(dispatchControlCommand(["resume"], runtime)).resolves.toEqual({ state: "connected" });
+    await expect(dispatchControlCommand(["project", "project-ref"], runtime)).resolves.toEqual({ projectKey: "project-ref" });
+    await expect(dispatchControlCommand(["doctor"], runtime)).resolves.toEqual({ healthy: true });
+    expect(CONTROL_COMMANDS).toContain("setup");
+    expect(CONTROL_COMMANDS).toContain("replace-bot");
+  });
+});
