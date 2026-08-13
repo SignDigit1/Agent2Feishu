@@ -2,6 +2,7 @@ import type { InboundFeishuAttachment, InboundFeishuMessage } from "@codex-feish
 import type { AccessMode } from "@codex-feishu/core/contracts";
 import { redactForFeishu } from "@codex-feishu/core/redaction";
 import type { OutboundIntent, SyncStore } from "@codex-feishu/core/store";
+import type { LocalAttachment } from "@codex-feishu/feishu/media";
 import { randomUUID } from "node:crypto";
 import { toTurnPolicy } from "./approvals.js";
 
@@ -15,7 +16,7 @@ export interface InboundCodexFacade {
   startTurn(input: {
     threadId: string;
     clientUserMessageId: string;
-    input: Array<{ type: "text"; text: string; text_elements: [] }>;
+    input: InboundUserInput[];
     cwd: string;
     approvalPolicy: "untrusted" | "on-request";
     sandboxPolicy:
@@ -24,6 +25,16 @@ export interface InboundCodexFacade {
       | { type: "dangerFullAccess" };
   }): Promise<{ turn: { id: string; status?: string } }>;
   interruptTurn(threadId: string, turnId: string): Promise<unknown>;
+}
+
+export type InboundUserInput =
+  | { type: "text"; text: string; text_elements: [] }
+  | { type: "localImage"; path: string };
+
+export interface InboundMediaFacade {
+  preflightAttachments(message: InboundFeishuMessage): void;
+  downloadAttachments(message: InboundFeishuMessage, turnId: string): Promise<LocalAttachment[]>;
+  cleanupAttachments(turnId: string): Promise<void>;
 }
 
 type InboundStore = Pick<
@@ -57,6 +68,7 @@ export interface InboundRunnerOptions {
   codex: InboundCodexFacade;
   compatibility: { mode: "full" | "outbound-only" };
   sender: Pick<DesktopOutboundSender, "createReplyStream">;
+  media?: InboundMediaFacade;
   notice?(notice: InboundRunnerNotice): void;
   now?(): number;
   leaseMs?: number;
@@ -153,9 +165,16 @@ function normalizedAttachment(attachment: InboundFeishuAttachment): InboundFeish
   };
 }
 
-function inputFor(message: InboundFeishuMessage): Array<{ type: "text"; text: string; text_elements: [] }> {
-  const input = [textInput(message.text)];
-  for (const attachment of message.attachments.map(normalizedAttachment)) input.push(textInput(attachmentDescriptor(attachment)));
+function inputFor(message: InboundFeishuMessage, localAttachments?: LocalAttachment[]): InboundUserInput[] {
+  const input: InboundUserInput[] = [textInput(message.text)];
+  if (localAttachments === undefined) {
+    for (const attachment of message.attachments.map(normalizedAttachment)) input.push(textInput(attachmentDescriptor(attachment)));
+    return input;
+  }
+  for (const attachment of localAttachments) {
+    if (attachment.kind === "image") input.push({ type: "localImage", path: attachment.path });
+    else input.push(textInput(`请读取本地附件：${attachment.path}`));
+  }
   return input;
 }
 
@@ -187,6 +206,7 @@ export class InboundRunner {
   readonly #codex: InboundCodexFacade;
   readonly #compatibility: InboundRunnerOptions["compatibility"];
   readonly #sender: InboundRunnerOptions["sender"];
+  readonly #media: InboundMediaFacade | undefined;
   readonly #notice: (notice: InboundRunnerNotice) => void;
   readonly #now: () => number;
   readonly #leaseMs: number;
@@ -204,6 +224,7 @@ export class InboundRunner {
     this.#codex = options.codex;
     this.#compatibility = options.compatibility;
     this.#sender = options.sender;
+    this.#media = options.media;
     this.#notice = options.notice ?? (() => undefined);
     this.#now = options.now ?? (() => Date.now());
     this.#leaseMs = options.leaseMs ?? 30_000;
@@ -304,6 +325,9 @@ export class InboundRunner {
       this.#activeTurns.delete(active.threadId);
     }
     this.#store.completeOutboundIntent(origin.payload.intentKey, { terminal: "turn/completed", turnId: turn.id });
+    if (this.#media !== undefined && typeof origin.payload.messageId === "string") {
+      await this.#media.cleanupAttachments(`feishu:${origin.payload.messageId}`);
+    }
   }
 
   #bufferEarly(threadId: string, notification: EarlyNotification): void {
@@ -335,6 +359,7 @@ export class InboundRunner {
     }
     if (this.#store.findProjectPolicy(mapping.projectKey) === null) return { accepted: false, reason: "missing_policy" };
     if (typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return { accepted: false, reason: "missing_cwd" };
+    this.#media?.preflightAttachments(message);
     let intentKey = `feishu-turn:${message.messageId}`;
     const attachments = message.attachments.map(normalizedAttachment);
     const intent: TurnIntentPayload = {
@@ -360,6 +385,14 @@ export class InboundRunner {
     if (claim.intent.state === "needs_confirmation") return { accepted: false, reason: "needs_confirmation" };
     if (!claim.acquired || !claim.isNew) return { accepted: false, reason: "duplicate" };
     this.#startHeartbeat(intentKey);
+    const attachmentTurnId = intent.clientUserMessageId;
+    let downloadedAttachments: LocalAttachment[] | undefined;
+    let retainDownloadedAttachments = false;
+    const cleanupDownloaded = async (): Promise<void> => {
+      const attachmentsToClean = downloadedAttachments;
+      downloadedAttachments = undefined;
+      await this.#cleanupDownloaded(attachmentTurnId, attachmentsToClean);
+    };
     try {
       const observed = await this.#codex.readThread(mapping.threadId);
       if (observed.thread.id !== mapping.threadId) throw new Error("App Server returned a different thread");
@@ -371,6 +404,10 @@ export class InboundRunner {
       if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
       if (resumed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) return this.#queueClaim(intentKey, intent, mapping, message);
 
+      downloadedAttachments = this.#media === undefined
+        ? undefined
+        : await this.#media.downloadAttachments(message, attachmentTurnId);
+
       const stream = await this.#sender.createReplyStream({
         chatId: mapping.chatId,
         turnId: `feishu:${message.messageId}`,
@@ -379,12 +416,19 @@ export class InboundRunner {
       });
       // Fence again after the last local I/O and before issuing the sole
       // externally-effective operation.
-      if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
+      if (!this.#sameActiveMapping(mapping)) {
+        await cleanupDownloaded();
+        return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
+      }
       const policy = this.#store.findProjectPolicy(mapping.projectKey);
-      if (policy === null || typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
+      if (policy === null || typeof mapping.cwd !== "string" || mapping.cwd.length === 0) {
+        await cleanupDownloaded();
+        return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
+      }
       const reserved = { ...intent, phase: "stream_reserved" as const };
       if (!this.#store.updatePendingOutboundIntentAttemptPayload(intentKey, this.#ownerToken, reserved)) {
         this.#stopHeartbeat(intentKey);
+        await cleanupDownloaded();
         return { accepted: false, reason: "duplicate" };
       }
       this.#provisionals.set(mapping.threadId, { intentKey, stream, threadId: mapping.threadId, ownerToken: this.#ownerToken, payload: reserved });
@@ -394,7 +438,7 @@ export class InboundRunner {
         const started = await this.#codex.startTurn({
           threadId: mapping.threadId,
           clientUserMessageId: reserved.clientUserMessageId,
-          input: inputFor(message),
+          input: inputFor(message, downloadedAttachments),
           cwd: mapping.cwd,
           ...policyFor(policy.accessMode, mapping.cwd),
         });
@@ -402,6 +446,7 @@ export class InboundRunner {
           // The request was already issued. A malformed response cannot prove
           // rejection, so preserve the aliases and force confirmation.
           this.#needsConfirmation(intentKey, mapping, intent);
+          retainDownloadedAttachments = true;
           throw new Error("App Server turn/start returned no turn ID");
         }
         const bound = this.#bindProvisional(mapping.threadId, started.turn.id);
@@ -414,8 +459,10 @@ export class InboundRunner {
         this.#provisionals.delete(mapping.threadId);
         if (!startIssued || isDefiniteStartRejection(error)) {
           this.#store.resetOutboundIntentAttempt(intentKey, this.#ownerToken);
+          await cleanupDownloaded();
         } else {
           this.#needsConfirmation(intentKey, mapping, intent);
+          retainDownloadedAttachments = true;
         }
         throw error;
       }
@@ -424,8 +471,13 @@ export class InboundRunner {
       // reservation. The nested start block handles ambiguity itself.
       this.#stopHeartbeat(intentKey);
       this.#store.resetOutboundIntentAttempt(intentKey, this.#ownerToken);
+      if (!retainDownloadedAttachments) await cleanupDownloaded();
       throw error;
     }
+  }
+
+  async #cleanupDownloaded(turnId: string, attachments: LocalAttachment[] | undefined): Promise<void> {
+    if (this.#media !== undefined && attachments !== undefined) await this.#media.cleanupAttachments(turnId);
   }
 
   #sameActiveMapping(mapping: { threadId: string; chatId: string; projectKey: string; cwd?: string | null }): boolean {

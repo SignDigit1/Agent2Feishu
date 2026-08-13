@@ -9,6 +9,7 @@
     "./cards/stream-controller": "./src/cards/stream-controller.ts",
     "./channel": "./src/channel.ts",
     "./groups": "./src/groups.ts",
+    "./media": "./src/media.ts",
     "./policy": "./src/policy.ts"
   },
   "scripts": {

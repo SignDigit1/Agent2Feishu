@@ -1,11 +1,19 @@
 import { mkdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 
 import { CodexAppServer } from "@codex-feishu/codex/app-server";
 import { probeCompatibility } from "@codex-feishu/codex/compatibility";
 import { SyncStore } from "@codex-feishu/core/store";
 import { FeishuGroups, createOfficialFeishuGroupApi } from "@codex-feishu/feishu/groups";
 import { FeishuChannelAdapter } from "@codex-feishu/feishu/channel";
+import {
+  cleanupAbandonedAttachments,
+  cleanupAttachments,
+  createOfficialAttachmentResourceFetcher,
+  downloadAttachments,
+  preflightAttachments,
+} from "@codex-feishu/feishu/media";
 import { Client } from "@larksuiteoapi/node-sdk";
 
 import { createOfficialApprovalCardSender, createOfficialDesktopOutboundSender } from "./feishu-outbound.js";
@@ -144,6 +152,15 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
           }
         : null;
     const client = (options.createClient ?? ((credentials) => new Client(credentials)))(options.credentials);
+    const attachmentRoot = path.join(paths.applicationSupportDirectory, "attachments");
+    const fetchAttachment = createOfficialAttachmentResourceFetcher(client);
+    await cleanupAbandonedAttachments(attachmentRoot);
+    const media = {
+      preflightAttachments,
+      downloadAttachments: (message: Parameters<typeof downloadAttachments>[0], turnId: string) =>
+        downloadAttachments(message, { tempRoot: attachmentRoot, turnId, fetchResource: fetchAttachment }),
+      cleanupAttachments: (turnId: string) => cleanupAttachments(turnId, attachmentRoot),
+    };
     const groups = new FeishuGroups({
       store,
       api: createOfficialFeishuGroupApi(client),
@@ -165,7 +182,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       onClose: closeDependencies,
     });
     const inboundRunner = new InboundRunner({
-      store, codex: appServer, compatibility, sender, recoveryAuthority: true,
+      store, codex: appServer, compatibility, sender, media, recoveryAuthority: true,
       notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`),
     });
     approvalManager = new ApprovalManager({
