@@ -20,11 +20,17 @@ struct SetupInvocation: Equatable {
 }
 
 struct SetupPresentationState: Equatable {
+    static let setupFailureMessage = "验证失败，请检查手机号、应用权限和数据范围后重试。"
+
     var appSecret: String = ""
     var mobile: String = ""
     private(set) var isSubmitting = false
 
     static func shouldAutoPresent(_ status: SetupStatus) -> Bool { !status.configured }
+
+    static func validationFailureMessage(for payload: SetupPayload) -> String? {
+        payload.appId.isEmpty || payload.appSecret.isEmpty || payload.mobile.isEmpty ? setupFailureMessage : nil
+    }
 
     mutating func beginSubmission() -> Bool {
         guard !isSubmitting else { return false }

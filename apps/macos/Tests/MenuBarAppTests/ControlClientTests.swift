@@ -63,6 +63,14 @@ final class ControlClientTests: XCTestCase {
         XCTAssertEqual(state.mobile, "13800138000")
     }
 
+    func testIncompleteSetupPayloadUsesTheFixedRedactedFailureMessage() {
+        // Break caught: local validation exposing a different error than a failed phone binding.
+        let incomplete = SetupPayload(appId: "cli-app", appSecret: "secret-value", mobile: "")
+
+        XCTAssertEqual(SetupPresentationState.validationFailureMessage(for: incomplete), SetupPresentationState.setupFailureMessage)
+        XCTAssertEqual(SetupPresentationState.setupFailureMessage, "验证失败，请检查手机号、应用权限和数据范围后重试。")
+    }
+
     func testStandardEditingMenuRoutesCommandPasteToNativeFields() throws {
         // Break caught: the accessory menu app swallowing Command-V in App ID, Secret, and phone fields.
         let menu = EditingMenuFactory.make()

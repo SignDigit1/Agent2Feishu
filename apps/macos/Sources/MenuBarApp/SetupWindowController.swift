@@ -75,8 +75,8 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         presentationState.mobile = mobileField.stringValue
         guard presentationState.beginSubmission() else { return }
         let payload = SetupPayload(appId: appIdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), appSecret: appSecretField.stringValue, mobile: mobileField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard !payload.appId.isEmpty, !payload.appSecret.isEmpty, !payload.mobile.isEmpty else {
-            finish(succeeded: false, message: "请完整填写三个字段。")
+        if let validationMessage = SetupPresentationState.validationFailureMessage(for: payload) {
+            finish(succeeded: false, message: validationMessage)
             return
         }
         submitButton.isEnabled = false
@@ -87,7 +87,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
                 try client.configureBot(payload)
                 await self?.finish(succeeded: true, message: "")
             } catch {
-                await self?.finish(succeeded: false, message: "验证失败，请检查手机号、应用权限和数据范围后重试。")
+                await self?.finish(succeeded: false, message: SetupPresentationState.setupFailureMessage)
             }
         }
     }
