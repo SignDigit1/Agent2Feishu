@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v13)],
     products: [
         .executable(name: "codex-feishu-keychain", targets: ["KeychainCLI"]),
+        .executable(name: "CodexFeishuMenu", targets: ["MenuBarApp"]),
     ],
     targets: [
         .executableTarget(
@@ -13,5 +14,7 @@ let package = Package(
             linkerSettings: [.linkedFramework("Security")]
         ),
         .testTarget(name: "KeychainCLITests", dependencies: ["KeychainCLI"]),
+        .executableTarget(name: "MenuBarApp"),
+        .testTarget(name: "MenuBarAppTests", dependencies: ["MenuBarApp"]),
     ]
 )

@@ -60,6 +60,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/core
 
+  apps/installer: {}
+
   packages/codex:
     dependencies:
       '@codex-feishu/core':

@@ -1,0 +1,14 @@
+{
+  "name": "@codex-feishu/installer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "codex-feishu-install": "./dist/main.js"
+  },
+  "scripts": {
+    "build": "tsup src/main.ts --format esm --platform node --out-dir dist --clean",
+    "start": "tsx src/main.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}
