@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -68,6 +68,9 @@ export interface SetupControllerOptions {
   keychain: CredentialStore;
   robot: RobotSetupGateway;
   writeConfig(config: { botOpenId: string }): Promise<void>;
+  readConfig(): Promise<Uint8Array | null>;
+  restoreConfig(config: Uint8Array | null): Promise<void>;
+  restart(): Promise<void>;
   createInstallNonce?: () => string;
 }
 
@@ -76,6 +79,9 @@ export class SetupController {
   readonly #keychain: CredentialStore;
   readonly #robot: RobotSetupGateway;
   readonly #writeConfig: SetupControllerOptions["writeConfig"];
+  readonly #readConfig: SetupControllerOptions["readConfig"];
+  readonly #restoreConfig: SetupControllerOptions["restoreConfig"];
+  readonly #restart: SetupControllerOptions["restart"];
   readonly #createInstallNonce: () => string;
 
   constructor(options: SetupControllerOptions) {
@@ -83,6 +89,9 @@ export class SetupController {
     this.#keychain = options.keychain;
     this.#robot = options.robot;
     this.#writeConfig = options.writeConfig;
+    this.#readConfig = options.readConfig;
+    this.#restoreConfig = options.restoreConfig;
+    this.#restart = options.restart;
     this.#createInstallNonce = options.createInstallNonce ?? randomUUID;
   }
 
@@ -91,21 +100,39 @@ export class SetupController {
   }
 
   async setup(input: { appId: string; appSecret: string; mobile: string }): Promise<{ botOpenId: string }> {
-    const activeCredentials = await this.#captureActiveCredentials();
+    const [activeCredentials, priorConfig] = await Promise.all([this.#captureActiveCredentials(), this.#readConfig()]);
     let promotionAttempted = false;
+    let configWriteAttempted = false;
     await this.stageCredentials(input);
     try {
       const identity = await this.#robot.validateCredentials({ appId: input.appId, appSecret: input.appSecret });
       const { ownerOpenId } = await this.#robot.lookupOwnerByMobile({ appId: input.appId, appSecret: input.appSecret, mobile: input.mobile });
       promotionAttempted = true;
       await this.#credentials.promote({ ownerOpenId, installNonce: this.#createInstallNonce() });
+      configWriteAttempted = true;
       await this.#writeConfig({ botOpenId: identity.botOpenId });
+      await this.#restart();
       return identity;
     } catch (error) {
-      await this.#credentials.discardStaged().catch(() => undefined);
-      if (promotionAttempted) await this.#restoreActiveCredentials(activeCredentials).catch(() => undefined);
+      const rollbackFailures = await this.#rollback({ activeCredentials, priorConfig, promotionAttempted, configWriteAttempted });
+      if (rollbackFailures.length > 0) {
+        throw new AggregateError(rollbackFailures.map(() => new Error("Setup rollback operation failed")), "Unable to restore the prior Feishu setup");
+      }
       throw error;
     }
+  }
+
+  async #rollback(input: {
+    activeCredentials: Map<string, Uint8Array | null>;
+    priorConfig: Uint8Array | null;
+    promotionAttempted: boolean;
+    configWriteAttempted: boolean;
+  }): Promise<unknown[]> {
+    const operations: Promise<void>[] = [this.#credentials.discardStaged()];
+    if (input.promotionAttempted) operations.push(this.#restoreActiveCredentials(input.activeCredentials));
+    if (input.configWriteAttempted) operations.push(this.#restoreConfig(input.priorConfig));
+    const results = await Promise.allSettled(operations);
+    return results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
   }
 
   async #captureActiveCredentials(): Promise<Map<string, Uint8Array | null>> {
@@ -205,6 +232,7 @@ export async function runInstalledSetup(options: InstalledSetupOptions = {}): Pr
   if (!appId || !appSecret.trim()) throw new Error("App ID, App Secret, and Feishu Mobile are required");
   const requestBotInfo = options.requestBotInfo ?? requestOfficialBotInfo;
   const requestOwnerLookup = options.requestOwnerLookup ?? requestOfficialOwnerLookup;
+  const configPath = path.join(support, "config.json");
   const controller = new SetupController({
     keychain,
     robot: {
@@ -219,17 +247,39 @@ export async function runInstalledSetup(options: InstalledSetupOptions = {}): Pr
       markAwaitingManualBot: async () => undefined,
       confirmReplacement: async () => false,
     },
-    writeConfig: async (config) => {
-      await mkdir(support, { recursive: true, mode: 0o700 });
-      const temporary = path.join(support, `.config-${randomUUID()}.json`);
-      await writeFile(temporary, `${JSON.stringify(config)}\n`, { encoding: "utf8", mode: 0o600 });
-      await chmod(temporary, 0o600);
-      await rename(temporary, path.join(support, "config.json"));
-    },
+    writeConfig: async (config) => writeInstalledConfig(support, Buffer.from(`${JSON.stringify(config)}\n`, "utf8")),
+    readConfig: async () => readInstalledConfig(configPath),
+    restoreConfig: async (config) => restoreInstalledConfig(support, configPath, config),
+    restart: options.restart ?? restartInstalledBridge,
   });
   await controller.setup({ appId, appSecret, mobile });
-  await (options.restart ?? restartInstalledBridge)();
   return { configured: true as const };
+}
+
+async function writeInstalledConfig(support: string, contents: Uint8Array): Promise<void> {
+  await mkdir(support, { recursive: true, mode: 0o700 });
+  const temporary = path.join(support, `.config-${randomUUID()}.json`);
+  await writeFile(temporary, contents, { mode: 0o600 });
+  await chmod(temporary, 0o600);
+  await rename(temporary, path.join(support, "config.json"));
+}
+
+async function readInstalledConfig(configPath: string): Promise<Uint8Array | null> {
+  try {
+    return await readFile(configPath);
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function restoreInstalledConfig(support: string, configPath: string, contents: Uint8Array | null): Promise<void> {
+  if (contents !== null) return writeInstalledConfig(support, contents);
+  try {
+    await unlink(configPath);
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
 }
 
 function parseBotInfo(value: unknown): { botOpenId: string } {
