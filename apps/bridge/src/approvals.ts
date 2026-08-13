@@ -68,6 +68,8 @@ export interface ApprovalManagerOptions {
   recoverApprovalConnectionId?: string;
   /** Filesystem canonicalization boundary; injectable for deterministic tests. */
   realpath?: ApprovalCwdRealpath;
+  /** Maximum time spent resolving one local exact cwd snapshot. */
+  realpathDeadlineMs?: number;
   now?: () => number;
   randomId?: () => string;
   approvalTtlMs?: number;
@@ -114,7 +116,51 @@ export interface TrustedCanonicalCwd {
   readonly path: string;
 }
 
-export type ApprovalCwdRealpath = (cwd: string) => Promise<string>;
+export type ApprovalCwdRealpath = (cwd: string, signal?: AbortSignal) => Promise<string>;
+const defaultApprovalRealpath: ApprovalCwdRealpath = (cwd) => filesystemRealpath(cwd);
+
+class ApprovalRealpathDeadlineError extends Error {
+  constructor() {
+    super("Approval cwd realpath deadline exceeded");
+    this.name = "ApprovalRealpathDeadlineError";
+  }
+}
+
+function isApprovalRealpathDeadlineError(error: unknown): error is ApprovalRealpathDeadlineError {
+  return error instanceof ApprovalRealpathDeadlineError;
+}
+
+function realpathWithDeadline(realpath: ApprovalCwdRealpath, deadlineMs: number): ApprovalCwdRealpath {
+  if (!Number.isFinite(deadlineMs) || deadlineMs <= 0) {
+    throw new TypeError("realpathDeadlineMs must be a positive finite number");
+  }
+  return (cwd: string): Promise<string> => new Promise((resolve, reject) => {
+    const controller = new AbortController();
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      controller.abort();
+      clearTimeout(timer);
+      reject(new ApprovalRealpathDeadlineError());
+    }, deadlineMs);
+    timer.unref();
+    void Promise.resolve().then(() => realpath(cwd, controller.signal)).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 const trustedCanonicalCwds = new WeakSet<TrustedCanonicalCwd>();
 
@@ -230,7 +276,7 @@ function canonicalRealpathResult(value: unknown): string | null {
  */
 export async function resolveTrustedCanonicalCwd(
   value: unknown,
-  realpath: ApprovalCwdRealpath = filesystemRealpath,
+  realpath: ApprovalCwdRealpath = defaultApprovalRealpath,
 ): Promise<TrustedCanonicalCwd | null> {
   if (canonicalAbsoluteCwd(value) === null || typeof value !== "string") return null;
   try {
@@ -239,7 +285,8 @@ export async function resolveTrustedCanonicalCwd(
     const trusted = Object.freeze({ path: canonical });
     trustedCanonicalCwds.add(trusted);
     return trusted;
-  } catch {
+  } catch (error) {
+    if (isApprovalRealpathDeadlineError(error)) throw error;
     return null;
   }
 }
@@ -423,7 +470,7 @@ export class ApprovalManager {
     this.#codex = options.codex;
     this.#sendCard = options.sendCard;
     this.#approvalGenerationRef = approvalGenerationRef(options.approvalConnectionId ?? randomUUID());
-    this.#realpath = options.realpath ?? filesystemRealpath;
+    this.#realpath = realpathWithDeadline(options.realpath ?? defaultApprovalRealpath, options.realpathDeadlineMs ?? 5_000);
     this.#now = options.now ?? Date.now;
     this.#randomId = options.randomId ?? randomUUID;
     this.#approvalTtlMs = options.approvalTtlMs ?? 60_000;
@@ -493,13 +540,20 @@ export class ApprovalManager {
     // Reserve before filesystem I/O so duplicate notifications and
     // serverRequest/resolved share one authorization lifecycle.
     this.#pending.set(requestRef, pending);
-    pending.operation = proposedExecpolicyAmendment === null
-      ? await operationFor(notification.method, params, bound.cwd, this.#realpath)
-      : null;
+    try {
+      pending.operation = proposedExecpolicyAmendment === null
+        ? await operationFor(notification.method, params, bound.cwd, this.#realpath)
+        : null;
+    } catch (error) {
+      if (!isApprovalRealpathDeadlineError(error)) throw error;
+      pending.state = "resolved";
+      return;
+    }
     if (!this.#applyFence(pending, "preparing")) return;
     pending.state = "pending";
     if (pending.operation !== null) {
-      const matches = await this.#operationSnapshotMatches(pending);
+      const matches = await this.#operationSnapshotMatchesBeforeResponse(pending);
+      if (matches === null) return;
       if (!this.#applyFence(pending, "pending")) return;
       if (!matches) pending.operation = null;
     }
@@ -511,7 +565,8 @@ export class ApprovalManager {
       const fingerprint = exactRuleFingerprint(pending);
       const rule = fingerprint === null ? null : this.#store.findApprovalRule(projectRef(pending.projectKey), fingerprint);
       if (fingerprint !== null && hasOnceCapability(pending) && rule?.decision === "allow" && rule.protocolMethod === pending.method && rule.decisionFamily === "once") {
-        const matches = await this.#operationSnapshotMatches(pending);
+        const matches = await this.#operationSnapshotMatchesBeforeResponse(pending);
+        if (matches === null) return;
         if (!this.#applyFence(pending, "pending")) return;
         if (matches) {
           const finalized = await this.#respondAndFinalize(
@@ -526,7 +581,8 @@ export class ApprovalManager {
       }
     }
     if (pending.operation !== null) {
-      const matches = await this.#operationSnapshotMatches(pending);
+      const matches = await this.#operationSnapshotMatchesBeforeResponse(pending);
+      if (matches === null) return;
       if (!this.#applyFence(pending, "pending")) return;
       if (!matches) pending.operation = null;
     }
@@ -576,7 +632,8 @@ export class ApprovalManager {
       // Claim before filesystem I/O so concurrent button deliveries cannot
       // both cross the final authorization fence.
       pending.state = "validating";
-      const matches = await this.#operationSnapshotMatches(pending);
+      const matches = await this.#operationSnapshotMatchesBeforeResponse(pending);
+      if (matches === null) return { accepted: false, reason: "unresolved" };
       if (!this.#applyFence(pending, "validating")) {
         if (this.#now() >= pending.expiresAt) return { accepted: false, reason: "expired" };
         if (!this.#mappingMatches(pending)) return { accepted: false, reason: "unsupported" };
@@ -736,6 +793,16 @@ export class ApprovalManager {
       return;
     }
     this.#codex.respondToApproval(requestId, response);
+  }
+
+  async #operationSnapshotMatchesBeforeResponse(pending: PendingApproval): Promise<boolean | null> {
+    try {
+      return await this.#operationSnapshotMatches(pending);
+    } catch (error) {
+      if (!isApprovalRealpathDeadlineError(error)) throw error;
+      this.#revokePending(pending, "resolved", "realpath_deadline");
+      return null;
+    }
   }
 
   async #operationSnapshotMatches(pending: PendingApproval): Promise<boolean> {

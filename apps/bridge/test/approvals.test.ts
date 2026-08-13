@@ -780,6 +780,40 @@ describe("ApprovalManager", () => {
     expect(decisions).toContain("always-allow");
   });
 
+  it("settles a pre-card hanging realpath at its deadline without sending a card", async () => {
+    // Break caught: local exact preparation pinning notification drain forever
+    // because a host realpath never settles and has no abort/deadline boundary.
+    vi.useFakeTimers();
+    try {
+      const value = store();
+      const sendCard = vi.fn(async () => undefined);
+      let signal: AbortSignal | undefined;
+      const realpath = vi.fn((_cwd: string, currentSignal?: AbortSignal) => {
+        signal = currentSignal;
+        return new Promise<string>(() => undefined);
+      });
+      const manager = new ApprovalManager({
+        store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
+        sendCard, realpath, realpathDeadlineMs: 100,
+      });
+      let settled = false;
+      const preparing = manager.onNotification({ id: "deadline-before-card", method: "item/commandExecution/requestApproval", params: {
+        threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
+        command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
+      } });
+      void preparing.then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(settled).toBe(true);
+      await expect(preparing).resolves.toBeUndefined();
+      expect(sendCard).not.toHaveBeenCalled();
+      expect(signal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("saves and exactly reuses a local always-allow rule without claiming an App Server amendment", async () => {
     // Break caught: a local exact rule widening to another command/path/project or returning amendment-shaped protocol data.
     const value = store();
@@ -1398,6 +1432,68 @@ describe("ApprovalManager", () => {
     });
     expect(value.findApprovalRule(`project:${createHash("sha256").update("project-1").digest("hex")}`, fingerprint)).toBeNull();
     expect(responses).toHaveLength(1);
+  });
+
+  it("settles a post-response hanging final realpath at its deadline without rule or replay", async () => {
+    // Break caught: a successful response remaining forever in response_written
+    // because the final canonical snapshot never settles.
+    vi.useFakeTimers();
+    try {
+      const value = store();
+      const responses: Array<Record<string, unknown>> = [];
+      const sendCard = vi.fn(async () => undefined);
+      let calls = 0;
+      let finalSignal: AbortSignal | undefined;
+      const realpath = vi.fn((cwd: string, signal?: AbortSignal) => {
+        calls += 1;
+        if (calls === 5) {
+          finalSignal = signal;
+          return new Promise<string>(() => undefined);
+        }
+        return Promise.resolve(cwd);
+      });
+      const manager = new ApprovalManager({
+        store: value,
+        ownerOpenId: "ou-owner",
+        codex: {
+          respondToApproval: vi.fn(),
+          respondToApprovalAsync: vi.fn(async (_requestId: string | number, response: Record<string, unknown>) => {
+            responses.push(response);
+          }),
+        },
+        sendCard,
+        realpath,
+        realpathDeadlineMs: 100,
+      });
+      await manager.onNotification({ id: "deadline-final-cwd", method: "item/commandExecution/requestApproval", params: {
+        threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
+        command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
+      } });
+      const exact = sendCard.mock.calls[0]?.[0].card.body.elements
+        .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+        .find((button) => button.value.decision === "always-allow-exact")?.value;
+      let settled = false;
+      const callback = manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
+      void callback.then(() => { settled = true; });
+      await vi.waitFor(() => expect(responses).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(settled).toBe(true);
+      await expect(callback).resolves.toEqual({ accepted: true });
+      await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: false, reason: "unresolved" });
+      const canonicalCwd = await resolveTrustedCanonicalCwd("/repo", identityRealpath);
+      if (canonicalCwd === null) throw new Error("test setup did not resolve canonical cwd");
+      const fingerprint = normalizedOperationFingerprint({
+        projectKey: "project-1", scope: "project", method: "item/commandExecution/requestApproval",
+        cwd: canonicalCwd, command: ["pnpm test"],
+      });
+      expect(value.findApprovalRule(`project:${createHash("sha256").update("project-1").digest("hex")}`, fingerprint)).toBeNull();
+      expect(responses).toHaveLength(1);
+      expect(finalSignal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reserves a request before awaiting filesystem canonicalization", async () => {
