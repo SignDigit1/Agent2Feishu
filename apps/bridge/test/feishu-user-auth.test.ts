@@ -36,7 +36,9 @@ describe("Feishu user authorization", () => {
     }));
 
     expect(url.origin + url.pathname).toBe("https://accounts.feishu.cn/open-apis/authen/v1/authorize");
-    expect(url.searchParams.get("app_id")).toBe("cli-app");
+    expect(url.searchParams.get("client_id")).toBe("cli-app");
+    expect(url.searchParams.has("app_id")).toBe(false);
+    expect(url.searchParams.get("prompt")).toBe("consent");
     expect(url.searchParams.get("scope")?.split(" ").sort()).toEqual([
       "im:chat.user_setting:write",
       "offline_access",

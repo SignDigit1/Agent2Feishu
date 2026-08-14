@@ -47,10 +47,11 @@ export function createFeishuAuthorizationUrl(input: {
   codeChallenge: string;
 }): string {
   const url = new URL(AUTHORIZE_URL);
-  url.searchParams.set("app_id", input.appId);
+  url.searchParams.set("client_id", input.appId);
   url.searchParams.set("redirect_uri", input.redirectUri);
   url.searchParams.set("response_type", "code");
   url.searchParams.set("scope", `${USER_SETTING_SCOPE} offline_access`);
+  url.searchParams.set("prompt", "consent");
   url.searchParams.set("state", input.state);
   url.searchParams.set("code_challenge", input.codeChallenge);
   url.searchParams.set("code_challenge_method", "S256");
