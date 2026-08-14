@@ -13,7 +13,7 @@ describe("expectedChatName", () => {
     expect(expectedChatName({ project: "harness", thread: "修复蓝牙", archived: true })).toBe("[已归档] harness | 修复蓝牙");
   });
 
-  it("omits the project separator when Codex has no project section", () => {
+  it("omits the project separator when Codex has no project group", () => {
     expect(expectedChatName({ project: null, thread: "修复蓝牙", archived: false })).toBe("修复蓝牙");
   });
 });

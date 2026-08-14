@@ -108,7 +108,7 @@ afterEach(() => {
 });
 
 describe("DesktopOutboundOrchestrator", () => {
-  it("does not invent a project name from cwd when the task has no Codex section", async () => {
+  it("does not invent a project name from cwd when Codex has no Git project metadata", async () => {
     const store = openStore();
     const feishu = new FakeFeishu();
     const summary = vi.fn(async (value) => {
@@ -125,7 +125,7 @@ describe("DesktopOutboundOrchestrator", () => {
           name: "未分组任务",
           preview: "未分组任务",
           source: "vscode",
-          section: null,
+          gitInfo: null,
         })),
         listThreads: vi.fn(async () => []),
       },
@@ -137,6 +137,37 @@ describe("DesktopOutboundOrchestrator", () => {
     await orchestrator.onHook(stopHook("thr-unsectioned", "完成", "turn-unsectioned"));
 
     expect(summary).toHaveBeenCalledWith(expect.objectContaining({ project: null, thread: "未分组任务" }));
+  });
+
+  it("uses the workspace name when Codex identifies the task as a Git project", async () => {
+    const store = openStore();
+    const feishu = new FakeFeishu();
+    const summary = vi.fn(async (value) => {
+      const created = await feishu.createChat();
+      store.bindThreadChat({ threadId: value.threadId, chatId: created.chatId, projectKey: value.projectKey });
+      return created;
+    });
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: {
+        readThread: vi.fn(async () => ({
+          id: "thr-harness",
+          cwd: "/Users/example/projects/harness",
+          name: "修复蓝牙",
+          preview: "修复蓝牙",
+          source: "vscode",
+          gitInfo: { sha: "abc", branch: "main", originUrl: "git@example/harness.git" },
+        })),
+        listThreads: vi.fn(async () => []),
+      },
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: summary, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    await orchestrator.onHook(stopHook("thr-harness", "完成", "turn-harness"));
+
+    expect(summary).toHaveBeenCalledWith(expect.objectContaining({ project: "harness", thread: "修复蓝牙" }));
   });
 
   it("syncs a new reply from an existing task without backfilling its earlier reply", async () => {
