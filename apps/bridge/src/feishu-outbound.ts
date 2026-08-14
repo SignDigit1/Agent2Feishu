@@ -130,7 +130,7 @@ export function createOfficialDesktopOutboundSender(
           } catch {
             // A lock-state or preference failure must never block reply delivery.
           }
-          await stream.finish({ mentionOpenId });
+          await stream.finish();
           if (mentionOpenId !== undefined) {
             await ensureChatMuted(notificationPolicy, input.chatId);
             const response = await client.im.v1.message.create({

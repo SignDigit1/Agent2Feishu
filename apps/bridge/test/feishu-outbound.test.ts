@@ -120,7 +120,7 @@ describe("official desktop outbound sender", () => {
     await stream.finish();
 
     expect(shouldMentionOwner).toHaveBeenCalledOnce();
-    expect(cardUpdate.mock.calls.some((call) => call[0].data.card.data.includes('<at id=\\"ou-owner\\"></at>'))).toBe(true);
+    expect(cardUpdate.mock.calls.some((call) => call[0].data.card.data.includes('<at id=\\"ou-owner\\"></at>'))).toBe(false);
     expect(messageCreate).toHaveBeenCalledOnce();
     expect(messageCreate).toHaveBeenCalledWith({
       data: {
