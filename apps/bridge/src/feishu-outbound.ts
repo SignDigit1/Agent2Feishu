@@ -131,6 +131,19 @@ export function createOfficialDesktopOutboundSender(
             // A lock-state or preference failure must never block reply delivery.
           }
           await stream.finish({ mentionOpenId });
+          if (mentionOpenId !== undefined) {
+            await ensureChatMuted(notificationPolicy, input.chatId);
+            const response = await client.im.v1.message.create({
+              data: {
+                receive_id: input.chatId,
+                msg_type: "text",
+                content: JSON.stringify({ text: `<at user_id="${mentionOpenId}">你</at>` }),
+                uuid: uuid(`${input.idempotencyKey}:terminal-notification`),
+              },
+              params: { receive_id_type: "chat_id" },
+            });
+            messageId(response);
+          }
         },
       };
     },

@@ -102,22 +102,35 @@ describe("official desktop outbound sender", () => {
   });
 
   it("evaluates the selected mention policy at terminal delivery, not while processing", async () => {
-    // Break caught: lock state is captured when processing starts or the final reply omits the owner mention.
+    // Break caught: adding @ only by editing the existing card is visible but
+    // does not deliver a new Feishu notification to the muted chat owner.
     const shouldMentionOwner = vi.fn(async () => true);
+    const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-notification" } }));
     const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-1" } }));
     const cardUpdate = vi.fn(async () => ({ code: 0, data: {} }));
     const sender = createOfficialDesktopOutboundSender({
-      im: { v1: { message: { create: vi.fn(), reply: vi.fn(async () => ({ code: 0, data: { message_id: "om-card" } })) } } },
+      im: { v1: { message: { create: messageCreate, reply: vi.fn(async () => ({ code: 0, data: { message_id: "om-card" } })) } } },
       cardkit: { v1: { card: { create: cardCreate, update: cardUpdate, settings: vi.fn(async () => ({ code: 0, data: {} })) }, cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) } } },
     } as never, undefined, { ownerOpenId: "ou-owner", shouldMentionOwner });
 
     const stream = await sender.createReplyStream({ chatId: "oc-1", turnId: "turn-mention", sourceMessageId: "om-source", idempotencyKey: "reply-mention" });
     expect(shouldMentionOwner).not.toHaveBeenCalled();
+    expect(messageCreate).not.toHaveBeenCalled();
     await stream.append("Final reply");
     await stream.finish();
 
     expect(shouldMentionOwner).toHaveBeenCalledOnce();
     expect(cardUpdate.mock.calls.some((call) => call[0].data.card.data.includes('<at id=\\"ou-owner\\"></at>'))).toBe(true);
+    expect(messageCreate).toHaveBeenCalledOnce();
+    expect(messageCreate).toHaveBeenCalledWith({
+      data: {
+        receive_id: "oc-1",
+        msg_type: "text",
+        content: JSON.stringify({ text: '<at user_id="ou-owner">你</at>' }),
+        uuid: expect.stringMatching(/^[a-f0-9]{50}$/u),
+      },
+      params: { receive_id_type: "chat_id" },
+    });
   });
 
   it("updates one persisted processing card into the final reply without creating another visible message", async () => {
