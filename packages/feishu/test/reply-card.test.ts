@@ -145,4 +145,23 @@ describe("renderReplyCard", () => {
     expect(serialized).not.toContain("/tmp/");
     expect(card.header.template).toBe("red");
   });
+
+  it("mentions the owner only in a terminal reply body", () => {
+    // Break caught: processing updates notify the owner, or the chosen terminal mention is omitted.
+    const processing = renderReplyCard({
+      state: "processing",
+      body: "正在处理",
+      footer: {},
+      mentionOpenId: "ou-owner",
+    });
+    const completed = renderReplyCard({
+      state: "completed",
+      body: "最终回复",
+      footer: {},
+      mentionOpenId: "ou-owner",
+    });
+
+    expect(processing.body.elements[0]?.content).toBe("正在处理");
+    expect(completed.body.elements[0]?.content).toBe('<at id="ou-owner"></at>\n最终回复');
+  });
 });

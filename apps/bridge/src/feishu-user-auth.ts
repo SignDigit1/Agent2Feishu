@@ -1,0 +1,212 @@
+import { KEYCHAIN_SERVICES, type CredentialStore } from "./credentials.js";
+
+const TOKEN_URL = "https://open.feishu.cn/open-apis/authen/v2/oauth/token";
+const MUTE_URL = "https://open.feishu.cn/open-apis/im/v1/chat_user_setting/batch_update";
+const AUTHORIZE_URL = "https://accounts.feishu.cn/open-apis/authen/v1/authorize";
+const USER_SETTING_SCOPE = "im:chat.user_setting:write";
+const REFRESH_SKEW_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 10_000;
+
+export interface JsonRequestOptions {
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}
+
+export type JsonRequest = (url: string, options: JsonRequestOptions) => Promise<unknown>;
+
+interface UserOAuthBundle {
+  schemaVersion: 1;
+  accessToken: string;
+  refreshToken: string;
+  accessExpiresAt: number;
+  refreshExpiresAt: number;
+  scopes: string[];
+}
+
+interface FeishuUserAuthOptions {
+  store: CredentialStore;
+  appId: string;
+  appSecret: string;
+  now?: () => number;
+  requestJson?: JsonRequest;
+}
+
+export class UserAuthorizationRequiredError extends Error {
+  readonly code = "USER_AUTHORIZATION_REQUIRED";
+
+  constructor() {
+    super("Feishu user authorization is required");
+    this.name = "UserAuthorizationRequiredError";
+  }
+}
+
+export function createFeishuAuthorizationUrl(input: {
+  appId: string;
+  redirectUri: string;
+  state: string;
+  codeChallenge: string;
+}): string {
+  const url = new URL(AUTHORIZE_URL);
+  url.searchParams.set("app_id", input.appId);
+  url.searchParams.set("redirect_uri", input.redirectUri);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("scope", `${USER_SETTING_SCOPE} offline_access`);
+  url.searchParams.set("state", input.state);
+  url.searchParams.set("code_challenge", input.codeChallenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  return url.toString();
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function positiveNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function parseBundle(value: Uint8Array | null): UserOAuthBundle | null {
+  if (value === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(value).toString("utf8"));
+    if (
+      !isRecord(parsed) ||
+      parsed.schemaVersion !== 1 ||
+      !nonEmptyString(parsed.accessToken) ||
+      !nonEmptyString(parsed.refreshToken) ||
+      !positiveNumber(parsed.accessExpiresAt) ||
+      !positiveNumber(parsed.refreshExpiresAt) ||
+      !Array.isArray(parsed.scopes) ||
+      !parsed.scopes.every(nonEmptyString)
+    ) return null;
+    return parsed as unknown as UserOAuthBundle;
+  } catch {
+    return null;
+  }
+}
+
+async function defaultJsonRequest(url: string, options: JsonRequestOptions): Promise<unknown> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  timeout.unref?.();
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: options.headers,
+      body: JSON.stringify(options.body),
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error("Feishu user API request failed");
+    return await response.json();
+  } catch {
+    throw new Error("Feishu user API request failed");
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export class FeishuUserAuth {
+  readonly #store: CredentialStore;
+  readonly #appId: string;
+  readonly #appSecret: string;
+  readonly #now: () => number;
+  readonly #requestJson: JsonRequest;
+  #refreshing: Promise<string> | undefined;
+
+  constructor(options: FeishuUserAuthOptions) {
+    this.#store = options.store;
+    this.#appId = options.appId;
+    this.#appSecret = options.appSecret;
+    this.#now = options.now ?? Date.now;
+    this.#requestJson = options.requestJson ?? defaultJsonRequest;
+  }
+
+  async hasAuthorization(): Promise<boolean> {
+    return parseBundle(await this.#store.get(KEYCHAIN_SERVICES.userOAuth)) !== null;
+  }
+
+  async exchangeAuthorizationCode(input: {
+    code: string;
+    redirectUri: string;
+    codeVerifier: string;
+  }): Promise<void> {
+    const response = await this.#requestJson(TOKEN_URL, {
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body: {
+        grant_type: "authorization_code",
+        client_id: this.#appId,
+        client_secret: this.#appSecret,
+        code: input.code,
+        redirect_uri: input.redirectUri,
+        code_verifier: input.codeVerifier,
+      },
+    });
+    await this.#saveTokenResponse(response);
+  }
+
+  async getAccessToken(): Promise<string> {
+    const bundle = parseBundle(await this.#store.get(KEYCHAIN_SERVICES.userOAuth));
+    if (bundle === null || !bundle.scopes.includes(USER_SETTING_SCOPE)) throw new UserAuthorizationRequiredError();
+    if (bundle.accessExpiresAt > this.#now() + REFRESH_SKEW_MS) return bundle.accessToken;
+    if (bundle.refreshExpiresAt <= this.#now()) throw new UserAuthorizationRequiredError();
+    this.#refreshing ??= this.#refresh(bundle).finally(() => { this.#refreshing = undefined; });
+    return this.#refreshing;
+  }
+
+  async muteChat(chatId: string): Promise<void> {
+    if (!/^oc_[A-Za-z0-9_-]+$/u.test(chatId) && !/^oc-[A-Za-z0-9_-]+$/u.test(chatId)) {
+      throw new Error("Invalid Feishu chat ID");
+    }
+    const accessToken = await this.getAccessToken();
+    const response = await this.#requestJson(MUTE_URL, {
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json; charset=utf-8",
+      },
+      body: { chat_user_settings: [{ chat_id: chatId, is_muted: true }] },
+    });
+    if (!isRecord(response) || response.code !== 0) throw new Error("Unable to mute Feishu task chat");
+  }
+
+  async #refresh(bundle: UserOAuthBundle): Promise<string> {
+    const response = await this.#requestJson(TOKEN_URL, {
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body: {
+        grant_type: "refresh_token",
+        client_id: this.#appId,
+        client_secret: this.#appSecret,
+        refresh_token: bundle.refreshToken,
+      },
+    });
+    return (await this.#saveTokenResponse(response)).accessToken;
+  }
+
+  async #saveTokenResponse(response: unknown): Promise<UserOAuthBundle> {
+    if (
+      !isRecord(response) ||
+      response.code !== 0 ||
+      !nonEmptyString(response.access_token) ||
+      !nonEmptyString(response.refresh_token) ||
+      !positiveNumber(response.expires_in) ||
+      !positiveNumber(response.refresh_token_expires_in) ||
+      !nonEmptyString(response.scope)
+    ) throw new Error("Unable to authorize Feishu notification settings");
+    const scopes = response.scope.split(/\s+/u).filter(Boolean);
+    if (!scopes.includes(USER_SETTING_SCOPE)) throw new Error("Feishu notification-settings permission was not granted");
+    const now = this.#now();
+    const bundle: UserOAuthBundle = {
+      schemaVersion: 1,
+      accessToken: response.access_token,
+      refreshToken: response.refresh_token,
+      accessExpiresAt: now + response.expires_in * 1_000,
+      refreshExpiresAt: now + response.refresh_token_expires_in * 1_000,
+      scopes,
+    };
+    await this.#store.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from(JSON.stringify(bundle), "utf8"));
+    return bundle;
+  }
+}

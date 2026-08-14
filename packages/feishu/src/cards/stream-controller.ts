@@ -168,6 +168,10 @@ export interface ReplyStreamOptions {
   onCardVisible?(input: { chunkIndex: number; cardId: string; messageId: string }): Promise<void> | void;
 }
 
+export interface ReplyFinishOptions {
+  mentionOpenId?: string;
+}
+
 type TerminalReplyState = "completed" | "failed" | "interrupted";
 
 interface CardSlot {
@@ -434,6 +438,7 @@ export class ReplyStream {
   #finished = false;
   #terminalPromise: Promise<void> | undefined;
   #lastMutationAt: number | undefined;
+  #terminalMentionOpenId: string | undefined;
 
   constructor(options: ReplyStreamOptions) {
     this.#transport = options.transport;
@@ -495,7 +500,8 @@ export class ReplyStream {
     });
   }
 
-  async finish(): Promise<void> {
+  async finish(options: ReplyFinishOptions = {}): Promise<void> {
+    this.#terminalMentionOpenId = options.mentionOpenId;
     await this.#finish("completed");
   }
 
@@ -582,6 +588,7 @@ export class ReplyStream {
         footer: this.#footer,
         title: titleForChunk(index, total),
         streamingMode: !terminal(this.#state),
+        mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
       });
       const createFits = envelopeBytes(createEnvelope(card)) <= REPLY_TRANSPORT_BUDGET_BYTES;
       const updateFits =
@@ -609,6 +616,7 @@ export class ReplyStream {
             footer: this.#footer,
             title: titleForChunk(index, chunks.length),
             streamingMode: !terminal(this.#state),
+            mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
           });
           const sequence = this.#nextSequence();
           await this.#send({
@@ -623,6 +631,7 @@ export class ReplyStream {
             footer: this.#footer,
             title: titleForChunk(index, chunks.length),
             streamingMode: !terminal(this.#state),
+            mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
           });
           await this.#createAndReply(card);
         }
@@ -652,6 +661,7 @@ export class ReplyStream {
         footer: this.#footer,
         title: this.#chunks.length > 1 ? titleForChunk(index, this.#chunks.length) : undefined,
         streamingMode: !terminal(this.#state),
+        mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
       });
       const sequence = this.#nextSequence();
       await this.#send({
@@ -666,6 +676,7 @@ export class ReplyStream {
         footer: this.#footer,
         title: titleForChunk(index, this.#chunks.length),
         streamingMode: !terminal(this.#state),
+        mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
       });
       await this.#createAndReply(card);
     }
@@ -693,7 +704,10 @@ export class ReplyStream {
   async #sendPostFallback(): Promise<void> {
     if (this.#fallbackPosted) return;
     this.#fallbackPosted = true;
-    const safeBody = redactForFeishu(this.#rawBody) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
+    const body = redactForFeishu(this.#rawBody) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
+    const safeBody = this.#terminalMentionOpenId === undefined
+      ? body
+      : `<at id="${this.#terminalMentionOpenId}"></at>\n${body}`;
     const chunks = splitToFit(safeBody, (chunk, index, total) => {
       const title = titleForChunk(index, total);
       const replyUuid = this.#replyUuidFor("fallback-post", index);

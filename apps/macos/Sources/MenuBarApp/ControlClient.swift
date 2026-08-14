@@ -68,13 +68,37 @@ enum BridgeMenuStatus: String, Codable, Equatable {
     }
 }
 
-enum MenuAction {
+enum NotificationMode: String, Codable, CaseIterable, Equatable, Sendable {
+    case smart
+    case always
+    case never
+
+    var label: String {
+        switch self {
+        case .smart: return "智能提醒（锁屏时 @我）"
+        case .always: return "始终提醒"
+        case .never: return "从不提醒"
+        }
+    }
+}
+
+struct NotificationPreference: Codable, Equatable {
+    let mode: NotificationMode
+
+    static func parse(_ data: Data) throws -> NotificationPreference {
+        try JSONDecoder().decode(NotificationPreference.self, from: data)
+    }
+}
+
+enum MenuAction: Sendable {
     case pause
     case resume
     case projectSettings
     case permissionSettings
     case replaceBot
     case redactedLogs
+    case notification(NotificationMode)
+    case authorizeUser
 }
 
 enum ControlClientError: Error {
@@ -98,6 +122,8 @@ final class ControlClient: @unchecked Sendable {
         case .permissionSettings: return ["project", "--permissions"]
         case .replaceBot: return ["replace-bot"]
         case .redactedLogs: return ["doctor", "--logs", "--redacted"]
+        case .notification(let mode): return ["notification", mode.rawValue, "--json"]
+        case .authorizeUser: return ["authorize-user", "--json"]
         }
     }
 
@@ -118,6 +144,10 @@ final class ControlClient: @unchecked Sendable {
 
     func status() throws -> BridgeMenuStatus {
         try BridgeMenuStatus.parse(run(arguments: ["status", "--json"]))
+    }
+
+    func notificationPreference() throws -> NotificationPreference {
+        try NotificationPreference.parse(run(arguments: ["notification", "--json"]))
     }
 
     @discardableResult

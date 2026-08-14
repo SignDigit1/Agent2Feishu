@@ -11,6 +11,11 @@ import type { Client } from "@larksuiteoapi/node-sdk";
 
 import type { DesktopOutboundSender } from "./orchestrator.js";
 
+export interface DesktopNotificationPolicy {
+  ownerOpenId: string;
+  shouldMentionOwner(): Promise<boolean>;
+}
+
 function uuid(idempotencyKey: string): string {
   return createHash("sha256").update(`desktop-outbound:${idempotencyKey}`).digest("hex").slice(0, 50);
 }
@@ -57,6 +62,7 @@ export function createOfficialApprovalCardSender(client: Pick<Client, "im" | "ca
 export function createOfficialDesktopOutboundSender(
   client: Pick<Client, "im" | "cardkit">,
   store?: Pick<SyncStore, "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
+  notificationPolicy?: DesktopNotificationPolicy,
 ): DesktopOutboundSender {
   const transport = createRetryingReplyTransport(createOfficialReplyTransport(client));
   const streams = new Map<string, ReplyStream>();
@@ -91,7 +97,20 @@ export function createOfficialDesktopOutboundSender(
       streams.set(input.turnId, stream);
       const stage = store?.findOutboundIntent(`desktop-stage:${input.turnId}`)?.result as { label?: unknown } | null;
       if (typeof stage?.label === "string") await stream.setStatus("processing", { step: stage.label });
-      return stream;
+      return {
+        append: (text) => stream.append(text),
+        finish: async () => {
+          let mentionOpenId: string | undefined;
+          try {
+            if (notificationPolicy !== undefined && await notificationPolicy.shouldMentionOwner()) {
+              mentionOpenId = notificationPolicy.ownerOpenId;
+            }
+          } catch {
+            // A lock-state or preference failure must never block reply delivery.
+          }
+          await stream.finish({ mentionOpenId });
+        },
+      };
     },
     async updateStage(input) {
       store?.recordOutboundIntent({ idempotencyKey: `desktop-stage:${input.turnId}`, kind: "desktop-stage", payload: { label: input.label } });

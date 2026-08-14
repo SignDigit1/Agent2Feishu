@@ -31,6 +31,12 @@ import {
 import { bridgeRuntimePaths, type BridgeRuntimePaths } from "./runtime-paths.js";
 import { startDailyDatabaseMaintenance } from "./diagnostics.js";
 import { CredentialManager, KeychainHelperClient, type CredentialStore } from "./credentials.js";
+import { FeishuUserAuth } from "./feishu-user-auth.js";
+import {
+  readNotificationMode,
+  shouldMentionOwner,
+  type NotificationMode,
+} from "./notification-policy.js";
 
 export interface StartBridgeOptions extends DesktopOutboundOrchestratorOptions {
   installationNonce: string;
@@ -87,6 +93,9 @@ export interface ProductionBridgeOptions {
   ownerOpenId: string;
   botOpenId: string;
   credentials: { appId: string; appSecret: string };
+  notificationMode?: NotificationMode;
+  readLockState?(): Promise<boolean>;
+  userAuth?: Pick<FeishuUserAuth, "muteChat">;
   paths?: BridgeRuntimePaths;
   createClient?(credentials: { appId: string; appSecret: string }): Pick<Client, "im" | "cardkit">;
   startAppServer?(): Promise<CodexAppServer>;
@@ -111,16 +120,24 @@ export async function startInstalledBridge(options: InstalledBridgeOptions = {})
   const paths = options.paths ?? bridgeRuntimePaths();
   const moduleDirectory = path.dirname(path.resolve(process.argv[1] ?? "."));
   const keychainExecutable = path.resolve(moduleDirectory, "../bin/codex-feishu-keychain");
-  const credentials = await new CredentialManager(options.credentialStore ?? new KeychainHelperClient(keychainExecutable)).readActive();
+  const credentialStore = options.credentialStore ?? new KeychainHelperClient(keychainExecutable);
+  const credentials = await new CredentialManager(credentialStore).readActive();
   const config = JSON.parse(await readFile(path.join(paths.applicationSupportDirectory, "config.json"), "utf8")) as { botOpenId?: unknown };
   if (typeof config.botOpenId !== "string" || config.botOpenId.trim() === "") throw new Error("Missing configured bot Open ID");
   const bundledCodex = "/Applications/ChatGPT.app/Contents/Resources/codex";
   const codexCommand = options.codexCommand ?? process.env.CODEX_FEISHU_CODEX_COMMAND ?? (existsSync(bundledCodex) ? bundledCodex : "codex");
+  const notificationMode = await readNotificationMode(paths.applicationSupportDirectory);
   return (options.startProductionBridge ?? startProductionBridge)({
     installationNonce: credentials.installNonce,
     ownerOpenId: credentials.ownerOpenId,
     botOpenId: config.botOpenId,
     credentials: { appId: credentials.appId, appSecret: credentials.appSecret },
+    notificationMode,
+    userAuth: new FeishuUserAuth({
+      store: credentialStore,
+      appId: credentials.appId,
+      appSecret: credentials.appSecret,
+    }),
     paths,
     startAppServer: () => CodexAppServer.start({ command: codexCommand }),
   });
@@ -226,8 +243,13 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       store,
       api: createOfficialFeishuGroupApi(client),
       ownerOpenId: options.ownerOpenId,
+      muteChat: options.userAuth === undefined ? undefined : (chatId) => options.userAuth!.muteChat(chatId),
+      warn: options.warn,
     });
-    const sender = createOfficialDesktopOutboundSender(client, store);
+    const sender = createOfficialDesktopOutboundSender(client, store, {
+      ownerOpenId: options.ownerOpenId,
+      shouldMentionOwner: () => shouldMentionOwner(options.notificationMode ?? "smart", options.readLockState),
+    });
     const sendApprovalCard = createOfficialApprovalCardSender(client);
     // Acquire/start the process-singleton Hook IPC first. Inbound recovery
     // below then has the same lifetime boundary as the owning bridge process.

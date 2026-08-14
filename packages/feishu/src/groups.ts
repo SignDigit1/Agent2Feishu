@@ -134,6 +134,8 @@ interface FeishuGroupsOptions {
   store: SyncStore;
   api: FeishuGroupApi;
   ownerOpenId: string;
+  muteChat?(chatId: string): Promise<void>;
+  warn?(message: string): void;
   now?: () => number;
   ownerToken?: string;
   timers?: FeishuGroupTimers;
@@ -224,6 +226,10 @@ export class FeishuGroups {
   readonly #ownerToken: string;
   readonly #timers: FeishuGroupTimers;
   readonly #apiCallTimeoutMs: number;
+  readonly #muteChat: ((chatId: string) => Promise<void>) | undefined;
+  readonly #warn: ((message: string) => void) | undefined;
+  readonly #pendingMuteChats = new Set<string>();
+  readonly #muteInFlight = new Map<string, Promise<void>>();
   readonly #creates = new Map<string, Promise<{ chatId: string }>>();
   readonly #renames = new Map<string, RenameJob>();
 
@@ -231,6 +237,8 @@ export class FeishuGroups {
     this.#store = options.store;
     this.#api = options.api;
     this.#ownerOpenId = options.ownerOpenId;
+    this.#muteChat = options.muteChat;
+    this.#warn = options.warn;
     this.#now = options.now ?? Date.now;
     this.#ownerToken = options.ownerToken ?? randomUUID();
     this.#timers = options.timers ?? { setInterval, clearInterval };
@@ -252,7 +260,11 @@ export class FeishuGroups {
 
   async #ensureChatForFirstReply(summary: ThreadGroupSummary): Promise<{ chatId: string }> {
     const mapping = this.#store.findThreadChatMapping(summary.threadId);
-    if (mapping?.state === "active" || mapping?.state === "frozen") return { chatId: mapping.chatId };
+    if (mapping?.state === "active") {
+      await this.#ensureMuted(mapping.chatId, false);
+      return { chatId: mapping.chatId };
+    }
+    if (mapping?.state === "frozen") return { chatId: mapping.chatId };
 
     const now = this.#now();
     const intentKey = createIntentKey(summary, mapping);
@@ -414,12 +426,12 @@ export class FeishuGroups {
     throw new GroupCreationInProgressError(summary.threadId);
   }
 
-  #finalizeCreateResult(
+  async #finalizeCreateResult(
     summary: ThreadGroupSummary,
     intentKey: string,
     payload: CreateIntentPayload,
     chatId: string,
-  ): { chatId: string } {
+  ): Promise<{ chatId: string }> {
     const finalized = this.#store.finalizeChatCreationResult({
       idempotencyKey: intentKey,
       expectedUuid: payload.uuid,
@@ -431,12 +443,30 @@ export class FeishuGroups {
       completedAt: this.#now(),
     });
     if (finalized.status === "mapped") {
+      await this.#ensureMuted(chatId, true);
       return { chatId };
     }
     if (finalized.mapping?.state === "active") {
+      await this.#ensureMuted(finalized.mapping.chatId, true);
       return { chatId: finalized.mapping.chatId };
     }
     throw new GroupCreationNeedsConfirmationError(summary.threadId);
+  }
+
+  async #ensureMuted(chatId: string, newlyCreated: boolean): Promise<void> {
+    if (this.#muteChat === undefined) return;
+    if (newlyCreated) this.#pendingMuteChats.add(chatId);
+    if (!this.#pendingMuteChats.has(chatId)) return;
+    const existing = this.#muteInFlight.get(chatId);
+    if (existing !== undefined) return existing;
+    const muting = this.#muteChat(chatId)
+      .then(() => { this.#pendingMuteChats.delete(chatId); })
+      .catch(() => { this.#warn?.("Unable to mute the Feishu task chat; message delivery continues"); })
+      .finally(() => {
+        if (this.#muteInFlight.get(chatId) === muting) this.#muteInFlight.delete(chatId);
+      });
+    this.#muteInFlight.set(chatId, muting);
+    return muting;
   }
 
   reconcileChatName(summary: ThreadGroupSummary): Promise<NameReconcileResult> {

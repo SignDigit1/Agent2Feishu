@@ -92,6 +92,22 @@ afterEach(() => {
 });
 
 describe("ReplyStream", () => {
+  it("adds the selected owner mention only when the stream finishes", async () => {
+    // Break caught: the processing card mentions early or finish cannot add a user-selected notification.
+    const transport = new FakeTransport();
+    const stream = new ReplyStream({ transport, sourceMessageId: "om-source" });
+
+    await stream.start();
+    const initial = transport.requests.find((request) => request.operation === "card.create");
+    expect(JSON.stringify(initial)).not.toContain("ou-owner");
+
+    await stream.append("Final reply");
+    await stream.finish({ mentionOpenId: "ou-owner" });
+
+    const finalCards = transport.requests.map(cardFromWrite).filter((card) => card !== null);
+    expect(finalCards.at(-1)?.body.elements[0].content).toBe('<at id="ou-owner"></at>\nFinal reply');
+  });
+
   it("posts a standalone interactive card with a stable UUID when no source message exists", async () => {
     const transport = new FakeTransport();
     const stream = new ReplyStream({

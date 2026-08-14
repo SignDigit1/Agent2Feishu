@@ -112,6 +112,7 @@ describe("bridge reliability", () => {
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-installed-"));
     const paths = { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: path.join(root, "run") };
     await writeFile(path.join(root, "config.json"), JSON.stringify({ botOpenId: "ou-bot" }), "utf8");
+    await writeFile(path.join(root, "preferences.json"), JSON.stringify({ notificationMode: "always" }), "utf8");
     const values = new Map<string, Uint8Array>([
       [KEYCHAIN_SERVICES.appId, Buffer.from("cli-app")],
       [KEYCHAIN_SERVICES.appSecret, Buffer.from("secret")],
@@ -132,7 +133,10 @@ describe("bridge reliability", () => {
       ownerOpenId: "ou-owner",
       botOpenId: "ou-bot",
       credentials: { appId: "cli-app", appSecret: "secret" },
+      notificationMode: "always",
+      userAuth: expect.objectContaining({ muteChat: expect.any(Function) }),
       paths,
     }));
   });
+
 });

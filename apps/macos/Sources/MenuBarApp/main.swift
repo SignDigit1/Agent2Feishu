@@ -7,6 +7,7 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private let statusMenuItem = NSMenuItem(title: BridgeMenuStatus.codexUnavailable.label, action: nil, keyEquivalent: "")
+    private var notificationItems: [NotificationMode: NSMenuItem] = [:]
     private var timer: Timer?
     private lazy var setupWindowController = SetupWindowController(client: client)
 
@@ -18,6 +19,8 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         add("配置机器人…", action: #selector(configureBot))
         add("暂停同步", action: #selector(pause))
         add("恢复同步", action: #selector(resume))
+        addNotificationMenu()
+        add("授权新群自动免打扰…", action: #selector(authorizeUser))
         add("项目设置", action: #selector(projectSettings))
         add("权限设置", action: #selector(permissionSettings))
         add("更换机器人", action: #selector(replaceBot))
@@ -38,13 +41,32 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         menu.addItem(item)
     }
 
+    private func addNotificationMenu() {
+        let root = NSMenuItem(title: "提醒方式", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "提醒方式")
+        for mode in NotificationMode.allCases {
+            let item = NSMenuItem(title: mode.label, action: #selector(selectNotification(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = mode == .smart ? .on : .off
+            submenu.addItem(item)
+            notificationItems[mode] = item
+        }
+        root.submenu = submenu
+        menu.addItem(root)
+    }
+
     @objc private func refreshStatus() {
         let client = self.client
         Task.detached(priority: .utility) { [weak self] in
             let status = (try? client.status()) ?? .codexUnavailable
+            let notificationMode = (try? client.notificationPreference().mode) ?? .smart
             await MainActor.run {
                 self?.statusMenuItem.title = status.label
                 self?.statusItem.button?.toolTip = status.label
+                for (mode, item) in self?.notificationItems ?? [:] {
+                    item.state = mode == notificationMode ? .on : .off
+                }
             }
         }
     }
@@ -60,6 +82,11 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
     @objc private func pause() { invoke(.pause) }
     @objc private func configureBot() { setupWindowController.present() }
     @objc private func resume() { invoke(.resume) }
+    @objc private func selectNotification(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String, let mode = NotificationMode(rawValue: rawValue) else { return }
+        invoke(.notification(mode))
+    }
+    @objc private func authorizeUser() { invoke(.authorizeUser) }
     @objc private func projectSettings() { invoke(.projectSettings) }
     @objc private func permissionSettings() { invoke(.permissionSettings) }
     @objc private func replaceBot() { invoke(.replaceBot) }

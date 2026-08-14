@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -11,10 +12,20 @@ import { fileURLToPath } from "node:url";
 
 import { Client } from "@larksuiteoapi/node-sdk";
 import { CredentialManager, KEYCHAIN_SERVICES, KeychainHelperClient, type CredentialStore } from "@codex-feishu/bridge/credentials";
+import {
+  readNotificationMode,
+  writeNotificationMode,
+  type NotificationMode,
+} from "@codex-feishu/bridge/notification-policy";
+import {
+  FeishuUserAuth,
+  createFeishuAuthorizationUrl,
+  type JsonRequest,
+} from "@codex-feishu/bridge/feishu-user-auth";
 import { normalizeFeishuMobile, parseOwnerLookupResponse, requestOfficialOwnerLookup } from "./owner-lookup.js";
 import { SILENT_SDK_LOGGER } from "./sdk-privacy.js";
 
-export const CONTROL_COMMANDS = ["setup", "replace-bot", "status", "pause", "resume", "project", "doctor"] as const;
+export const CONTROL_COMMANDS = ["setup", "replace-bot", "notification", "authorize-user", "status", "pause", "resume", "project", "doctor"] as const;
 export type ControlCommand = (typeof CONTROL_COMMANDS)[number];
 
 const ACTIVE_KEYCHAIN_SERVICES = [
@@ -188,6 +199,116 @@ export interface InstalledSetupOptions {
   requestBotInfo?(credentials: { appId: string; appSecret: string }): Promise<unknown>;
   requestOwnerLookup?(credentials: { appId: string; appSecret: string }, mobile: string): Promise<unknown>;
   restart?(): Promise<void>;
+}
+
+export interface InstalledNotificationOptions {
+  applicationSupportDirectory?: string;
+  restart?(): Promise<void>;
+}
+
+interface AuthorizationCodeReceiverInput {
+  authorizationUrl: string;
+  redirectUri: string;
+  state: string;
+}
+
+export interface InstalledUserAuthorizationOptions {
+  keychain?: CredentialStore;
+  redirectUri?: string;
+  receiveAuthorizationCode?(input: AuthorizationCodeReceiverInput): Promise<string>;
+  requestJson?: JsonRequest;
+  restart?(): Promise<void>;
+}
+
+const USER_AUTH_REDIRECT_URI = "http://127.0.0.1:48121/oauth/callback";
+
+export async function runInstalledUserAuthorization(
+  options: InstalledUserAuthorizationOptions = {},
+): Promise<{ authorized: true }> {
+  const keychain = options.keychain ?? defaultInstalledKeychain();
+  const credentials = await new CredentialManager(keychain).readActive();
+  const redirectUri = options.redirectUri ?? USER_AUTH_REDIRECT_URI;
+  const state = randomBytes(24).toString("base64url");
+  const codeVerifier = randomBytes(32).toString("base64url");
+  const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
+  const authorizationUrl = createFeishuAuthorizationUrl({
+    appId: credentials.appId,
+    redirectUri,
+    state,
+    codeChallenge,
+  });
+  const code = await (options.receiveAuthorizationCode ?? receiveLoopbackAuthorizationCode)({
+    authorizationUrl,
+    redirectUri,
+    state,
+  });
+  const auth = new FeishuUserAuth({
+    store: keychain,
+    appId: credentials.appId,
+    appSecret: credentials.appSecret,
+    requestJson: options.requestJson,
+  });
+  await auth.exchangeAuthorizationCode({ code, redirectUri, codeVerifier });
+  await (options.restart ?? restartInstalledBridge)();
+  return { authorized: true };
+}
+
+function receiveLoopbackAuthorizationCode(input: AuthorizationCodeReceiverInput): Promise<string> {
+  const callback = new URL(input.redirectUri);
+  const port = Number(callback.port || "80");
+  if (callback.protocol !== "http:" || callback.hostname !== "127.0.0.1" || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    return Promise.reject(new Error("Invalid local Feishu authorization callback"));
+  }
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const finish = (error: Error | null, code?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      const complete = () => {
+        if (error !== null) reject(error);
+        else resolve(code!);
+      };
+      if (server.listening) server.close(complete);
+      else complete();
+    };
+    const server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", input.redirectUri);
+      if (url.pathname !== callback.pathname) {
+        response.writeHead(404).end();
+        return;
+      }
+      const code = url.searchParams.get("code");
+      if (url.searchParams.get("state") !== input.state || code === null || url.searchParams.has("error")) {
+        response.writeHead(400, { "content-type": "text/plain; charset=utf-8" }).end("Authorization failed. You can close this window.");
+        finish(new Error("Feishu user authorization failed"));
+        return;
+      }
+      response.writeHead(200, { "content-type": "text/plain; charset=utf-8" }).end("Authorization completed. You can close this window.");
+      finish(null, code);
+    });
+    const timeout = setTimeout(() => finish(new Error("Feishu user authorization timed out")), 120_000);
+    timeout.unref?.();
+    server.once("error", () => finish(new Error("Unable to start the local Feishu authorization callback")));
+    server.listen(port, "127.0.0.1", () => {
+      void runCommand("/usr/bin/open", [input.authorizationUrl]).catch((error: Error) => finish(error));
+    });
+  });
+}
+
+export async function runInstalledNotification(
+  argv: string[],
+  options: InstalledNotificationOptions = {},
+): Promise<{ mode: NotificationMode }> {
+  const support = options.applicationSupportDirectory ?? path.join(homedir(), "Library", "Application Support", "Codex Feishu Sync");
+  const requested = argv.find((value) => !value.startsWith("--"));
+  if (requested === undefined) return { mode: await readNotificationMode(support) };
+  if (requested !== "smart" && requested !== "always" && requested !== "never") {
+    throw new Error("Invalid notification mode");
+  }
+  await writeNotificationMode(support, requested);
+  await (options.restart ?? restartInstalledBridge)();
+  return { mode: requested };
 }
 
 export async function readInstalledSetupStatus(store: CredentialStore): Promise<{ configured: boolean }> {
@@ -366,6 +487,14 @@ export async function main(argv = process.argv.slice(2), runtime?: ControlRuntim
     }
     process.stderr.write("replace-bot is not available until the bridge control channel is connected\n");
     process.exitCode = 1;
+    return;
+  }
+  if (command === "notification") {
+    process.stdout.write(`${JSON.stringify(await runInstalledNotification(argv.slice(1)))}\n`);
+    return;
+  }
+  if (command === "authorize-user") {
+    process.stdout.write(`${JSON.stringify(await runInstalledUserAuthorization())}\n`);
     return;
   }
   if (!runtime) {

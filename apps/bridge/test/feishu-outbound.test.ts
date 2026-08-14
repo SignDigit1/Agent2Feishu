@@ -4,6 +4,25 @@ import { SyncStore } from "@codex-feishu/core/store";
 import { createOfficialDesktopOutboundSender } from "../src/feishu-outbound.js";
 
 describe("official desktop outbound sender", () => {
+  it("evaluates the selected mention policy at terminal delivery, not while processing", async () => {
+    // Break caught: lock state is captured when processing starts or the final reply omits the owner mention.
+    const shouldMentionOwner = vi.fn(async () => true);
+    const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-1" } }));
+    const cardUpdate = vi.fn(async () => ({ code: 0, data: {} }));
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create: vi.fn(), reply: vi.fn(async () => ({ code: 0, data: { message_id: "om-card" } })) } } },
+      cardkit: { v1: { card: { create: cardCreate, update: cardUpdate, settings: vi.fn(async () => ({ code: 0, data: {} })) }, cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) } } },
+    } as never, undefined, { ownerOpenId: "ou-owner", shouldMentionOwner });
+
+    const stream = await sender.createReplyStream({ chatId: "oc-1", turnId: "turn-mention", sourceMessageId: "om-source", idempotencyKey: "reply-mention" });
+    expect(shouldMentionOwner).not.toHaveBeenCalled();
+    await stream.append("Final reply");
+    await stream.finish();
+
+    expect(shouldMentionOwner).toHaveBeenCalledOnce();
+    expect(cardUpdate.mock.calls.some((call) => call[0].data.card.data.includes('<at id=\\"ou-owner\\"></at>'))).toBe(true);
+  });
+
   it("updates one persisted processing card into the final reply without creating another visible message", async () => {
     const store = SyncStore.open(":memory:");
     const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-request" } }));

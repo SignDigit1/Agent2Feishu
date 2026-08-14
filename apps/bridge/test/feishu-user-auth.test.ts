@@ -1,0 +1,134 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { KEYCHAIN_SERVICES, type CredentialStore } from "../src/credentials.js";
+import {
+  FeishuUserAuth,
+  UserAuthorizationRequiredError,
+  createFeishuAuthorizationUrl,
+} from "../src/feishu-user-auth.js";
+
+class MemoryCredentials implements CredentialStore {
+  readonly values = new Map<string, Uint8Array>();
+  async set(service: string, secret: Uint8Array): Promise<void> { this.values.set(service, secret.slice()); }
+  async get(service: string): Promise<Uint8Array | null> { return this.values.get(service)?.slice() ?? null; }
+  async delete(service: string): Promise<void> { this.values.delete(service); }
+}
+
+function tokenResponse(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    code: 0,
+    access_token: "u-access-new",
+    refresh_token: "ur-refresh-new",
+    expires_in: 7_200,
+    refresh_token_expires_in: 2_592_000,
+    scope: "im:chat.user_setting:write offline_access",
+    ...overrides,
+  };
+}
+
+describe("Feishu user authorization", () => {
+  it("builds a scoped PKCE authorization URL without the app secret", () => {
+    const url = new URL(createFeishuAuthorizationUrl({
+      appId: "cli-app",
+      redirectUri: "http://127.0.0.1:48121/oauth/callback",
+      state: "state-value",
+      codeChallenge: "challenge-value",
+    }));
+
+    expect(url.origin + url.pathname).toBe("https://accounts.feishu.cn/open-apis/authen/v1/authorize");
+    expect(url.searchParams.get("app_id")).toBe("cli-app");
+    expect(url.searchParams.get("scope")?.split(" ").sort()).toEqual([
+      "im:chat.user_setting:write",
+      "offline_access",
+    ]);
+    expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(url.href).not.toContain("app-secret");
+  });
+
+  it("stores one atomic OAuth bundle after exchanging the authorization code", async () => {
+    const store = new MemoryCredentials();
+    const requestJson = vi.fn(async () => tokenResponse());
+    const auth = new FeishuUserAuth({ store, appId: "cli-app", appSecret: "app-secret", now: () => 1_000, requestJson });
+
+    await auth.exchangeAuthorizationCode({
+      code: "authorization-code",
+      redirectUri: "http://127.0.0.1:48121/oauth/callback",
+      codeVerifier: "verifier",
+    });
+
+    expect(requestJson).toHaveBeenCalledWith(
+      "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
+      expect.objectContaining({
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: expect.objectContaining({
+          grant_type: "authorization_code",
+          client_id: "cli-app",
+          client_secret: "app-secret",
+          code: "authorization-code",
+          code_verifier: "verifier",
+        }),
+      }),
+    );
+    expect([...store.values.keys()]).toEqual([KEYCHAIN_SERVICES.userOAuth]);
+    expect(Buffer.from(store.values.get(KEYCHAIN_SERVICES.userOAuth)!).toString("utf8")).not.toContain("authorization-code");
+  });
+
+  it("refreshes an expired token and atomically stores the rotated refresh token", async () => {
+    const store = new MemoryCredentials();
+    await store.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      accessToken: "u-access-old",
+      refreshToken: "ur-refresh-old",
+      accessExpiresAt: 1_000,
+      refreshExpiresAt: 9_999_999,
+      scopes: ["im:chat.user_setting:write", "offline_access"],
+    })));
+    const requestJson = vi.fn(async () => tokenResponse());
+    const auth = new FeishuUserAuth({ store, appId: "cli-app", appSecret: "app-secret", now: () => 2_000, requestJson });
+
+    await expect(auth.getAccessToken()).resolves.toBe("u-access-new");
+
+    expect(requestJson).toHaveBeenCalledWith(
+      "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
+      expect.objectContaining({ body: expect.objectContaining({ grant_type: "refresh_token", refresh_token: "ur-refresh-old" }) }),
+    );
+    const saved = Buffer.from(store.values.get(KEYCHAIN_SERVICES.userOAuth)!).toString("utf8");
+    expect(saved).toContain("ur-refresh-new");
+    expect(saved).not.toContain("ur-refresh-old");
+  });
+
+  it("uses the user token to mute only the requested task chat", async () => {
+    const store = new MemoryCredentials();
+    await store.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      accessToken: "u-access-live",
+      refreshToken: "ur-refresh-live",
+      accessExpiresAt: 9_999_999,
+      refreshExpiresAt: 99_999_999,
+      scopes: ["im:chat.user_setting:write", "offline_access"],
+    })));
+    const requestJson = vi.fn(async () => ({ code: 0, msg: "success" }));
+    const auth = new FeishuUserAuth({ store, appId: "cli-app", appSecret: "app-secret", now: () => 1_000, requestJson });
+
+    await auth.muteChat("oc-task");
+
+    expect(requestJson).toHaveBeenCalledWith(
+      "https://open.feishu.cn/open-apis/im/v1/chat_user_setting/batch_update",
+      {
+        headers: {
+          authorization: "Bearer u-access-live",
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: { chat_user_settings: [{ chat_id: "oc-task", is_muted: true }] },
+      },
+    );
+  });
+
+  it("fails closed without exposing stored tokens", async () => {
+    const store = new MemoryCredentials();
+    const auth = new FeishuUserAuth({ store, appId: "cli-app", appSecret: "app-secret" });
+
+    await expect(auth.getAccessToken()).rejects.toBeInstanceOf(UserAuthorizationRequiredError);
+    await expect(auth.muteChat("oc-task")).rejects.not.toThrow("app-secret");
+  });
+});

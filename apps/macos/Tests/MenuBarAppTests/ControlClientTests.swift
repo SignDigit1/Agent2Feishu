@@ -21,7 +21,18 @@ final class ControlClientTests: XCTestCase {
         XCTAssertEqual(ControlClient.arguments(for: .permissionSettings), ["project", "--permissions"])
         XCTAssertEqual(ControlClient.arguments(for: .replaceBot), ["replace-bot"])
         XCTAssertEqual(ControlClient.arguments(for: .redactedLogs), ["doctor", "--logs", "--redacted"])
+        XCTAssertEqual(ControlClient.arguments(for: .notification(.smart)), ["notification", "smart", "--json"])
+        XCTAssertEqual(ControlClient.arguments(for: .notification(.always)), ["notification", "always", "--json"])
+        XCTAssertEqual(ControlClient.arguments(for: .notification(.never)), ["notification", "never", "--json"])
+        XCTAssertEqual(ControlClient.arguments(for: .authorizeUser), ["authorize-user", "--json"])
         XCTAssertFalse(ControlClient.arguments(for: .replaceBot).joined().localizedCaseInsensitiveContains("secret"))
+    }
+
+    func testParsesTheThreeUserSelectableNotificationModes() throws {
+        XCTAssertEqual(try NotificationPreference.parse(Data(#"{"mode":"smart"}"#.utf8)).mode, .smart)
+        XCTAssertEqual(try NotificationPreference.parse(Data(#"{"mode":"always"}"#.utf8)).mode, .always)
+        XCTAssertEqual(try NotificationPreference.parse(Data(#"{"mode":"never"}"#.utf8)).mode, .never)
+        XCTAssertThrowsError(try NotificationPreference.parse(Data(#"{"mode":"locked_only"}"#.utf8)))
     }
 
     func testSetupPayloadTravelsOnlyThroughStandardInput() throws {

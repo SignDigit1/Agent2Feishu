@@ -17,6 +17,7 @@ export interface RenderReplyCardInput {
   title?: string;
   streamingMode?: boolean;
   summary?: string;
+  mentionOpenId?: string;
 }
 
 export interface ReplyCard {
@@ -72,6 +73,9 @@ export function renderReplyCard(input: RenderReplyCardInput): ReplyCard {
   const title = input.title ?? statePresentation.title;
   const body = redactForFeishu(input.body);
   const streamingMode = input.streamingMode ?? !terminal(input.state);
+  const mention = terminal(input.state) && input.mentionOpenId !== undefined && /^[A-Za-z0-9_-]+$/u.test(input.mentionOpenId)
+    ? `<at id="${input.mentionOpenId}"></at>\n`
+    : "";
   const columns = footerFields.flatMap(({ key, label }) => {
     const value = input.footer[key];
     if (value === undefined || value.length === 0) return [];
@@ -85,7 +89,7 @@ export function renderReplyCard(input: RenderReplyCardInput): ReplyCard {
     ];
   });
   const elements: Array<Record<string, unknown>> = [
-    { tag: "markdown", element_id: REPLY_BODY_ELEMENT_ID, content: body },
+    { tag: "markdown", element_id: REPLY_BODY_ELEMENT_ID, content: `${mention}${body}` },
   ];
   if (columns.length > 0) {
     elements.push(

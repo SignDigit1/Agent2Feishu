@@ -7,6 +7,7 @@ export const KEYCHAIN_SERVICES = {
   installNonce: "com.codex-feishu-sync.install-nonce",
   stagedAppId: "com.codex-feishu-sync.staged-app-id",
   stagedAppSecret: "com.codex-feishu-sync.staged-app-secret",
+  userOAuth: "com.codex-feishu-sync.user-oauth",
 } as const;
 
 const DEFAULT_ACCOUNT = "default";

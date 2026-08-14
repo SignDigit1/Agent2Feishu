@@ -85,6 +85,65 @@ afterEach(() => {
 });
 
 describe("FeishuGroups", () => {
+  it("mutes a newly created task chat before returning it", async () => {
+    const store = openStore();
+    const api = createApi();
+    const muteChat = vi.fn(async () => undefined);
+    const groups = new FeishuGroups({
+      store,
+      api,
+      ownerOpenId: "ou-owner",
+      now: () => 10_000,
+      muteChat,
+    });
+
+    await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-created" });
+
+    expect(muteChat).toHaveBeenCalledOnce();
+    expect(muteChat).toHaveBeenCalledWith("oc-created");
+  });
+
+  it("does not block a reply when muting fails and retries on the next reply", async () => {
+    const store = openStore();
+    const api = createApi();
+    const warning = vi.fn();
+    const muteChat = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("user token unavailable"))
+      .mockResolvedValueOnce(undefined);
+    const groups = new FeishuGroups({
+      store,
+      api,
+      ownerOpenId: "ou-owner",
+      now: () => 10_000,
+      muteChat,
+      warn: warning,
+    });
+
+    await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-created" });
+    await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-created" });
+
+    expect(muteChat).toHaveBeenCalledTimes(2);
+    expect(warning).toHaveBeenCalledOnce();
+  });
+
+  it("does not override a user's mute choice for a chat created before this process", async () => {
+    const store = openStore();
+    store.bindThreadChat({
+      threadId: thread.threadId,
+      chatId: "oc-existing",
+      projectKey: thread.projectKey,
+      cwd: thread.projectKey,
+      expectedName: "harness | 修复蓝牙",
+    });
+    const muteChat = vi.fn(async () => undefined);
+    const groups = new FeishuGroups({ store, api: createApi(), ownerOpenId: "ou-owner", muteChat });
+
+    await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-existing" });
+
+    expect(muteChat).not.toHaveBeenCalled();
+  });
+
   it("creates one private chat for the first reply and reuses its durable mapping", async () => {
     // Break caught: a retried Stop creates another group, invites the bot explicitly, or changes the stable UUID.
     const store = openStore();
