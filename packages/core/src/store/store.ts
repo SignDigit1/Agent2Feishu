@@ -1881,7 +1881,7 @@ export class SyncStore {
       `).get(input.threadId, uiPromptFingerprint(input.prompt));
       if (row === undefined) return null;
       const intentKey = `feishu-turn:${row.message_id}`;
-      const originPayload = { intentKey, threadId: input.threadId, messageId: row.message_id };
+      const originPayload = { intentKey, threadId: input.threadId, messageId: row.message_id, delivery: "ui" };
       this.#db.prepare<[string, string, number, number]>(`
         INSERT OR IGNORE INTO outbound_intents(idempotency_key, kind, payload_json, state, result_json, created_at, completed_at)
         VALUES (?, 'feishu-origin', ?, 'completed', '{}', ?, ?)

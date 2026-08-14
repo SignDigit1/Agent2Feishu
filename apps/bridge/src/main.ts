@@ -33,6 +33,7 @@ import { startDailyDatabaseMaintenance } from "./diagnostics.js";
 import { CredentialManager, KeychainHelperClient, type CredentialStore } from "./credentials.js";
 import { FeishuUserAuth } from "./feishu-user-auth.js";
 import { FeishuHistoryPoller, createOfficialFeishuHistoryApi } from "./feishu-history-poller.js";
+import { MacOsUiDelivery } from "./macos-ui-delivery.js";
 import {
   readNotificationMode,
   shouldMentionOwner,
@@ -107,6 +108,7 @@ export interface ProductionBridgeOptions {
   warn?(message: string): void;
   createChannel?(input: ConstructorParameters<typeof FeishuChannelAdapter>[0]): Pick<FeishuChannelAdapter, "connect" | "close">;
   createHistoryPoller?(input: ConstructorParameters<typeof FeishuHistoryPoller>[0]): Pick<FeishuHistoryPoller, "start" | "close">;
+  uiDelivery?: Pick<MacOsUiDelivery, "send">;
   startBridge?(options: StartBridgeOptions): Promise<RunningBridge>;
 }
 
@@ -271,8 +273,12 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       warn: options.warn,
       onClose: closeDependencies,
     });
+    const uiDelivery = options.uiDelivery ?? new MacOsUiDelivery({
+      executablePath: path.join(paths.applicationSupportDirectory, "bin", "codex-feishu-ui-send"),
+    });
     const inboundRunner = new InboundRunner({
       store, codex: appServer, compatibility, sender, media, recoveryAuthority: true,
+      uiDelivery,
       notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`),
     });
     approvalManager = new ApprovalManager({

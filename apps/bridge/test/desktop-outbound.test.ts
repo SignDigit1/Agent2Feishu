@@ -223,6 +223,32 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(feishu.replyTargets).toEqual([]);
   });
 
+  it("binds an Accessibility-delivered prompt before desktop mirroring", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    store.enqueueInput({ threadId: "thr-1", messageId: "om-ui", createdAt: 1, text: "来自飞书 UI", attachments: [] });
+    store.claimPendingInputForUi({ threadId: "thr-1", messageId: "om-ui", ownerToken: "owner", now: 2 });
+    store.markPendingInputUiIssued("om-ui", "owner", 3);
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    await orchestrator.onNotification(startedNotification("thr-1", "来自飞书 UI", "turn-ui"));
+    await orchestrator.onHook(stopHook("thr-1", "已经处理完成", "turn-ui"));
+
+    expect(store.findOutboundIntent("feishu-origin:turn-ui")).not.toBeNull();
+    expect(feishu.requests).toEqual([]);
+    expect(feishu.replyTargets).toEqual([
+      { chatId: "oc-1", sourceMessageId: "om-ui" },
+      { chatId: "oc-1", sourceMessageId: "om-ui" },
+    ]);
+  });
+
   it("uses polling as a fallback for an in-progress desktop user message", async () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });

@@ -49,6 +49,10 @@ type InboundStore = Pick<
   | "findPendingOutboundIntents"
   | "findProjectPolicy"
   | "markOutboundIntentAttemptNeedsConfirmation"
+  | "claimPendingInputForUi"
+  | "resetPendingInputFromUi"
+  | "markPendingInputUiIssued"
+  | "markPendingInputUiNeedsConfirmation"
   | "renewOutboundIntentAttempt"
   | "resetOutboundIntentAttempt"
   | "takeOverOutboundIntentAttempt"
@@ -75,6 +79,7 @@ export interface InboundRunnerOptions {
   heartbeatMs?: number;
   /** Only production after acquiring the Hook IPC singleton may revoke a live lease. */
   recoveryAuthority?: boolean;
+  uiDelivery?: { send(input: { threadId: string; text: string }): Promise<"sent" | "retryable" | "ambiguous"> };
 }
 
 export type InboundMessageResult =
@@ -212,6 +217,7 @@ export class InboundRunner {
   readonly #sender: InboundRunnerOptions["sender"];
   readonly #media: InboundMediaFacade | undefined;
   readonly #notice: (notice: InboundRunnerNotice) => void;
+  readonly #uiDelivery: InboundRunnerOptions["uiDelivery"];
   readonly #now: () => number;
   readonly #leaseMs: number;
   readonly #heartbeatMs: number;
@@ -230,6 +236,7 @@ export class InboundRunner {
     this.#sender = options.sender;
     this.#media = options.media;
     this.#notice = options.notice ?? (() => undefined);
+    this.#uiDelivery = options.uiDelivery;
     this.#now = options.now ?? (() => Date.now());
     this.#leaseMs = options.leaseMs ?? 30_000;
     this.#heartbeatMs = options.heartbeatMs ?? 10_000;
@@ -410,7 +417,7 @@ export class InboundRunner {
         // A separate Codex desktop connection may acquire the task between
         // thread/read and thread/resume. Preserve the input for the next safe
         // point instead of dropping it as a generic pre-start failure.
-        if (isActiveWriterConflict(error)) return this.#queueClaim(intentKey, intent, mapping, message);
+        if (isActiveWriterConflict(error)) return this.#queueClaimThenUi(intentKey, intent, mapping, message);
         throw error;
       }
       if (resumed.thread.id !== mapping.threadId) throw new Error("App Server resumed a different thread");
@@ -515,6 +522,28 @@ export class InboundRunner {
     });
     this.#stopHeartbeat(intentKey);
     return completed ? { accepted: true, state: "queued", threadId: mapping.threadId } : { accepted: false, reason: "duplicate" };
+  }
+
+  async #queueClaimThenUi(intentKey: string, intent: TurnIntentPayload, mapping: { threadId: string }, message: InboundFeishuMessage): Promise<InboundMessageResult> {
+    const queued = this.#queueClaim(intentKey, intent, mapping, message);
+    if (!queued.accepted || this.#uiDelivery === undefined || message.attachments.length !== 0) return queued;
+    const claimed = this.#store.claimPendingInputForUi({
+      threadId: mapping.threadId,
+      messageId: message.messageId,
+      ownerToken: this.#ownerToken,
+      now: this.#now(),
+    });
+    if (claimed === null) return queued;
+    const result = await this.#uiDelivery.send({ threadId: mapping.threadId, text: claimed.text });
+    if (result === "sent") {
+      if (!this.#store.markPendingInputUiIssued(message.messageId, this.#ownerToken, this.#now())) {
+        this.#store.markPendingInputUiNeedsConfirmation(message.messageId, this.#ownerToken);
+      }
+      return queued;
+    }
+    if (result === "retryable") this.#store.resetPendingInputFromUi(message.messageId, this.#ownerToken);
+    else this.#store.markPendingInputUiNeedsConfirmation(message.messageId, this.#ownerToken);
+    return queued;
   }
 
   #bindProvisional(threadId: string, turnId: string): boolean {

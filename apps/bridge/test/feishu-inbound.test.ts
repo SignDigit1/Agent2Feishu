@@ -154,15 +154,17 @@ describe("InboundRunner", () => {
       throw Object.assign(new Error("thread thr-1 already has an active writer"), { name: "JsonRpcError" });
     });
     const createReplyStream = vi.fn();
-    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream } });
+    const uiDelivery = { send: vi.fn(async () => "sent" as const) };
+    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream }, uiDelivery });
 
-    await expect(runner.onMessage(message("om-active-writer", "run after desktop turn"))).resolves.toEqual({
+    await expect(runner.onMessage({ ...message("om-active-writer", "run after desktop turn"), attachments: [] })).resolves.toEqual({
       accepted: true,
       state: "queued",
       threadId: "thr-1",
     });
 
-    expect(store.claimNextInput("thr-1")?.messageId).toBe("om-active-writer");
+    expect(uiDelivery.send).toHaveBeenCalledWith({ threadId: "thr-1", text: "run after desktop turn" });
+    expect(store.claimNextInput("thr-1")).toBeNull();
     expect(codex.startTurn).not.toHaveBeenCalled();
     expect(createReplyStream).not.toHaveBeenCalled();
   });

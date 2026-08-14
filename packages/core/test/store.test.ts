@@ -1225,6 +1225,10 @@ describe("SyncStore", () => {
     expect(first.markPendingInputUiIssued("om-ui-2", "owner-a", 6)).toBe(true);
     expect(first.bindUiInputTurn({ threadId: "thr-ui", turnId: "turn-wrong", prompt: "other prompt", now: 7 })).toBeNull();
     expect(first.bindUiInputTurn({ threadId: "thr-ui", turnId: "turn-ui", prompt: "exact prompt", now: 8 })).toMatchObject({ messageId: "om-ui-2" });
-    expect(first.findOutboundIntent("feishu-origin:turn-ui")).toMatchObject({ kind: "feishu-origin", state: "completed" });
+    expect(first.findOutboundIntent("feishu-origin:turn-ui")).toMatchObject({
+      kind: "feishu-origin",
+      state: "completed",
+      payload: { messageId: "om-ui-2", delivery: "ui" },
+    });
   });
 });

@@ -22,6 +22,51 @@ function aggregateLeaves(error: unknown): unknown[] {
 }
 
 describe("startProductionBridge", () => {
+  it("wires the native UI delivery path for an existing desktop writer", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-ui-delivery-"));
+    directories.push(root);
+    const databasePath = path.join(root, "sync.sqlite");
+    const seed = SyncStore.open(databasePath);
+    seed.bindThreadChat({ threadId: "thr-ui", chatId: "oc-ui", projectKey: "/repo", cwd: "/repo" });
+    seed.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });
+    seed.close();
+    let messageHandler: ((message: { eventId: string; messageId: string; chatId: string; senderOpenId: string; text: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
+    const uiDelivery = { send: vi.fn(async () => "sent" as const) };
+    const appServer = {
+      stop: vi.fn(),
+      onNotification: vi.fn(() => vi.fn()),
+      readThread: vi.fn(async () => ({ thread: { id: "thr-ui", cwd: "/repo", status: { type: "idle" } } })),
+      resumeThread: vi.fn(async () => { throw Object.assign(new Error("thread thr-ui already has an active writer"), { name: "JsonRpcError" }); }),
+      startTurn: vi.fn(),
+      interruptTurn: vi.fn(),
+    };
+    const bridge = await startProductionBridge({
+      installationNonce: "0123456789abcdef0123456789abcdef",
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      credentials: { appId: "app-id", appSecret: "app-secret" },
+      paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
+      startAppServer: async () => appServer as never,
+      probeCompatibility: async () => ({ mode: "full" }),
+      createClient: (() => ({ im: { v1: { message: {}, messageResource: {} } }, cardkit: { v1: { card: {}, cardElement: {} } } })) as never,
+      createChannel: ((input: { handlers: { message(message: Parameters<NonNullable<typeof messageHandler>>[0]): Promise<void> } }) => {
+        messageHandler = input.handlers.message;
+        return { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
+      }) as never,
+      createHistoryPoller: (() => ({ start: vi.fn(async () => undefined), close: vi.fn(async () => undefined) })) as never,
+      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
+        orchestrator: { onNotification: vi.fn(async () => undefined) },
+        close: async () => { await input.onClose?.(); },
+      })) as never,
+      uiDelivery,
+    });
+
+    await messageHandler?.({ eventId: "evt-ui", messageId: "om-ui", chatId: "oc-ui", senderOpenId: "ou-owner", text: "继续处理", mentionedBot: true, createdAt: 1, attachments: [] });
+
+    expect(uiDelivery.send).toHaveBeenCalledWith({ threadId: "thr-ui", text: "继续处理" });
+    await bridge.close();
+  });
+
   it("starts the history fallback after WebSocket connect and closes it first", async () => {
     // Break caught: the poller is never wired in production, or it can admit
     // a message after channel/dependency shutdown has already begun.

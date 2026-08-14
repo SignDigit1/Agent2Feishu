@@ -94,6 +94,13 @@ interface RequestPayload extends PromptPayload {
   chatId: string;
 }
 
+interface UiOriginPayload {
+  intentKey: string;
+  threadId: string;
+  messageId: string;
+  delivery: "ui";
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -154,6 +161,14 @@ function promptFrom(intent: OutboundIntent | null): string | null {
 function messageIdFrom(intent: OutboundIntent | null): string | null {
   if (intent === null || !isRecord(intent.result) || typeof intent.result.messageId !== "string") return null;
   return intent.result.messageId;
+}
+
+function uiOriginFrom(intent: OutboundIntent | null): UiOriginPayload | null {
+  if (intent === null || intent.kind !== "feishu-origin" || !isRecord(intent.payload)) return null;
+  const { intentKey, threadId, messageId, delivery } = intent.payload;
+  return typeof intentKey === "string" && typeof threadId === "string" && typeof messageId === "string" && delivery === "ui"
+    ? { intentKey, threadId, messageId, delivery }
+    : null;
 }
 
 function textPromptFromItems(items: unknown): string | null {
@@ -259,6 +274,12 @@ export class DesktopOutboundOrchestrator {
     if (typeof threadId !== "string" || !isRecord(turn) || typeof turn.id !== "string") return;
     const prompt = textPromptFromItems(turn.items);
     if (prompt === null) return;
+    this.#store.bindUiInputTurn({ threadId, turnId: turn.id, prompt });
+    const uiOrigin = uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turn.id}`));
+    if (uiOrigin !== null) {
+      await this.#startUiProcessing(threadId, turn.id, uiOrigin.messageId);
+      return;
+    }
     const mapping = this.#store.findThreadChatMapping(threadId);
     await this.#observeDesktopPrompt({
       sessionId: threadId,
@@ -269,10 +290,22 @@ export class DesktopOutboundOrchestrator {
   }
 
   async #handleHook(event: HookEnvelope): Promise<{ continuationPrompt: string | null }> {
+    if (event.turnId !== null && event.prompt !== null) {
+      this.#store.bindUiInputTurn({ threadId: event.sessionId, turnId: event.turnId, prompt: event.prompt });
+    }
     // The App Server stream already owns Feishu-origin turns. Hooks still
     // reach IPC so its Stop safe-point transaction can release one queued
     // continuation, but they must not render a duplicate prompt/reply.
-    if (event.turnId !== null && this.#store.findOutboundIntent(`feishu-origin:${event.turnId}`) !== null) {
+    const origin = event.turnId === null ? null : this.#store.findOutboundIntent(`feishu-origin:${event.turnId}`);
+    const uiOrigin = uiOriginFrom(origin);
+    if (uiOrigin !== null) {
+      this.#observedTaskTurns.add(`${event.sessionId}:${event.turnId}`);
+      if (event.event === "UserPromptSubmit") await this.#startUiProcessing(event.sessionId, event.turnId!, uiOrigin.messageId);
+      if (event.event === "PostToolUse") await this.#updateStage(event);
+      if (event.event === "Stop") await this.#completeUiStop(event, uiOrigin.messageId);
+      return { continuationPrompt: null };
+    }
+    if (origin !== null) {
       this.#observedTaskTurns.add(`${event.sessionId}:${event.turnId}`);
       return { continuationPrompt: null };
     }
@@ -491,6 +524,36 @@ export class DesktopOutboundOrchestrator {
     );
   }
 
+  async #startUiProcessing(threadId: string, turnId: string, sourceMessageId: string): Promise<void> {
+    const mapping = this.#store.findThreadChatMapping(threadId);
+    if (mapping?.state !== "active" || this.#sender.updateStage === undefined) return;
+    const event: HookEnvelope = {
+      sessionId: threadId,
+      turnId,
+      event: "UserPromptSubmit",
+      cwd: mapping.cwd ?? mapping.projectKey,
+      model: null,
+      prompt: null,
+      lastAssistantMessage: null,
+      stopHookActive: false,
+    };
+    await this.#runOutbound(
+      processingIntentKey(event),
+      "desktop-processing",
+      { chatId: mapping.chatId, sourceMessageId },
+      async () => {
+        await this.#sender.createReplyStream({
+          chatId: mapping.chatId,
+          turnId,
+          sourceMessageId,
+          idempotencyKey: replyIntentKey(event),
+        });
+        await this.#sender.updateStage!({ chatId: mapping.chatId, turnId, label: "正在处理" });
+        return {};
+      },
+    );
+  }
+
   async #sendPromptIfMapped(event: HookEnvelope): Promise<void> {
     const mapping = this.#store.findThreadChatMapping(event.sessionId);
     if (mapping?.state !== "active") return;
@@ -576,6 +639,28 @@ export class DesktopOutboundOrchestrator {
           idempotencyKey: key,
       });
       await stream.append(safeOutboundText(assistantMessage));
+      await stream.finish();
+      return {};
+    });
+  }
+
+  async #completeUiStop(event: HookEnvelope, sourceMessageId: string): Promise<void> {
+    if (event.lastAssistantMessage === null || event.lastAssistantMessage.trim().length === 0) {
+      this.#store.appendAuditEvent({ kind: "desktop_outbound_empty_reply", threadId: event.sessionId });
+      throw new RetryableDesktopOutboundError("Desktop Stop has no assistant reply yet");
+    }
+    const mapping = this.#store.findThreadChatMapping(event.sessionId);
+    if (mapping?.state !== "active") throw new RetryableDesktopOutboundError("Feishu UI input task is no longer mapped");
+    await (this.#outbound.get(processingIntentKey(event)) ?? Promise.resolve()).catch(() => undefined);
+    const key = replyIntentKey(event);
+    await this.#runOutbound(key, "desktop-reply", { chatId: mapping.chatId, sourceMessageId }, async () => {
+      const stream = await this.#sender.createReplyStream({
+        chatId: mapping.chatId,
+        turnId: turnKey(event),
+        sourceMessageId,
+        idempotencyKey: key,
+      });
+      await stream.append(safeOutboundText(event.lastAssistantMessage!));
       await stream.finish();
       return {};
     });
