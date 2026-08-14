@@ -168,9 +168,14 @@ export class FeishuUserAuth {
         authorization: `Bearer ${accessToken}`,
         "content-type": "application/json; charset=utf-8",
       },
-      body: { chat_user_settings: [{ chat_id: chatId, is_muted: true }] },
+      body: { chat_settings: [{ chat_id: chatId, is_muted: true }] },
     });
-    if (!isRecord(response) || response.code !== 0) throw new Error("Unable to mute Feishu task chat");
+    const invalidIds = isRecord(response) && isRecord(response.data) && Array.isArray(response.data.invalid_ids)
+      ? response.data.invalid_ids
+      : [];
+    if (!isRecord(response) || response.code !== 0 || invalidIds.length > 0) {
+      throw new Error("Unable to mute Feishu task chat");
+    }
   }
 
   async #refresh(bundle: UserOAuthBundle): Promise<string> {

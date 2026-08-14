@@ -121,9 +121,29 @@ describe("Feishu user authorization", () => {
           authorization: "Bearer u-access-live",
           "content-type": "application/json; charset=utf-8",
         },
-        body: { chat_user_settings: [{ chat_id: "oc-task", is_muted: true }] },
+        body: { chat_settings: [{ chat_id: "oc-task", is_muted: true }] },
       },
     );
+  });
+
+  it("fails when Feishu reports that the requested chat was not updated", async () => {
+    const store = new MemoryCredentials();
+    await store.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      accessToken: "u-access-live",
+      refreshToken: "ur-refresh-live",
+      accessExpiresAt: 9_999_999,
+      refreshExpiresAt: 99_999_999,
+      scopes: ["im:chat.user_setting:write", "offline_access"],
+    })));
+    const requestJson = vi.fn(async () => ({
+      code: 0,
+      msg: "success",
+      data: { invalid_ids: [{ id: "oc-task", msg: "not_a_member" }] },
+    }));
+    const auth = new FeishuUserAuth({ store, appId: "cli-app", appSecret: "app-secret", now: () => 1_000, requestJson });
+
+    await expect(auth.muteChat("oc-task")).rejects.toThrow("Unable to mute Feishu task chat");
   });
 
   it("fails closed without exposing stored tokens", async () => {
