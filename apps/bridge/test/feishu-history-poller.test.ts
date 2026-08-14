@@ -1,0 +1,196 @@
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  FeishuHistoryPoller,
+  createOfficialFeishuHistoryApi,
+  type FeishuHistoryItem,
+} from "../src/feishu-history-poller.js";
+
+class ManualTimers {
+  callback: (() => void) | undefined;
+  readonly clearInterval = vi.fn();
+  readonly handle = { unref: vi.fn() } as unknown as ReturnType<typeof setInterval>;
+
+  setInterval = (callback: () => void): ReturnType<typeof setInterval> => {
+    this.callback = callback;
+    return this.handle;
+  };
+
+  tick(): void {
+    this.callback?.();
+  }
+}
+
+function textMessage(input: {
+  messageId: string;
+  createdAt: number;
+  senderId?: string;
+  mentionBot?: boolean;
+  text?: string;
+}): FeishuHistoryItem {
+  return {
+    message_id: input.messageId,
+    chat_id: "oc-active",
+    msg_type: "text",
+    create_time: String(input.createdAt),
+    sender: { id: input.senderId ?? "ou-owner", id_type: "open_id", sender_type: "user" },
+    body: { content: JSON.stringify({ text: input.text ?? "@_user_1 测试" }) },
+    mentions: input.mentionBot === false
+      ? []
+      : [{ key: "_user_1", id: "ou-bot", id_type: "open_id", name: "Codex" }],
+  };
+}
+
+describe("FeishuHistoryPoller", () => {
+  it("maps the official SDK history request and response", async () => {
+    // Break caught: production queries the wrong container/time direction or
+    // drops the pagination token returned by Feishu.
+    const item = textMessage({ messageId: "om-sdk", createdAt: 12_000 });
+    const list = vi.fn(async () => ({ code: 0, data: { items: [item], has_more: true, page_token: "next" } }));
+    const api = createOfficialFeishuHistoryApi({ im: { v1: { message: { list } } } } as never);
+
+    await expect(api.listMessages({
+      chatId: "oc-active",
+      startTimeSeconds: "10",
+      endTimeSeconds: "15",
+      pageToken: "page-1",
+    })).resolves.toEqual({ items: [item], hasMore: true, pageToken: "next" });
+    expect(list).toHaveBeenCalledWith({ params: {
+      container_id_type: "chat",
+      container_id: "oc-active",
+      start_time: "10",
+      end_time: "15",
+      sort_type: "ByCreateTimeAsc",
+      page_size: 50,
+      page_token: "page-1",
+    } });
+  });
+
+  it("forwards only new owner text mentions from active chats", async () => {
+    // Break caught: the WebSocket is silent and the fallback either replays
+    // old history or admits a non-owner/non-mention message.
+    let now = 10_000;
+    const timers = new ManualTimers();
+    const onMessage = vi.fn(async () => undefined);
+    const pages = [
+      { items: [textMessage({ messageId: "om-old", createdAt: 9_999 })], hasMore: false },
+      {
+        items: [
+          textMessage({ messageId: "om-owner", createdAt: 12_000 }),
+          textMessage({ messageId: "om-other", createdAt: 12_001, senderId: "ou-other" }),
+          textMessage({ messageId: "om-plain", createdAt: 12_002, mentionBot: false }),
+        ],
+        hasMore: false,
+      },
+    ];
+    const listMessages = vi.fn(async () => pages.shift() ?? { items: [], hasMore: false });
+    const poller = new FeishuHistoryPoller({
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      mappingLookup: { findActiveThreadByChatId: () => ({ threadId: "thr-active", chatId: "oc-active", projectKey: "p-active" }) },
+      listActiveChatIds: () => ["oc-active"],
+      listMessages,
+      onMessage,
+      now: () => now,
+      timers,
+    });
+
+    await poller.start();
+    expect(onMessage).not.toHaveBeenCalled();
+
+    timers.tick();
+    await poller.flush();
+    expect(onMessage).not.toHaveBeenCalled();
+
+    now = 15_000;
+    timers.tick();
+    await poller.flush();
+
+    expect(onMessage).toHaveBeenCalledOnce();
+    expect(onMessage).toHaveBeenCalledWith({
+      eventId: "poll:om-owner",
+      messageId: "om-owner",
+      chatId: "oc-active",
+      senderOpenId: "ou-owner",
+      text: "测试",
+      mentionedBot: true,
+      createdAt: 12_000,
+      attachments: [],
+    });
+    await poller.close();
+  });
+
+  it("deduplicates overlapping pages by message id", async () => {
+    // Break caught: the one-second overlap invokes Codex repeatedly for the
+    // same history item on every poll.
+    let now = 20_000;
+    const timers = new ManualTimers();
+    const message = textMessage({ messageId: "om-same", createdAt: 21_000 });
+    const onMessage = vi.fn(async () => undefined);
+    const listMessages = vi.fn(async () => ({ items: [message], hasMore: false }));
+    const poller = new FeishuHistoryPoller({
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      mappingLookup: { findActiveThreadByChatId: () => ({ threadId: "thr-active", chatId: "oc-active", projectKey: "p-active" }) },
+      listActiveChatIds: () => ["oc-active"],
+      listMessages,
+      onMessage,
+      now: () => now,
+      timers,
+    });
+
+    await poller.start();
+    now = 22_000;
+    timers.tick();
+    await poller.flush();
+    timers.tick();
+    await poller.flush();
+
+    expect(onMessage).toHaveBeenCalledOnce();
+    await poller.close();
+  });
+
+  it("isolates API failures and drains an in-flight poll before closing", async () => {
+    // Break caught: a history API error stops the WebSocket bridge, or close
+    // returns while an accepted history callback can still start a turn.
+    const timers = new ManualTimers();
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const warn = vi.fn();
+    const onMessage = vi.fn(async () => undefined);
+    let calls = 0;
+    const listMessages = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("temporary");
+      await pending;
+      return { items: [textMessage({ messageId: "om-closing", createdAt: 30_000 })], hasMore: false };
+    });
+    const poller = new FeishuHistoryPoller({
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      mappingLookup: { findActiveThreadByChatId: () => ({ threadId: "thr-active", chatId: "oc-active", projectKey: "p-active" }) },
+      listActiveChatIds: () => ["oc-active"],
+      listMessages,
+      onMessage,
+      now: () => 30_000,
+      timers,
+      warn,
+    });
+
+    await poller.start();
+    timers.tick();
+    await poller.flush();
+    expect(warn).toHaveBeenCalledOnce();
+    timers.tick();
+    const close = poller.close();
+    let closed = false;
+    void close.then(() => { closed = true; });
+    await Promise.resolve();
+    expect(closed).toBe(false);
+
+    release();
+    await close;
+    expect(onMessage).not.toHaveBeenCalled();
+    expect(timers.clearInterval).toHaveBeenCalledWith(timers.handle);
+  });
+});

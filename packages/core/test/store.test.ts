@@ -1192,4 +1192,17 @@ describe("SyncStore", () => {
       threadId: "thr-cwd", chatId: "oc-cwd", projectKey: "p-cwd", cwd: "/trusted/project",
     });
   });
+
+  it("lists only active chat ids for inbound history polling", () => {
+    // Break caught: the fallback polls archived/replaced groups or misses a
+    // newly active mapping because it has no authoritative store snapshot.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-active", chatId: "oc-active", projectKey: "p-active", cwd: "/active" });
+    store.bindThreadChat({ threadId: "thr-frozen", chatId: "oc-frozen", projectKey: "p-frozen", cwd: "/frozen" });
+    store.freezeChatMapping("oc-frozen");
+    store.bindThreadChat({ threadId: "thr-inactive", chatId: "oc-inactive", projectKey: "p-inactive", cwd: "/inactive" });
+    store.markChatMappingState("oc-inactive", "inactive");
+
+    expect(store.listActiveChatIds()).toEqual(["oc-active"]);
+  });
 });

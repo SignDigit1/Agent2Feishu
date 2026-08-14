@@ -521,6 +521,18 @@ export class SyncStore {
       : { threadId: row.thread_id, chatId: row.chat_id, projectKey: row.project_key, ...(row.cwd === null ? {} : { cwd: row.cwd }) };
   }
 
+  listActiveChatIds(): string[] {
+    return this.#db
+      .prepare<[], { chat_id: string }>(`
+        SELECT chat_id
+        FROM chats
+        WHERE state = 'active'
+        ORDER BY id
+      `)
+      .all()
+      .map((row) => row.chat_id);
+  }
+
   findThreadChatMapping(threadId: string): ThreadChatMapping | null {
     const row = this.#db
       .prepare<

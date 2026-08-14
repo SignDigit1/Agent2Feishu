@@ -192,6 +192,10 @@ function isDefiniteStartRejection(error: unknown): boolean {
   return typeof error.code === "string" && /invalid|reject|denied|unsupported|not.?found/i.test(error.code);
 }
 
+function isActiveWriterConflict(error: unknown): boolean {
+  return error instanceof Error && /already has an active writer/i.test(error.message);
+}
+
 function policyFor(accessMode: AccessMode, cwd: string): Pick<Parameters<InboundCodexFacade["startTurn"]>[0], "approvalPolicy" | "sandboxPolicy"> {
   return toTurnPolicy(accessMode, cwd);
 }
@@ -399,7 +403,16 @@ export class InboundRunner {
       if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
       if (observed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) return this.#queueClaim(intentKey, intent, mapping, message);
 
-      const resumed = await this.#codex.resumeThread({ threadId: mapping.threadId });
+      let resumed: Awaited<ReturnType<InboundCodexFacade["resumeThread"]>>;
+      try {
+        resumed = await this.#codex.resumeThread({ threadId: mapping.threadId });
+      } catch (error) {
+        // A separate Codex desktop connection may acquire the task between
+        // thread/read and thread/resume. Preserve the input for the next safe
+        // point instead of dropping it as a generic pre-start failure.
+        if (isActiveWriterConflict(error)) return this.#queueClaim(intentKey, intent, mapping, message);
+        throw error;
+      }
       if (resumed.thread.id !== mapping.threadId) throw new Error("App Server resumed a different thread");
       if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
       if (resumed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) return this.#queueClaim(intentKey, intent, mapping, message);

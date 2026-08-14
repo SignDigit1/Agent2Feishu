@@ -32,6 +32,7 @@ import { bridgeRuntimePaths, type BridgeRuntimePaths } from "./runtime-paths.js"
 import { startDailyDatabaseMaintenance } from "./diagnostics.js";
 import { CredentialManager, KeychainHelperClient, type CredentialStore } from "./credentials.js";
 import { FeishuUserAuth } from "./feishu-user-auth.js";
+import { FeishuHistoryPoller, createOfficialFeishuHistoryApi } from "./feishu-history-poller.js";
 import {
   readNotificationMode,
   shouldMentionOwner,
@@ -105,6 +106,7 @@ export interface ProductionBridgeOptions {
   probeCompatibility?(appServer: CodexAppServer): Promise<{ mode: "full" | "outbound-only" }>;
   warn?(message: string): void;
   createChannel?(input: ConstructorParameters<typeof FeishuChannelAdapter>[0]): Pick<FeishuChannelAdapter, "connect" | "close">;
+  createHistoryPoller?(input: ConstructorParameters<typeof FeishuHistoryPoller>[0]): Pick<FeishuHistoryPoller, "start" | "close">;
   startBridge?(options: StartBridgeOptions): Promise<RunningBridge>;
 }
 
@@ -174,6 +176,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   let appServer: CodexAppServer | undefined;
   let unsubscribe: (() => void) | undefined;
   let channel: Pick<FeishuChannelAdapter, "connect" | "close"> | undefined;
+  let historyPoller: Pick<FeishuHistoryPoller, "start" | "close"> | undefined;
   let running: RunningBridge | undefined;
   let acceptingNotifications = true;
   let approvalManager: ApprovalManager | undefined;
@@ -189,6 +192,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       };
       // Keep App Server/Store teardown deterministic even if the official
       // WebSocket close reports an error after it has stopped acceptance.
+      await collect(() => historyPoller?.close());
       await collect(() => channel?.close());
       acceptingNotifications = false;
       await collect(() => unsubscribe?.());
@@ -279,6 +283,19 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       approvalConnectionId,
       recoverApprovalConnectionId: options.recoverApprovalConnectionId,
     });
+    const handleInboundMessage = async (message: Parameters<InboundRunner["onMessage"]>[0]): Promise<void> => {
+      // The exact mobile control must not create a Codex turn. WebSocket and
+      // history fallback deliberately share this single admission target.
+      const mapping = store.findActiveThreadByChatId(message.chatId);
+      if (mapping !== null && store.findProjectPolicy(mapping.projectKey) === null) {
+        store.saveProjectPolicy({ projectKey: mapping.projectKey, accessMode: "workspace-write" });
+      }
+      if (message.text.trim() === "权限") {
+        if (mapping !== null) await approvalManager!.sendProjectModeCard({ operatorOpenId: message.senderOpenId, chatId: message.chatId, threadId: mapping.threadId });
+        return;
+      }
+      await inboundRunner.onMessage(message);
+    };
     unsubscribe = appServer.onNotification((notification) => {
       if (!acceptingNotifications) return;
       const handling = Promise.resolve().then(async () => {
@@ -303,16 +320,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       botOpenId: options.botOpenId,
       mappingLookup: store,
       handlers: {
-        message: async (message) => {
-          // Task 6 has already established owner/mention/chat admission. The
-          // exact mobile control must not create a Codex turn.
-          if (message.text.trim() === "权限") {
-            const mapping = store.findActiveThreadByChatId(message.chatId);
-            if (mapping !== null) await approvalManager!.sendProjectModeCard({ operatorOpenId: message.senderOpenId, chatId: message.chatId, threadId: mapping.threadId });
-            return;
-          }
-          await inboundRunner.onMessage(message);
-        },
+        message: handleInboundMessage,
         cardAction: async (action) => {
           const value = action.action as { action?: unknown; turnId?: unknown; threadId?: unknown };
           // Stop and approval cards have disjoint verbs. Never reinterpret an
@@ -333,7 +341,18 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
         botLeave: async (event) => { await groups.freezeChatMapping(event.chatId); },
       },
     });
+    const historyApi = createOfficialFeishuHistoryApi(client);
+    historyPoller = (options.createHistoryPoller ?? ((input) => new FeishuHistoryPoller(input)))({
+      ownerOpenId: options.ownerOpenId,
+      botOpenId: options.botOpenId,
+      mappingLookup: store,
+      listActiveChatIds: () => store.listActiveChatIds(),
+      listMessages: (input) => historyApi.listMessages(input),
+      onMessage: handleInboundMessage,
+      warn: options.warn,
+    });
     await channel.connect();
+    await historyPoller.start();
     return {
       ...running,
       inboundRunner,

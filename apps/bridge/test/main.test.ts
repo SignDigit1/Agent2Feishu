@@ -22,6 +22,102 @@ function aggregateLeaves(error: unknown): unknown[] {
 }
 
 describe("startProductionBridge", () => {
+  it("starts the history fallback after WebSocket connect and closes it first", async () => {
+    // Break caught: the poller is never wired in production, or it can admit
+    // a message after channel/dependency shutdown has already begun.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-history-wiring-"));
+    directories.push(root);
+    const order: string[] = [];
+    const bridge = await startProductionBridge({
+      installationNonce: "0123456789abcdef0123456789abcdef",
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      credentials: { appId: "app-id", appSecret: "app-secret" },
+      paths: { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: root },
+      startAppServer: async () => ({ stop: vi.fn(), onNotification: vi.fn(() => vi.fn()) }) as never,
+      probeCompatibility: async () => ({ mode: "outbound-only" }),
+      createClient: (() => ({
+        im: { v1: { message: {}, messageResource: {} } },
+        cardkit: { v1: { card: {}, cardElement: {} } },
+      })) as never,
+      createChannel: (() => ({
+        connect: async () => { order.push("channel-connect"); },
+        close: async () => { order.push("channel-close"); },
+      })) as never,
+      createHistoryPoller: (() => ({
+        start: async () => { order.push("poller-start"); },
+        close: async () => { order.push("poller-close"); },
+      })) as never,
+      startBridge: vi.fn(async (input) => ({
+        orchestrator: { onNotification: vi.fn(async () => undefined) },
+        close: async () => { await input.onClose?.(); },
+      }) as never),
+    });
+
+    expect(order).toEqual(["channel-connect", "poller-start"]);
+    await bridge.close();
+    expect(order).toEqual(["channel-connect", "poller-start", "poller-close", "channel-close"]);
+  });
+
+  it("applies the documented workspace-write default before a polled mobile message", async () => {
+    // Break caught: existing/new mapped projects have no policy row, so every
+    // correctly admitted mobile message is silently rejected as missing_policy.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-history-default-policy-"));
+    directories.push(root);
+    const databasePath = path.join(root, "sync.sqlite");
+    const seed = SyncStore.open(databasePath);
+    seed.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    expect(seed.findProjectPolicy("/repo")).toBeNull();
+    seed.close();
+    let deliver: ((message: {
+      eventId: string;
+      messageId: string;
+      chatId: string;
+      senderOpenId: string;
+      text: string;
+      mentionedBot: boolean;
+      createdAt: number;
+      attachments: [];
+    }) => Promise<void> | void) | undefined;
+    const bridge = await startProductionBridge({
+      installationNonce: "0123456789abcdef0123456789abcdef",
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      credentials: { appId: "app-id", appSecret: "app-secret" },
+      paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
+      startAppServer: async () => ({ stop: vi.fn(), onNotification: vi.fn(() => vi.fn()) }) as never,
+      probeCompatibility: async () => ({ mode: "outbound-only" }),
+      createClient: (() => ({
+        im: { v1: { message: {}, messageResource: {} } },
+        cardkit: { v1: { card: {}, cardElement: {} } },
+      })) as never,
+      createChannel: (() => ({ connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) })) as never,
+      createHistoryPoller: ((input) => {
+        deliver = input.onMessage;
+        return { start: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
+      }) as never,
+      startBridge: vi.fn(async (input) => ({
+        orchestrator: { onNotification: vi.fn(async () => undefined) },
+        close: async () => { await input.onClose?.(); },
+      }) as never),
+    });
+
+    await deliver!({
+      eventId: "poll:om-1",
+      messageId: "om-1",
+      chatId: "oc-1",
+      senderOpenId: "ou-owner",
+      text: "测试",
+      mentionedBot: true,
+      createdAt: 1,
+      attachments: [],
+    });
+    const peer = SyncStore.open(databasePath);
+    expect(peer.findProjectPolicy("/repo")).toMatchObject({ accessMode: "workspace-write" });
+    peer.close();
+    await bridge.close();
+  });
+
   it("wires the user mute operation into every mapped desktop send", async () => {
     // Break caught: production configures automatic mute only for newly
     // created groups, so historical mapped groups never receive it.
