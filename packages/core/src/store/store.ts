@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { createHash } from "node:crypto";
 
 import type { AccessMode } from "../contracts.js";
 import { createSafePointQueue, type PendingInput, type SafePointQueue } from "../queue.js";
@@ -109,6 +110,24 @@ export interface InboundQueueAttemptInput {
   payload: unknown;
   input: PendingInput;
   completedAt?: number;
+}
+
+export interface UiInputClaimInput {
+  threadId: string;
+  messageId: string;
+  ownerToken: string;
+  now: number;
+}
+
+export interface UiInputTurnBinding {
+  threadId: string;
+  messageId: string;
+  turnId: string;
+  intentKey: string;
+}
+
+function uiPromptFingerprint(prompt: string): string {
+  return createHash("sha256").update(JSON.stringify(["codex-feishu-ui-prompt-v1", prompt])).digest("hex");
 }
 
 export interface InboundTurnAttemptBindingInput {
@@ -1795,6 +1814,85 @@ export class SyncStore {
 
   enqueueInput(input: PendingInput): void {
     this.#queue.enqueue(input);
+  }
+
+  claimPendingInputForUi(input: UiInputClaimInput): PendingInput | null {
+    type Row = { thread_id: string; message_id: string; created_at: number; text: string; attachments_json: string };
+    const claim = this.#db.transaction((value: UiInputClaimInput): PendingInput | null => {
+      const row = this.#db.prepare<[string, string], Row>(`
+        SELECT thread_id, message_id, created_at, text, attachments_json
+        FROM pending_inputs
+        WHERE thread_id = ? AND message_id = ? AND state = 'pending'
+      `).get(value.threadId, value.messageId);
+      if (row === undefined) return null;
+      const attachments = JSON.parse(row.attachments_json) as PendingInput["attachments"];
+      if (attachments.length !== 0) return null;
+      const updated = this.#db.prepare<[number, string, string]>(`
+        UPDATE pending_inputs SET state = 'claimed', claimed_at = ?
+        WHERE thread_id = ? AND message_id = ? AND state = 'pending'
+      `).run(value.now, value.threadId, value.messageId);
+      if (updated.changes !== 1) return null;
+      this.#db.prepare<[string, string, string, string, number]>(`
+        INSERT INTO ui_input_deliveries(message_id, thread_id, prompt_fingerprint, state, owner_token, created_at)
+        VALUES (?, ?, ?, 'ui_issuing', ?, ?)
+      `).run(value.messageId, value.threadId, uiPromptFingerprint(row.text), value.ownerToken, value.now);
+      return { threadId: row.thread_id, messageId: row.message_id, createdAt: row.created_at, text: row.text, attachments };
+    });
+    return claim.immediate(input);
+  }
+
+  resetPendingInputFromUi(messageId: string, ownerToken: string): boolean {
+    const reset = this.#db.transaction(() => {
+      const deleted = this.#db.prepare<[string, string]>(`
+        DELETE FROM ui_input_deliveries
+        WHERE message_id = ? AND owner_token = ? AND state = 'ui_issuing'
+      `).run(messageId, ownerToken);
+      if (deleted.changes !== 1) return false;
+      this.#db.prepare<[string]>(`
+        UPDATE pending_inputs SET state = 'pending', claimed_at = NULL
+        WHERE message_id = ? AND state = 'claimed'
+      `).run(messageId);
+      return true;
+    });
+    return reset.immediate();
+  }
+
+  markPendingInputUiIssued(messageId: string, ownerToken: string, issuedAt = Date.now()): boolean {
+    return this.#db.prepare<[number, string, string]>(`
+      UPDATE ui_input_deliveries SET state = 'ui_issued', issued_at = ?
+      WHERE message_id = ? AND owner_token = ? AND state = 'ui_issuing'
+    `).run(issuedAt, messageId, ownerToken).changes === 1;
+  }
+
+  markPendingInputUiNeedsConfirmation(messageId: string, ownerToken: string): boolean {
+    return this.#db.prepare<[string, string]>(`
+      UPDATE ui_input_deliveries SET state = 'needs_confirmation'
+      WHERE message_id = ? AND owner_token = ? AND state IN ('ui_issuing', 'ui_issued')
+    `).run(messageId, ownerToken).changes === 1;
+  }
+
+  bindUiInputTurn(input: { threadId: string; turnId: string; prompt: string; now?: number }): UiInputTurnBinding | null {
+    type Row = { message_id: string };
+    const bind = this.#db.transaction((): UiInputTurnBinding | null => {
+      const row = this.#db.prepare<[string, string], Row>(`
+        SELECT message_id FROM ui_input_deliveries
+        WHERE thread_id = ? AND prompt_fingerprint = ? AND state = 'ui_issued'
+        ORDER BY created_at ASC, message_id COLLATE BINARY ASC LIMIT 1
+      `).get(input.threadId, uiPromptFingerprint(input.prompt));
+      if (row === undefined) return null;
+      const intentKey = `feishu-turn:${row.message_id}`;
+      const originPayload = { intentKey, threadId: input.threadId, messageId: row.message_id };
+      this.#db.prepare<[string, string, number, number]>(`
+        INSERT OR IGNORE INTO outbound_intents(idempotency_key, kind, payload_json, state, result_json, created_at, completed_at)
+        VALUES (?, 'feishu-origin', ?, 'completed', '{}', ?, ?)
+      `).run(`feishu-origin:${input.turnId}`, JSON.stringify(originPayload), input.now ?? Date.now(), input.now ?? Date.now());
+      const updated = this.#db.prepare<[string, number, string]>(`
+        UPDATE ui_input_deliveries SET state = 'completed', turn_id = ?, completed_at = ?
+        WHERE message_id = ? AND state = 'ui_issued'
+      `).run(input.turnId, input.now ?? Date.now(), row.message_id);
+      return updated.changes === 1 ? { threadId: input.threadId, messageId: row.message_id, turnId: input.turnId, intentKey } : null;
+    });
+    return bind.immediate();
   }
 
   claimNextInput(threadId: string): PendingInput | null {

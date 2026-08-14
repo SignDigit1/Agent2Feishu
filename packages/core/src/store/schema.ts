@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -294,6 +294,23 @@ const SCHEMA_V15 = `
   WHERE card_id IS NOT NULL AND last_version < 1000000000;
 `;
 
+const SCHEMA_V16 = `
+  CREATE TABLE ui_input_deliveries (
+    message_id TEXT PRIMARY KEY REFERENCES pending_inputs(message_id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    prompt_fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('ui_issuing', 'ui_issued', 'needs_confirmation', 'completed')),
+    owner_token TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    issued_at INTEGER,
+    completed_at INTEGER,
+    turn_id TEXT UNIQUE
+  );
+
+  CREATE INDEX ui_input_deliveries_match
+  ON ui_input_deliveries(thread_id, prompt_fingerprint, state, created_at);
+`;
+
 function hasTable(db: Database.Database, name: string): boolean {
   return (
     db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
@@ -456,6 +473,12 @@ export function migrateSchema(db: Database.Database): void {
     db.transaction(() => {
       if (hasTable(db, "reply_cards")) db.exec(SCHEMA_V15);
       db.pragma("user_version = 15");
+    })();
+  }
+  if (version < 16) {
+    db.transaction(() => {
+      if (hasTable(db, "pending_inputs") && !hasTable(db, "ui_input_deliveries")) db.exec(SCHEMA_V16);
+      db.pragma("user_version = 16");
     })();
   }
 }

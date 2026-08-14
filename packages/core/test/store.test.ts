@@ -146,7 +146,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const db = new Database(path, { readonly: true });
-    expect(schemaVersion(db)).toBe(15);
+    expect(schemaVersion(db)).toBe(16);
     expect(tableColumns(db, "approval_rule_commits")).toEqual(expect.arrayContaining([
       "request_ref",
       "approval_generation_ref",
@@ -218,7 +218,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(15);
+    expect(raw.pragma("user_version", { simple: true })).toBe(16);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -1204,5 +1204,27 @@ describe("SyncStore", () => {
     store.markChatMappingState("oc-inactive", "inactive");
 
     expect(store.listActiveChatIds()).toEqual(["oc-active"]);
+  });
+
+  it("atomically claims, resets, and binds an exact UI input turn", () => {
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-ui-input-"));
+    temporaryDirectories.push(directory);
+    const databasePath = join(directory, "sync.sqlite");
+    const first = openStore(databasePath);
+    const second = openStore(databasePath);
+    first.bindThreadChat({ threadId: "thr-ui", chatId: "oc-ui", projectKey: "p-ui", cwd: "/repo" });
+    first.enqueueInput({ threadId: "thr-ui", messageId: "om-ui", createdAt: 1, text: "from Feishu", attachments: [] });
+
+    expect(first.claimPendingInputForUi({ threadId: "thr-ui", messageId: "om-ui", ownerToken: "owner-a", now: 2 })?.text).toBe("from Feishu");
+    expect(second.claimPendingInputForUi({ threadId: "thr-ui", messageId: "om-ui", ownerToken: "owner-b", now: 3 })).toBeNull();
+    expect(first.resetPendingInputFromUi("om-ui", "owner-a")).toBe(true);
+    expect(first.claimNextInput("thr-ui")?.messageId).toBe("om-ui");
+
+    first.enqueueInput({ threadId: "thr-ui", messageId: "om-ui-2", createdAt: 4, text: "exact prompt", attachments: [] });
+    expect(first.claimPendingInputForUi({ threadId: "thr-ui", messageId: "om-ui-2", ownerToken: "owner-a", now: 5 })).not.toBeNull();
+    expect(first.markPendingInputUiIssued("om-ui-2", "owner-a", 6)).toBe(true);
+    expect(first.bindUiInputTurn({ threadId: "thr-ui", turnId: "turn-wrong", prompt: "other prompt", now: 7 })).toBeNull();
+    expect(first.bindUiInputTurn({ threadId: "thr-ui", turnId: "turn-ui", prompt: "exact prompt", now: 8 })).toMatchObject({ messageId: "om-ui-2" });
+    expect(first.findOutboundIntent("feishu-origin:turn-ui")).toMatchObject({ kind: "feishu-origin", state: "completed" });
   });
 });
