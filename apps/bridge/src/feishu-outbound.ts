@@ -15,6 +15,7 @@ export interface DesktopNotificationPolicy {
   ownerOpenId: string;
   shouldMentionOwner(): Promise<boolean>;
   ensureChatMuted?(chatId: string): Promise<void>;
+  sendDesktopRequestAsUser?(input: { chatId: string; text: string; uuid: string }): Promise<{ messageId: string }>;
   onMuteError?(): void;
 }
 
@@ -83,12 +84,20 @@ export function createOfficialDesktopOutboundSender(
   return {
     async sendDesktopRequest(input) {
       await ensureChatMuted(notificationPolicy, input.chatId);
+      const requestUuid = uuid(input.idempotencyKey);
+      if (notificationPolicy?.sendDesktopRequestAsUser !== undefined) {
+        return notificationPolicy.sendDesktopRequestAsUser({
+          chatId: input.chatId,
+          text: input.text,
+          uuid: requestUuid,
+        });
+      }
       const response = await client.im.v1.message.create({
         data: {
           receive_id: input.chatId,
           msg_type: "text",
           content: JSON.stringify({ text: input.text }),
-          uuid: uuid(input.idempotencyKey),
+          uuid: requestUuid,
         },
         params: { receive_id_type: "chat_id" },
       });

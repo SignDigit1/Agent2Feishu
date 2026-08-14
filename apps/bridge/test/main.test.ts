@@ -28,6 +28,7 @@ describe("startProductionBridge", () => {
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-send-mute-"));
     directories.push(root);
     const muteChat = vi.fn(async () => undefined);
+    const sendTextMessage = vi.fn(async () => ({ messageId: "om-user" }));
     const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-1" } }));
     let sender: {
       sendDesktopRequest(input: { chatId: string; turnId: string; text: string; idempotencyKey: string }): Promise<{ messageId: string }>;
@@ -37,7 +38,7 @@ describe("startProductionBridge", () => {
       ownerOpenId: "ou-owner",
       botOpenId: "ou-bot",
       credentials: { appId: "app-id", appSecret: "app-secret" },
-      userAuth: { muteChat },
+      userAuth: { muteChat, sendTextMessage },
       paths: { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: root },
       startAppServer: async () => ({ stop: vi.fn(), onNotification: vi.fn(() => vi.fn()) }) as never,
       probeCompatibility: async () => ({ mode: "outbound-only" }),
@@ -56,7 +57,12 @@ describe("startProductionBridge", () => {
 
     expect(muteChat).toHaveBeenCalledOnce();
     expect(muteChat).toHaveBeenCalledWith("oc-existing");
-    expect(messageCreate).toHaveBeenCalledOnce();
+    expect(sendTextMessage).toHaveBeenCalledWith(
+      "oc-existing",
+      "继续",
+      expect.stringMatching(/^[a-f0-9]{50}$/u),
+    );
+    expect(messageCreate).not.toHaveBeenCalled();
     await bridge.close();
   });
 

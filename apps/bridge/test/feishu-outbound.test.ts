@@ -9,9 +9,10 @@ describe("official desktop outbound sender", () => {
     // message without first applying the owner's mute setting.
     const order: string[] = [];
     const ensureChatMuted = vi.fn(async (chatId: string) => { order.push(`mute:${chatId}`); });
-    const create = vi.fn(async () => {
+    const create = vi.fn(async () => ({ code: 0, data: { message_id: "om-bot" } }));
+    const sendDesktopRequestAsUser = vi.fn(async () => {
       order.push("message");
-      return { code: 0, data: { message_id: "om-1" } };
+      return { messageId: "om-user" };
     });
     const sender = createOfficialDesktopOutboundSender({
       im: { v1: { message: { create } } },
@@ -20,16 +21,23 @@ describe("official desktop outbound sender", () => {
       ownerOpenId: "ou-owner",
       shouldMentionOwner: async () => false,
       ensureChatMuted,
+      sendDesktopRequestAsUser,
     });
 
-    await sender.sendDesktopRequest({
+    await expect(sender.sendDesktopRequest({
       chatId: "oc-existing",
       turnId: "turn-1",
       text: "继续",
       idempotencyKey: "desktop-request:thr-1:turn-1",
-    });
+    })).resolves.toEqual({ messageId: "om-user" });
 
     expect(order).toEqual(["mute:oc-existing", "message"]);
+    expect(sendDesktopRequestAsUser).toHaveBeenCalledWith({
+      chatId: "oc-existing",
+      text: "继续",
+      uuid: expect.stringMatching(/^[a-f0-9]{50}$/u),
+    });
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("keeps delivering when ensuring mute fails", async () => {

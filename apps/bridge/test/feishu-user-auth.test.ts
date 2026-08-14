@@ -21,7 +21,7 @@ function tokenResponse(overrides: Record<string, unknown> = {}): Record<string, 
     refresh_token: "ur-refresh-new",
     expires_in: 7_200,
     refresh_token_expires_in: 2_592_000,
-    scope: "im:chat.user_setting:write offline_access",
+    scope: "im:chat.user_setting:write im:message im:message.send_as_user offline_access",
     ...overrides,
   };
 }
@@ -41,6 +41,8 @@ describe("Feishu user authorization", () => {
     expect(url.searchParams.get("prompt")).toBe("consent");
     expect(url.searchParams.get("scope")?.split(" ").sort()).toEqual([
       "im:chat.user_setting:write",
+      "im:message",
+      "im:message.send_as_user",
       "offline_access",
     ]);
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
@@ -122,6 +124,40 @@ describe("Feishu user authorization", () => {
           "content-type": "application/json; charset=utf-8",
         },
         body: { chat_settings: [{ chat_id: "oc-task", is_muted: true }] },
+      },
+    );
+  });
+
+  it("sends a desktop message as the authorized Feishu user", async () => {
+    // Break caught: desktop input still uses the bot token, so the mirrored
+    // message appears to come from Codex instead of the owner.
+    const store = new MemoryCredentials();
+    await store.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      accessToken: "u-access-live",
+      refreshToken: "ur-refresh-live",
+      accessExpiresAt: 9_999_999,
+      refreshExpiresAt: 99_999_999,
+      scopes: ["im:chat.user_setting:write", "im:message", "im:message.send_as_user", "offline_access"],
+    })));
+    const requestJson = vi.fn(async () => ({ code: 0, data: { message_id: "om-user" } }));
+    const auth = new FeishuUserAuth({ store, appId: "cli-app", appSecret: "app-secret", now: () => 1_000, requestJson });
+
+    await expect(auth.sendTextMessage("oc-task", "继续", "a".repeat(50))).resolves.toEqual({ messageId: "om-user" });
+
+    expect(requestJson).toHaveBeenCalledWith(
+      "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+      {
+        headers: {
+          authorization: "Bearer u-access-live",
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: {
+          receive_id: "oc-task",
+          msg_type: "text",
+          content: JSON.stringify({ text: "继续" }),
+          uuid: "a".repeat(50),
+        },
       },
     );
   });

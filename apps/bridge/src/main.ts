@@ -95,7 +95,7 @@ export interface ProductionBridgeOptions {
   credentials: { appId: string; appSecret: string };
   notificationMode?: NotificationMode;
   readLockState?(): Promise<boolean>;
-  userAuth?: Pick<FeishuUserAuth, "muteChat">;
+  userAuth?: Pick<FeishuUserAuth, "muteChat" | "sendTextMessage">;
   paths?: BridgeRuntimePaths;
   createClient?(credentials: { appId: string; appSecret: string }): Pick<Client, "im" | "cardkit">;
   startAppServer?(): Promise<CodexAppServer>;
@@ -249,6 +249,8 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       ownerOpenId: options.ownerOpenId,
       shouldMentionOwner: () => shouldMentionOwner(options.notificationMode ?? "smart", options.readLockState),
       ensureChatMuted: options.userAuth === undefined ? undefined : (chatId) => options.userAuth!.muteChat(chatId),
+      sendDesktopRequestAsUser: options.userAuth === undefined ? undefined : (input) =>
+        options.userAuth!.sendTextMessage(input.chatId, input.text, input.uuid),
       onMuteError: () => options.warn?.("Unable to mute the Feishu task chat; message delivery continues"),
     });
     const sendApprovalCard = createOfficialApprovalCardSender(client);

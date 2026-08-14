@@ -20,7 +20,7 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         add("暂停同步", action: #selector(pause))
         add("恢复同步", action: #selector(resume))
         addNotificationMenu()
-        add("授权新群自动免打扰…", action: #selector(authorizeUser))
+        add("重新授权飞书用户身份…", action: #selector(authorizeUser))
         add("项目设置", action: #selector(projectSettings))
         add("权限设置", action: #selector(permissionSettings))
         add("更换机器人", action: #selector(replaceBot))

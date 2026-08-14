@@ -2,8 +2,12 @@ import { KEYCHAIN_SERVICES, type CredentialStore } from "./credentials.js";
 
 const TOKEN_URL = "https://open.feishu.cn/open-apis/authen/v2/oauth/token";
 const MUTE_URL = "https://open.feishu.cn/open-apis/im/v1/chat_user_setting/batch_update";
+const SEND_MESSAGE_URL = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id";
 const AUTHORIZE_URL = "https://accounts.feishu.cn/open-apis/authen/v1/authorize";
 const USER_SETTING_SCOPE = "im:chat.user_setting:write";
+const MESSAGE_SCOPE = "im:message";
+const SEND_AS_USER_SCOPE = "im:message.send_as_user";
+const REQUIRED_SCOPES = [USER_SETTING_SCOPE, MESSAGE_SCOPE, SEND_AS_USER_SCOPE] as const;
 const REFRESH_SKEW_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -50,7 +54,7 @@ export function createFeishuAuthorizationUrl(input: {
   url.searchParams.set("client_id", input.appId);
   url.searchParams.set("redirect_uri", input.redirectUri);
   url.searchParams.set("response_type", "code");
-  url.searchParams.set("scope", `${USER_SETTING_SCOPE} offline_access`);
+  url.searchParams.set("scope", `${REQUIRED_SCOPES.join(" ")} offline_access`);
   url.searchParams.set("prompt", "consent");
   url.searchParams.set("state", input.state);
   url.searchParams.set("code_challenge", input.codeChallenge);
@@ -150,12 +154,19 @@ export class FeishuUserAuth {
   }
 
   async getAccessToken(): Promise<string> {
+    return this.#accessTokenFor([USER_SETTING_SCOPE]);
+  }
+
+  async #accessTokenFor(requiredScopes: readonly string[]): Promise<string> {
     const bundle = parseBundle(await this.#store.get(KEYCHAIN_SERVICES.userOAuth));
-    if (bundle === null || !bundle.scopes.includes(USER_SETTING_SCOPE)) throw new UserAuthorizationRequiredError();
+    if (bundle === null || requiredScopes.some((scope) => !bundle.scopes.includes(scope))) throw new UserAuthorizationRequiredError();
     if (bundle.accessExpiresAt > this.#now() + REFRESH_SKEW_MS) return bundle.accessToken;
     if (bundle.refreshExpiresAt <= this.#now()) throw new UserAuthorizationRequiredError();
     this.#refreshing ??= this.#refresh(bundle).finally(() => { this.#refreshing = undefined; });
-    return this.#refreshing;
+    const accessToken = await this.#refreshing;
+    const refreshed = parseBundle(await this.#store.get(KEYCHAIN_SERVICES.userOAuth));
+    if (refreshed === null || requiredScopes.some((scope) => !refreshed.scopes.includes(scope))) throw new UserAuthorizationRequiredError();
+    return accessToken;
   }
 
   async muteChat(chatId: string): Promise<void> {
@@ -176,6 +187,28 @@ export class FeishuUserAuth {
     if (!isRecord(response) || response.code !== 0 || invalidIds.length > 0) {
       throw new Error("Unable to mute Feishu task chat");
     }
+  }
+
+  async sendTextMessage(chatId: string, text: string, uuid: string): Promise<{ messageId: string }> {
+    if (!/^oc_[A-Za-z0-9_-]+$/u.test(chatId) && !/^oc-[A-Za-z0-9_-]+$/u.test(chatId)) {
+      throw new Error("Invalid Feishu chat ID");
+    }
+    const accessToken = await this.#accessTokenFor([MESSAGE_SCOPE, SEND_AS_USER_SCOPE]);
+    const response = await this.#requestJson(SEND_MESSAGE_URL, {
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json; charset=utf-8",
+      },
+      body: {
+        receive_id: chatId,
+        msg_type: "text",
+        content: JSON.stringify({ text }),
+        uuid,
+      },
+    });
+    const messageId = isRecord(response) && isRecord(response.data) ? response.data.message_id : undefined;
+    if (isRecord(response) && response.code === 0 && nonEmptyString(messageId)) return { messageId };
+    throw new Error("Unable to send Feishu message as the authorized user");
   }
 
   async #refresh(bundle: UserOAuthBundle): Promise<string> {
@@ -202,7 +235,7 @@ export class FeishuUserAuth {
       !nonEmptyString(response.scope)
     ) throw new Error("Unable to authorize Feishu notification settings");
     const scopes = response.scope.split(/\s+/u).filter(Boolean);
-    if (!scopes.includes(USER_SETTING_SCOPE)) throw new Error("Feishu notification-settings permission was not granted");
+    if (REQUIRED_SCOPES.some((scope) => !scopes.includes(scope))) throw new Error("Required Feishu user permissions were not granted");
     const now = this.#now();
     const bundle: UserOAuthBundle = {
       schemaVersion: 1,
