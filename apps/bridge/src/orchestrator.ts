@@ -61,7 +61,7 @@ export interface DesktopOutboundSender {
   createReplyStream(input: {
     chatId: string;
     turnId: string;
-    sourceMessageId: string;
+    sourceMessageId: string | null;
     idempotencyKey: string;
   }): Promise<DesktopReplyStream>;
   updateStage?(input: { chatId: string; turnId: string; label: string }): Promise<void>;
@@ -475,7 +475,7 @@ export class DesktopOutboundOrchestrator {
       throw new RetryableDesktopOutboundError(message);
     }
 
-    const sourceMessageId = (await this.#sendDeferredRequest(event, chatId)) ?? (await this.#sendSyntheticRequest(event, chatId));
+    const sourceMessageId = await this.#sendDeferredRequest(event, chatId);
     const key = replyIntentKey(event);
     await this.#runOutbound(key, "desktop-reply", { chatId, sourceMessageId }, async () => {
       const stream = await this.#sender.createReplyStream({
@@ -488,17 +488,6 @@ export class DesktopOutboundOrchestrator {
       await stream.finish();
       return {};
     });
-  }
-
-  async #sendSyntheticRequest(event: HookEnvelope, chatId: string): Promise<string> {
-    if (!hasStableSourceIdentity(event)) {
-      throw new RetryableDesktopOutboundError("Desktop Stop has no stable identity for a synthetic source message");
-    }
-    const synthetic = { ...event, prompt: "Codex 已完成本轮任务。" };
-    await this.#recordPrompt(synthetic);
-    const messageId = await this.#sendDeferredRequest(synthetic, chatId);
-    if (messageId === null) throw new Error("Cannot create a source message for a desktop reply");
-    return messageId;
   }
 
   #runOutbound<T extends object>(key: string, kind: string, payload: unknown, operation: () => Promise<T>): Promise<T> {

@@ -60,6 +60,7 @@ function threadReader(): DesktopThreadReader {
 class FakeFeishu implements DesktopOutboundSender {
   readonly createChat = vi.fn(async () => ({ chatId: "oc-1" }));
   readonly requests: Array<{ chatId: string; turnId: string; text: string }> = [];
+  readonly replyTargets: Array<{ chatId: string; sourceMessageId: string | null }> = [];
   readonly stages: Array<{ chatId: string; turnId: string; label: string }> = [];
   #replyCount = 0;
 
@@ -68,8 +69,9 @@ class FakeFeishu implements DesktopOutboundSender {
     return { messageId: `om-${this.requests.length}` };
   }
 
-  async createReplyStream(input: { chatId: string; turnId: string; sourceMessageId: string }): Promise<DesktopReplyStream> {
+  async createReplyStream(input: { chatId: string; turnId: string; sourceMessageId: string | null }): Promise<DesktopReplyStream> {
     this.#replyCount += 1;
+    this.replyTargets.push({ chatId: input.chatId, sourceMessageId: input.sourceMessageId });
     return {
       append: vi.fn(async () => undefined),
       finish: vi.fn(async () => undefined),
@@ -421,7 +423,7 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(feishu.createChat).toHaveBeenCalledTimes(1);
   });
 
-  it("uses a neutral source message to deliver a valid reply when its prompt hook is missing", async () => {
+  it("sends a standalone reply card without a placeholder when its prompt hook is missing", async () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "bluetooth" });
     const feishu = new FakeFeishu();
@@ -435,7 +437,8 @@ describe("DesktopOutboundOrchestrator", () => {
 
     await orchestrator.onHook(stopHook("thr-1", "Valid assistant reply"));
     expect(feishu.createChat).not.toHaveBeenCalled();
-    expect(feishu.requests).toEqual([expect.objectContaining({ text: "Codex 已完成本轮任务。" })]);
+    expect(feishu.requests).toEqual([]);
+    expect(feishu.replyTargets).toEqual([{ chatId: "oc-1", sourceMessageId: null }]);
     expect(feishu.replyCount()).toBe(1);
   });
 

@@ -51,12 +51,23 @@ interface MessageReplyEnvelope {
   };
 }
 
+interface MessageCreateEnvelope {
+  data: {
+    receive_id: string;
+    msg_type: "interactive" | "post";
+    content: string;
+    uuid?: string;
+  };
+  params: { receive_id_type: "chat_id" };
+}
+
 export type ReplyTransportRequest =
   | { operation: "card.create"; envelope: CardCreateEnvelope }
   | { operation: "card.update"; envelope: CardUpdateEnvelope }
   | { operation: "cardElement.content"; envelope: CardContentEnvelope }
   | { operation: "card.settings"; envelope: CardSettingsEnvelope }
-  | { operation: "message.reply"; envelope: MessageReplyEnvelope };
+  | { operation: "message.reply"; envelope: MessageReplyEnvelope }
+  | { operation: "message.create"; envelope: MessageCreateEnvelope };
 
 export interface ReplyTransportResponse {
   cardId?: string;
@@ -97,7 +108,8 @@ export function createRetryingReplyTransport(transport: ReplyTransport, options:
         } catch (error) {
           lastError = error;
           const retrySafe = request.operation !== "card.create" &&
-            (request.operation !== "message.reply" || typeof request.envelope.data.uuid === "string");
+            (request.operation !== "message.reply" && request.operation !== "message.create" ||
+              typeof request.envelope.data.uuid === "string");
           if (attempt === maxAttempts || !retrySafe || !retryableTransportError(error)) throw error;
           const exponential = baseDelayMs * (2 ** (attempt - 1));
           const delay = Math.floor(exponential + exponential * 0.25 * Math.max(0, Math.min(1, jitter())));
@@ -145,7 +157,8 @@ export class FeishuReplyApiError extends Error {
 
 export interface ReplyStreamOptions {
   transport: ReplyTransport;
-  sourceMessageId: string;
+  sourceMessageId: string | null;
+  chatId?: string;
   footer?: ReplyCardFooter;
   initialState?: ReplyState;
   replyUuid?: string;
@@ -252,6 +265,18 @@ function interactiveReplyEnvelope(sourceMessageId: string, cardId: string, reply
   };
 }
 
+function interactiveCreateEnvelope(chatId: string, cardId: string, replyUuid?: string): MessageCreateEnvelope {
+  return {
+    data: {
+      receive_id: chatId,
+      msg_type: "interactive",
+      content: JSON.stringify({ type: "card", data: { card_id: cardId } }),
+      ...(replyUuid === undefined ? {} : { uuid: replyUuid }),
+    },
+    params: { receive_id_type: "chat_id" },
+  };
+}
+
 function postReplyEnvelope(sourceMessageId: string, title: string, markdown: string, replyUuid?: string): MessageReplyEnvelope {
   return {
     path: { message_id: sourceMessageId },
@@ -263,6 +288,20 @@ function postReplyEnvelope(sourceMessageId: string, title: string, markdown: str
       reply_in_thread: false,
       ...(replyUuid === undefined ? {} : { uuid: replyUuid }),
     },
+  };
+}
+
+function postCreateEnvelope(chatId: string, title: string, markdown: string, replyUuid?: string): MessageCreateEnvelope {
+  return {
+    data: {
+      receive_id: chatId,
+      msg_type: "post",
+      content: JSON.stringify({
+        zh_cn: { title, content: [[{ tag: "md", text: markdown }]] },
+      }),
+      ...(replyUuid === undefined ? {} : { uuid: replyUuid }),
+    },
+    params: { receive_id_type: "chat_id" },
   };
 }
 
@@ -359,6 +398,14 @@ export function createOfficialReplyTransport(client: Pick<Client, "cardkit" | "i
           }
           return { messageId };
         }
+        case "message.create": {
+          const response = successfulResponse(request.operation, await client.im.v1.message.create(request.envelope));
+          const messageId = isRecord(response.data) ? response.data.message_id : undefined;
+          if (typeof messageId !== "string" || messageId.length === 0) {
+            throw new Error("message.create returned no message_id");
+          }
+          return { messageId };
+        }
       }
     },
   };
@@ -366,7 +413,8 @@ export function createOfficialReplyTransport(client: Pick<Client, "cardkit" | "i
 
 export class ReplyStream {
   readonly #transport: ReplyTransport;
-  readonly #sourceMessageId: string;
+  readonly #sourceMessageId: string | null;
+  readonly #chatId: string | null;
   readonly #replyUuid: string | undefined;
   readonly #reservedCards: Map<number, string>;
   readonly #onCardReserved: ReplyStreamOptions["onCardReserved"];
@@ -389,7 +437,14 @@ export class ReplyStream {
 
   constructor(options: ReplyStreamOptions) {
     this.#transport = options.transport;
+    if (options.sourceMessageId !== null && options.sourceMessageId.trim().length === 0) {
+      throw new Error("sourceMessageId must be non-empty or null");
+    }
+    if (options.sourceMessageId === null && (options.chatId === undefined || options.chatId.trim().length === 0)) {
+      throw new Error("chatId is required for a standalone reply");
+    }
     this.#sourceMessageId = options.sourceMessageId;
+    this.#chatId = options.sourceMessageId === null ? options.chatId!.trim() : null;
     this.#replyUuid = options.replyUuid;
     this.#reservedCards = new Map(options.reservedCards?.map((card) => [card.chunkIndex, card.cardId]));
     this.#onCardReserved = options.onCardReserved;
@@ -625,11 +680,11 @@ export class ReplyStream {
       cardId = created.cardId;
       await this.#onCardReserved?.({ chunkIndex, cardId });
     }
-    const replied = await this.#send({
-      operation: "message.reply",
-      envelope: interactiveReplyEnvelope(this.#sourceMessageId, cardId, this.#replyUuidFor("visible-card", chunkIndex)),
-    });
-    if (replied.messageId === undefined || replied.messageId.length === 0) throw new Error("message.reply returned no message ID");
+    const replyUuid = this.#replyUuidFor("visible-card", chunkIndex);
+    const replied = await this.#send(this.#sourceMessageId === null
+      ? { operation: "message.create", envelope: interactiveCreateEnvelope(this.#chatId!, cardId, replyUuid) }
+      : { operation: "message.reply", envelope: interactiveReplyEnvelope(this.#sourceMessageId, cardId, replyUuid) });
+    if (replied.messageId === undefined || replied.messageId.length === 0) throw new Error("message delivery returned no message ID");
     this.#reservedCards.delete(chunkIndex);
     this.#cards.push({ cardId, messageId: replied.messageId });
     await this.#onCardVisible?.({ chunkIndex, cardId, messageId: replied.messageId });
@@ -640,14 +695,19 @@ export class ReplyStream {
     this.#fallbackPosted = true;
     const safeBody = redactForFeishu(this.#rawBody) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
     const chunks = splitToFit(safeBody, (chunk, index, total) => {
-      const envelope = postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, total), chunk, this.#replyUuidFor("fallback-post", index));
+      const title = titleForChunk(index, total);
+      const replyUuid = this.#replyUuidFor("fallback-post", index);
+      const envelope = this.#sourceMessageId === null
+        ? postCreateEnvelope(this.#chatId!, title, chunk, replyUuid)
+        : postReplyEnvelope(this.#sourceMessageId, title, chunk, replyUuid);
       return envelopeBytes(envelope) <= REPLY_TRANSPORT_BUDGET_BYTES;
     });
     for (let index = 0; index < chunks.length; index += 1) {
-      await this.#send({
-        operation: "message.reply",
-        envelope: postReplyEnvelope(this.#sourceMessageId, titleForChunk(index, chunks.length), chunks[index]!, this.#replyUuidFor("fallback-post", index)),
-      });
+      const title = titleForChunk(index, chunks.length);
+      const replyUuid = this.#replyUuidFor("fallback-post", index);
+      await this.#send(this.#sourceMessageId === null
+        ? { operation: "message.create", envelope: postCreateEnvelope(this.#chatId!, title, chunks[index]!, replyUuid) }
+        : { operation: "message.reply", envelope: postReplyEnvelope(this.#sourceMessageId, title, chunks[index]!, replyUuid) });
     }
   }
 

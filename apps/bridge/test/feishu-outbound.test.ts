@@ -4,6 +4,31 @@ import { SyncStore } from "@codex-feishu/core/store";
 import { createOfficialDesktopOutboundSender } from "../src/feishu-outbound.js";
 
 describe("official desktop outbound sender", () => {
+  it("posts a standalone interactive card when no source message exists", async () => {
+    const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-standalone" } }));
+    const reply = vi.fn(async () => ({ code: 0, data: { message_id: "om-reply" } }));
+    const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-1" } }));
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create: messageCreate, reply } } },
+      cardkit: { v1: { card: { create: cardCreate, update: vi.fn(async () => ({ code: 0, data: {} })), settings: vi.fn(async () => ({ code: 0, data: {} })) }, cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) } } },
+    } as never);
+
+    const stream = await sender.createReplyStream({ chatId: "oc-1", turnId: "turn-1", sourceMessageId: null, idempotencyKey: "reply-1" });
+    await stream.append("Standalone reply");
+    await stream.finish();
+
+    expect(reply).not.toHaveBeenCalled();
+    expect(messageCreate).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        receive_id: "oc-1",
+        msg_type: "interactive",
+        content: JSON.stringify({ type: "card", data: { card_id: "card-1" } }),
+        uuid: expect.stringMatching(/^[a-f0-9]{50}$/u),
+      }),
+      params: { receive_id_type: "chat_id" },
+    }));
+  });
+
   it("uses the same SDK UUID for concurrent/recovery sends of one durable request key", async () => {
     const create = vi.fn(async () => ({ code: 0, data: { message_id: "om-1" } }));
     const sender = createOfficialDesktopOutboundSender({

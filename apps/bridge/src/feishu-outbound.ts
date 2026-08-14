@@ -76,6 +76,7 @@ export function createOfficialDesktopOutboundSender(
     async createReplyStream(input) {
       const stream = new ReplyStream({
         transport,
+        chatId: input.chatId,
         sourceMessageId: input.sourceMessageId,
         replyUuid: uuid(input.idempotencyKey),
         existingCards: store?.findReplyCardDeliveries(input.turnId).map(({ cardId, messageId }) => ({ cardId, messageId })),

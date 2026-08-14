@@ -35,6 +35,7 @@ class FakeTransport implements ReplyTransport {
     if (this.onRequest !== undefined) return this.onRequest(request);
     if (request.operation === "card.create") return { cardId: `card-${this.#nextCard++}` };
     if (request.operation === "message.reply") return { messageId: `message-${this.#nextMessage++}` };
+    if (request.operation === "message.create") return { messageId: `message-${this.#nextMessage++}` };
     return {};
   }
 
@@ -91,6 +92,70 @@ afterEach(() => {
 });
 
 describe("ReplyStream", () => {
+  it("posts a standalone interactive card with a stable UUID when no source message exists", async () => {
+    const transport = new FakeTransport();
+    const stream = new ReplyStream({
+      transport,
+      sourceMessageId: null,
+      chatId: "oc-1",
+      replyUuid: "reply-key",
+    });
+
+    await stream.append("Standalone reply");
+    await stream.finish();
+
+    const created = transport.requests.filter(
+      (request) => request.operation === "message.create" && request.envelope.data.msg_type === "interactive",
+    );
+    expect(created).toHaveLength(1);
+    expect(created[0]).toEqual({
+      operation: "message.create",
+      envelope: {
+        data: {
+          receive_id: "oc-1",
+          msg_type: "interactive",
+          content: JSON.stringify({ type: "card", data: { card_id: "card-1" } }),
+          uuid: expect.stringMatching(/^[a-f0-9]{50}$/u),
+        },
+        params: { receive_id_type: "chat_id" },
+      },
+    });
+    expect(transport.requests.some((request) => request.operation === "message.reply")).toBe(false);
+  });
+
+  it("falls back to a standalone post with a stable UUID when CardKit is unavailable", async () => {
+    const transport = new FakeTransport();
+    transport.onRequest = (request) => {
+      if (request.operation === "card.create") throw new CardKitFallbackError("permission", "permission rejected");
+      if (request.operation === "message.create") return { messageId: "om-post" };
+      return {};
+    };
+    const stream = new ReplyStream({
+      transport,
+      sourceMessageId: null,
+      chatId: "oc-1",
+      replyUuid: "reply-key",
+    });
+
+    await stream.append("Standalone fallback");
+    await stream.finish();
+
+    const posts = transport.requests.filter(
+      (request) => request.operation === "message.create" && request.envelope.data.msg_type === "post",
+    );
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.envelope).toEqual({
+      data: {
+        receive_id: "oc-1",
+        msg_type: "post",
+        content: expect.stringContaining("Standalone fallback"),
+        uuid: expect.stringMatching(/^[a-f0-9]{50}$/u),
+      },
+      params: { receive_id_type: "chat_id" },
+    });
+    expect(transport.requests.some((request) => request.operation === "message.reply")).toBe(false);
+  });
+
   it("recovers a persisted visible card instead of creating an orphan after a local completion crash", async () => {
     const transport = new FakeTransport();
     const stream = new ReplyStream({
