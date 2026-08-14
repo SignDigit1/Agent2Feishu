@@ -19,7 +19,7 @@ const MAX_SEARCH_PAGES = 20;
 export interface ThreadGroupSummary {
   threadId: string;
   projectKey: string;
-  project: string;
+  project: string | null;
   thread: string;
   archived: boolean;
 }

@@ -1,4 +1,3 @@
-import { basename } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { HookEnvelope } from "@codex-feishu/core/contracts";
@@ -12,6 +11,7 @@ export interface DesktopThread {
   name: string | null;
   preview: string;
   source: "vscode" | string;
+  section?: { id: string; name: string } | null;
   updatedAt?: number;
   turns?: DesktopTurn[];
 }
@@ -176,7 +176,7 @@ function safeOutboundText(value: string): string {
 }
 
 function threadSummary(thread: DesktopThread, archived: boolean): ThreadGroupSummary {
-  const project = basename(thread.cwd) || "Codex";
+  const project = thread.section?.name.trim() || null;
   const title = thread.name?.trim() || thread.preview.trim() || "Codex 任务";
   return {
     threadId: thread.id,

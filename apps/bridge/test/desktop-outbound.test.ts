@@ -108,6 +108,37 @@ afterEach(() => {
 });
 
 describe("DesktopOutboundOrchestrator", () => {
+  it("does not invent a project name from cwd when the task has no Codex section", async () => {
+    const store = openStore();
+    const feishu = new FakeFeishu();
+    const summary = vi.fn(async (value) => {
+      const created = await feishu.createChat();
+      store.bindThreadChat({ threadId: value.threadId, chatId: created.chatId, projectKey: value.projectKey });
+      return created;
+    });
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: {
+        readThread: vi.fn(async () => ({
+          id: "thr-unsectioned",
+          cwd: "/Users/example/projects/neng",
+          name: "未分组任务",
+          preview: "未分组任务",
+          source: "vscode",
+          section: null,
+        })),
+        listThreads: vi.fn(async () => []),
+      },
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: summary, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    await orchestrator.onHook(stopHook("thr-unsectioned", "完成", "turn-unsectioned"));
+
+    expect(summary).toHaveBeenCalledWith(expect.objectContaining({ project: null, thread: "未分组任务" }));
+  });
+
   it("syncs a new reply from an existing task without backfilling its earlier reply", async () => {
     const store = openStore();
     const feishu = new FakeFeishu();

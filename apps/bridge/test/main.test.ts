@@ -36,6 +36,7 @@ describe("startProductionBridge", () => {
           name: "Existing task",
           preview: "Existing task",
           source: "vscode",
+          section: { id: "section-1", name: "harness" },
           updatedAt: 2_001,
           turns: [{
             id: "turn-new",
@@ -65,6 +66,7 @@ describe("startProductionBridge", () => {
 
     expect(appServer.readThread).toHaveBeenCalledWith("thr-existing", true);
     expect(observed).toEqual({ thread: expect.objectContaining({
+      section: { id: "section-1", name: "harness" },
       updatedAt: 2_001,
       turns: [{
         id: "turn-new",

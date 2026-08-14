@@ -12,4 +12,8 @@ describe("expectedChatName", () => {
     // Break caught: failing to distinguish archived group names from active group names.
     expect(expectedChatName({ project: "harness", thread: "修复蓝牙", archived: true })).toBe("[已归档] harness | 修复蓝牙");
   });
+
+  it("omits the project separator when Codex has no project section", () => {
+    expect(expectedChatName({ project: null, thread: "修复蓝牙", archived: false })).toBe("修复蓝牙");
+  });
 });

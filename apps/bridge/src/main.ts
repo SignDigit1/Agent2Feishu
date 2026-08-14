@@ -341,6 +341,7 @@ function desktopThread(thread: CodexThread): DesktopThread {
     name: thread.name,
     preview: thread.preview,
     source: thread.source === "vscode" ? "vscode" : "unknown",
+    section: thread.section === null ? null : { id: thread.section.id, name: thread.section.name },
     updatedAt: thread.updatedAt,
     turns: thread.turns.map((turn) => ({
       id: turn.id,
