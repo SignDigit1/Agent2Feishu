@@ -22,6 +22,44 @@ function aggregateLeaves(error: unknown): unknown[] {
 }
 
 describe("startProductionBridge", () => {
+  it("wires the user mute operation into every mapped desktop send", async () => {
+    // Break caught: production configures automatic mute only for newly
+    // created groups, so historical mapped groups never receive it.
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-send-mute-"));
+    directories.push(root);
+    const muteChat = vi.fn(async () => undefined);
+    const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-1" } }));
+    let sender: {
+      sendDesktopRequest(input: { chatId: string; turnId: string; text: string; idempotencyKey: string }): Promise<{ messageId: string }>;
+    } | undefined;
+    const bridge = await startProductionBridge({
+      installationNonce: "0123456789abcdef0123456789abcdef",
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      credentials: { appId: "app-id", appSecret: "app-secret" },
+      userAuth: { muteChat },
+      paths: { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: root },
+      startAppServer: async () => ({ stop: vi.fn(), onNotification: vi.fn(() => vi.fn()) }) as never,
+      probeCompatibility: async () => ({ mode: "outbound-only" }),
+      createClient: (() => ({
+        im: { v1: { message: { create: messageCreate } } },
+        cardkit: { v1: { card: {}, cardElement: {} } },
+      })) as never,
+      createChannel: (() => ({ connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) })) as never,
+      startBridge: vi.fn(async (input) => {
+        sender = input.sender;
+        return { orchestrator: { onNotification: vi.fn(async () => undefined) }, close: async () => { await input.onClose?.(); } } as never;
+      }),
+    });
+
+    await sender!.sendDesktopRequest({ chatId: "oc-existing", turnId: "turn-1", text: "继续", idempotencyKey: "request-1" });
+
+    expect(muteChat).toHaveBeenCalledOnce();
+    expect(muteChat).toHaveBeenCalledWith("oc-existing");
+    expect(messageCreate).toHaveBeenCalledOnce();
+    await bridge.close();
+  });
+
   it("provides completed assistant turns to the existing task observer", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-existing-task-reader-"));
     directories.push(root);

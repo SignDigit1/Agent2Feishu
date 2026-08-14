@@ -243,12 +243,13 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       store,
       api: createOfficialFeishuGroupApi(client),
       ownerOpenId: options.ownerOpenId,
-      muteChat: options.userAuth === undefined ? undefined : (chatId) => options.userAuth!.muteChat(chatId),
       warn: options.warn,
     });
     const sender = createOfficialDesktopOutboundSender(client, store, {
       ownerOpenId: options.ownerOpenId,
       shouldMentionOwner: () => shouldMentionOwner(options.notificationMode ?? "smart", options.readLockState),
+      ensureChatMuted: options.userAuth === undefined ? undefined : (chatId) => options.userAuth!.muteChat(chatId),
+      onMuteError: () => options.warn?.("Unable to mute the Feishu task chat; message delivery continues"),
     });
     const sendApprovalCard = createOfficialApprovalCardSender(client);
     // Acquire/start the process-singleton Hook IPC first. Inbound recovery

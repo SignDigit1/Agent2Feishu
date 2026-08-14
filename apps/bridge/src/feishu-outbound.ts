@@ -14,6 +14,20 @@ import type { DesktopOutboundSender } from "./orchestrator.js";
 export interface DesktopNotificationPolicy {
   ownerOpenId: string;
   shouldMentionOwner(): Promise<boolean>;
+  ensureChatMuted?(chatId: string): Promise<void>;
+  onMuteError?(): void;
+}
+
+async function ensureChatMuted(policy: DesktopNotificationPolicy | undefined, chatId: string): Promise<void> {
+  try {
+    await policy?.ensureChatMuted?.(chatId);
+  } catch {
+    try {
+      policy?.onMuteError?.();
+    } catch {
+      // Muting and diagnostics are best-effort; neither may block delivery.
+    }
+  }
 }
 
 function uuid(idempotencyKey: string): string {
@@ -64,10 +78,11 @@ export function createOfficialDesktopOutboundSender(
   store?: Pick<SyncStore, "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
   notificationPolicy?: DesktopNotificationPolicy,
 ): DesktopOutboundSender {
-  const transport = createRetryingReplyTransport(createOfficialReplyTransport(client));
+  const baseTransport = createOfficialReplyTransport(client);
   const streams = new Map<string, ReplyStream>();
   return {
     async sendDesktopRequest(input) {
+      await ensureChatMuted(notificationPolicy, input.chatId);
       const response = await client.im.v1.message.create({
         data: {
           receive_id: input.chatId,
@@ -80,6 +95,12 @@ export function createOfficialDesktopOutboundSender(
       return { messageId: messageId(response) };
     },
     async createReplyStream(input) {
+      const transport = createRetryingReplyTransport({
+        request: async (request) => {
+          await ensureChatMuted(notificationPolicy, input.chatId);
+          return baseTransport.request(request);
+        },
+      });
       const stream = new ReplyStream({
         transport,
         chatId: input.chatId,

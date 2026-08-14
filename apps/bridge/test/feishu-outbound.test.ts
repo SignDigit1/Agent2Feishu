@@ -4,6 +4,103 @@ import { SyncStore } from "@codex-feishu/core/store";
 import { createOfficialDesktopOutboundSender } from "../src/feishu-outbound.js";
 
 describe("official desktop outbound sender", () => {
+  it("ensures an existing task chat is muted before sending a desktop request", async () => {
+    // Break caught: a mapped historical chat receives another visible Codex
+    // message without first applying the owner's mute setting.
+    const order: string[] = [];
+    const ensureChatMuted = vi.fn(async (chatId: string) => { order.push(`mute:${chatId}`); });
+    const create = vi.fn(async () => {
+      order.push("message");
+      return { code: 0, data: { message_id: "om-1" } };
+    });
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create } } },
+      cardkit: { v1: { card: {}, cardElement: {} } },
+    } as never, undefined, {
+      ownerOpenId: "ou-owner",
+      shouldMentionOwner: async () => false,
+      ensureChatMuted,
+    });
+
+    await sender.sendDesktopRequest({
+      chatId: "oc-existing",
+      turnId: "turn-1",
+      text: "继续",
+      idempotencyKey: "desktop-request:thr-1:turn-1",
+    });
+
+    expect(order).toEqual(["mute:oc-existing", "message"]);
+  });
+
+  it("keeps delivering when ensuring mute fails", async () => {
+    // Break caught: an expired user token prevents the Codex message itself
+    // from reaching Feishu.
+    const create = vi.fn(async () => ({ code: 0, data: { message_id: "om-1" } }));
+    const onMuteError = vi.fn(() => { throw new Error("warning sink unavailable"); });
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create } } },
+      cardkit: { v1: { card: {}, cardElement: {} } },
+    } as never, undefined, {
+      ownerOpenId: "ou-owner",
+      shouldMentionOwner: async () => false,
+      ensureChatMuted: async () => { throw new Error("token unavailable"); },
+      onMuteError,
+    });
+
+    await expect(sender.sendDesktopRequest({
+      chatId: "oc-existing",
+      turnId: "turn-1",
+      text: "继续",
+      idempotencyKey: "desktop-request:thr-1:turn-1",
+    })).resolves.toEqual({ messageId: "om-1" });
+
+    expect(create).toHaveBeenCalledOnce();
+    expect(onMuteError).toHaveBeenCalledOnce();
+  });
+
+  it("ensures an existing task chat is muted before every processing and final reply mutation", async () => {
+    // Break caught: a stream checks mute only when it opens, then its later
+    // final CardKit update is sent after the user has unmuted the chat.
+    const order: string[] = [];
+    const ensureChatMuted = vi.fn(async () => { order.push("mute"); });
+    const remote = (operation: string, response: unknown) => vi.fn(async () => {
+      order.push(operation);
+      return response;
+    });
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: {
+        create: remote("message.create", { code: 0, data: { message_id: "om-card" } }),
+        reply: remote("message.reply", { code: 0, data: { message_id: "om-card" } }),
+      } } },
+      cardkit: { v1: {
+        card: {
+          create: remote("card.create", { code: 0, data: { card_id: "card-1" } }),
+          update: remote("card.update", { code: 0, data: {} }),
+          settings: remote("card.settings", { code: 0, data: {} }),
+        },
+        cardElement: { content: remote("cardElement.content", { code: 0, data: {} }) },
+      } },
+    } as never, undefined, {
+      ownerOpenId: "ou-owner",
+      shouldMentionOwner: async () => false,
+      ensureChatMuted,
+    });
+
+    const stream = await sender.createReplyStream({
+      chatId: "oc-existing",
+      turnId: "turn-1",
+      sourceMessageId: "om-request",
+      idempotencyKey: "desktop-reply:thr-1:turn-1",
+    });
+    await stream.append("最终回复");
+    await stream.finish();
+
+    const remoteIndexes = order.flatMap((entry, index) => entry === "mute" ? [] : [index]);
+    expect(remoteIndexes.length).toBeGreaterThan(1);
+    expect(remoteIndexes.every((index) => order[index - 1] === "mute")).toBe(true);
+    expect(ensureChatMuted).toHaveBeenCalledWith("oc-existing");
+  });
+
   it("evaluates the selected mention policy at terminal delivery, not while processing", async () => {
     // Break caught: lock state is captured when processing starts or the final reply omits the owner mention.
     const shouldMentionOwner = vi.fn(async () => true);
