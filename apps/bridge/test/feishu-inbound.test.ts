@@ -169,6 +169,24 @@ describe("InboundRunner", () => {
     expect(createReplyStream).not.toHaveBeenCalled();
   });
 
+  it("uses UI delivery when thread/read itself reports the desktop active writer", async () => {
+    const store = openStore();
+    const codex = new FakeCodex();
+    codex.readThread = vi.fn(async () => {
+      throw Object.assign(new Error("thread thr-1 already has an active writer"), { name: "JsonRpcError" });
+    });
+    const uiDelivery = { send: vi.fn(async () => "sent" as const) };
+    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn() }, uiDelivery });
+
+    await expect(runner.onMessage({ ...message("om-read-conflict", "send through UI"), attachments: [] })).resolves.toEqual({
+      accepted: true,
+      state: "queued",
+      threadId: "thr-1",
+    });
+
+    expect(uiDelivery.send).toHaveBeenCalledWith({ threadId: "thr-1", text: "send through UI" });
+  });
+
   it("persists an attachment-only active input as a non-empty normalized FIFO continuation", async () => {
     // Break caught: attachment-only messages becoming empty or losing their
     // descriptor before the one-at-a-time Stop safe point claims them.

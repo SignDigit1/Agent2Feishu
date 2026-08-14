@@ -405,7 +405,13 @@ export class InboundRunner {
       await this.#cleanupDownloaded(attachmentTurnId, attachmentsToClean);
     };
     try {
-      const observed = await this.#codex.readThread(mapping.threadId);
+      let observed: Awaited<ReturnType<InboundCodexFacade["readThread"]>>;
+      try {
+        observed = await this.#codex.readThread(mapping.threadId);
+      } catch (error) {
+        if (isActiveWriterConflict(error)) return this.#queueClaimThenUi(intentKey, intent, mapping, message);
+        throw error;
+      }
       if (observed.thread.id !== mapping.threadId) throw new Error("App Server returned a different thread");
       if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
       if (observed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) return this.#queueClaim(intentKey, intent, mapping, message);
