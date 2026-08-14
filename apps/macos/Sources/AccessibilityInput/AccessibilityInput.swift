@@ -24,6 +24,17 @@ public enum AccessibilitySendAttempt: Equatable, Sendable {
     case issuedButUnconfirmed(String)
 }
 
+enum AccessibilityKeyboardAction: Equatable {
+    case focusComposer
+    case selectAll
+    case type(String)
+    case pressReturn
+}
+
+func keyboardSubmissionActions(text: String) -> [AccessibilityKeyboardAction] {
+    [.focusComposer, .selectAll, .type(text), .pressReturn]
+}
+
 public protocol AccessibilityInputEnvironment: Sendable {
     func screenIsLocked() -> Bool
     func accessibilityIsTrusted(prompt: Bool) -> Bool
@@ -78,14 +89,13 @@ public final class MacAccessibilityInputEnvironment: AccessibilityInputEnvironme
         let clock = ContinuousClock()
         while clock.now < deadline {
             if screenIsLocked() { return .notIssued("screen_locked") }
-            if let controls = locateControls() {
-                let setResult = AXUIElementSetAttributeValue(controls.composer, kAXValueAttribute as CFString, text as CFTypeRef)
-                guard setResult == .success else { return .notIssued("composer_not_writable") }
-                let pressResult = AXUIElementPerformAction(controls.sendButton, kAXPressAction as CFString)
-                guard pressResult == .success else { return .notIssued("send_unavailable") }
+            if let composer = locateComposer() {
+                guard performKeyboardSubmission(composer: composer, text: text) else {
+                    return .notIssued("keyboard_input_unavailable")
+                }
                 let confirmationDeadline = clock.now.advanced(by: .seconds(1))
                 while clock.now < confirmationDeadline {
-                    if stringAttribute(controls.composer, kAXValueAttribute)?.isEmpty == true { return .sent }
+                    if stringAttribute(composer, kAXValueAttribute)?.isEmpty == true { return .sent }
                     try? await Task.sleep(for: .milliseconds(50))
                 }
                 return .issuedButUnconfirmed("send_confirmation_failed")
@@ -95,22 +105,82 @@ public final class MacAccessibilityInputEnvironment: AccessibilityInputEnvironme
         return .notIssued("composer_unavailable")
     }
 
-    private func locateControls() -> (composer: AXUIElement, sendButton: AXUIElement)? {
+    private func locateComposer() -> AXUIElement? {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").first else { return nil }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         let elements = descendants(of: root, limit: 2_000)
         let composers = elements.filter { element in
             role(of: element) == kAXTextAreaRole && boolAttribute(element, kAXEnabledAttribute) != false && isSettable(element, kAXValueAttribute)
         }
-        guard let composer = composers.max(by: { frame(of: $0).maxY < frame(of: $1).maxY }) else { return nil }
-        let sendButton = elements.first { element in
-            guard role(of: element) == kAXButtonRole, boolAttribute(element, kAXEnabledAttribute) != false else { return false }
-            let label = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXIdentifierAttribute]
-                .compactMap { stringAttribute(element, $0) }.joined(separator: " ").lowercased()
-            return label.contains("send") || label.contains("发送")
+        return composers.max(by: { frame(of: $0).maxY < frame(of: $1).maxY })
+    }
+
+    private func performKeyboardSubmission(composer: AXUIElement, text: String) -> Bool {
+        guard AXUIElementSetAttributeValue(composer, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success,
+              let source = CGEventSource(stateID: .combinedSessionState)
+        else { return false }
+        for action in keyboardSubmissionActions(text: text) {
+            switch action {
+            case .focusComposer:
+                continue
+            case .selectAll:
+                guard postKey(source: source, keyCode: 0, flags: .maskCommand) else { return false }
+            case let .type(value):
+                for chunk in value.unicodeChunks(maxUtf16Count: 256) {
+                    guard postUnicode(source: source, value: chunk) else { return false }
+                }
+            case .pressReturn:
+                guard postKey(source: source, keyCode: 36) else { return false }
+            }
         }
-        guard let sendButton else { return nil }
-        return (composer, sendButton)
+        return true
+    }
+}
+
+private func postKey(source: CGEventSource, keyCode: CGKeyCode, flags: CGEventFlags = []) -> Bool {
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
+    else { return false }
+    down.flags = flags
+    up.flags = flags
+    down.post(tap: .cghidEventTap)
+    up.post(tap: .cghidEventTap)
+    return true
+}
+
+private func postUnicode(source: CGEventSource, value: String) -> Bool {
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+    else { return false }
+    let characters = Array(value.utf16)
+    characters.withUnsafeBufferPointer { buffer in
+        guard let baseAddress = buffer.baseAddress else { return }
+        down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: baseAddress)
+    }
+    down.post(tap: .cghidEventTap)
+    up.post(tap: .cghidEventTap)
+    return true
+}
+
+private extension String {
+    func unicodeChunks(maxUtf16Count: Int) -> [String] {
+        guard !isEmpty else { return [""] }
+        var result: [String] = []
+        var start = startIndex
+        while start < endIndex {
+            var end = start
+            var count = 0
+            while end < endIndex {
+                let next = index(after: end)
+                let width = self[end..<next].utf16.count
+                if count + width > maxUtf16Count && end > start { break }
+                count += width
+                end = next
+            }
+            result.append(String(self[start..<end]))
+            start = end
+        }
+        return result
     }
 }
 

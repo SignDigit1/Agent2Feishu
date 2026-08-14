@@ -3,6 +3,13 @@ import XCTest
 @testable import AccessibilityInput
 
 final class AccessibilityInputTests: XCTestCase {
+    func testKeyboardSubmissionUsesRealInputEventsAndReturn() {
+        XCTAssertEqual(
+            keyboardSubmissionActions(text: "from Feishu"),
+            [.focusComposer, .selectAll, .type("from Feishu"), .pressReturn]
+        )
+    }
+
     func testSendsOnlyAfterOpeningTheExactThreadAndFindingTheComposer() async {
         let environment = FakeAccessibilityEnvironment()
         let sender = AccessibilityInputSender(environment: environment)
