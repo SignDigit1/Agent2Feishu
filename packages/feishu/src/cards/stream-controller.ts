@@ -166,6 +166,7 @@ export interface ReplyStreamOptions {
   reservedCards?: Array<{ chunkIndex: number; cardId: string }>;
   onCardReserved?(input: { chunkIndex: number; cardId: string }): Promise<void> | void;
   onCardVisible?(input: { chunkIndex: number; cardId: string; messageId: string }): Promise<void> | void;
+  claimSequence?(cardId: string): number;
 }
 
 export interface ReplyFinishOptions {
@@ -423,6 +424,7 @@ export class ReplyStream {
   readonly #reservedCards: Map<number, string>;
   readonly #onCardReserved: ReplyStreamOptions["onCardReserved"];
   readonly #onCardVisible: ReplyStreamOptions["onCardVisible"];
+  readonly #claimSequence: ReplyStreamOptions["claimSequence"];
   #footer: ReplyCardFooter;
   #state: ReplyState;
   #rawBody = "";
@@ -454,6 +456,7 @@ export class ReplyStream {
     this.#reservedCards = new Map(options.reservedCards?.map((card) => [card.chunkIndex, card.cardId]));
     this.#onCardReserved = options.onCardReserved;
     this.#onCardVisible = options.onCardVisible;
+    this.#claimSequence = options.claimSequence;
     this.#cards = options.existingCards?.map((card) => ({ ...card })) ?? [];
     this.#footer = options.footer ?? {};
     this.#state = options.initialState ?? "processing";
@@ -536,7 +539,7 @@ export class ReplyStream {
           const fallbackSummary =
             state === "completed" ? "Codex 回复" : state === "failed" ? "执行失败" : "执行已中断";
           const summary = replySummary(index === 0 ? safeBody : this.#chunks[index] ?? "", fallbackSummary);
-          const sequence = this.#nextSequence();
+          const sequence = this.#nextSequence(this.#cards[index]!.cardId);
           await this.#send({
             operation: "card.settings",
             envelope: settingsEnvelope(this.#cards[index]!.cardId, summary, sequence),
@@ -557,9 +560,13 @@ export class ReplyStream {
     return result;
   }
 
-  #nextSequence(): number {
-    this.#sequence += 1;
-    return this.#sequence;
+  #nextSequence(cardId: string): number {
+    const sequence = this.#claimSequence?.(cardId) ?? this.#sequence + 1;
+    if (!Number.isInteger(sequence) || sequence < 1 || sequence > 2_147_483_647) {
+      throw new Error("Feishu reply-card sequence must be a positive int32");
+    }
+    this.#sequence = Math.max(this.#sequence, sequence);
+    return sequence;
   }
 
   async #send(request: ReplyTransportRequest): Promise<ReplyTransportResponse> {
@@ -618,7 +625,7 @@ export class ReplyStream {
             streamingMode: !terminal(this.#state),
             mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
           });
-          const sequence = this.#nextSequence();
+          const sequence = this.#nextSequence(this.#cards[index]!.cardId);
           await this.#send({
             operation: "card.update",
             envelope: updateEnvelope(this.#cards[index]!.cardId, card, sequence),
@@ -639,7 +646,7 @@ export class ReplyStream {
       }
 
       for (let index = 0; index < chunks.length; index += 1) {
-        const sequence = this.#nextSequence();
+        const sequence = this.#nextSequence(this.#cards[index]!.cardId);
         await this.#send({
           operation: "cardElement.content",
           envelope: contentEnvelope(this.#cards[index]!.cardId, chunks[index]!, sequence),
@@ -663,7 +670,7 @@ export class ReplyStream {
         streamingMode: !terminal(this.#state),
         mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
       });
-      const sequence = this.#nextSequence();
+      const sequence = this.#nextSequence(this.#cards[index]!.cardId);
       await this.#send({
         operation: "card.update",
         envelope: updateEnvelope(this.#cards[index]!.cardId, card, sequence),

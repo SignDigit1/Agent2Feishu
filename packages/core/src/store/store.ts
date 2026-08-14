@@ -1886,6 +1886,19 @@ export class SyncStore {
       .map((row) => ({ turnId: row.turn_id, chunkIndex: row.chunk_index, cardId: row.card_id }));
   }
 
+  claimReplyCardSequence(turnId: string, cardId: string): number {
+    const row = this.#db
+      .prepare<[string, string], { last_version: number }>(`
+        UPDATE reply_cards
+        SET last_version = last_version + 1
+        WHERE turn_id = ? AND card_id = ? AND last_version < 2147483647
+        RETURNING last_version
+      `)
+      .get(turnId, cardId);
+    if (row === undefined) throw new Error("Unable to allocate Feishu reply-card sequence");
+    return row.last_version;
+  }
+
   readIpcEndpointLease(name: string): IpcEndpointLease | null {
     const row = this.#db
       .prepare<[string], IpcEndpointLeaseRow>(`

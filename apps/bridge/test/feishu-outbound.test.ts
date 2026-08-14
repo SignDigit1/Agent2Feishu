@@ -143,6 +143,58 @@ describe("official desktop outbound sender", () => {
     store.close();
   });
 
+  it("continues a persisted card sequence after the bridge restarts", async () => {
+    // Break caught: a restarted bridge begins an existing card at sequence 1,
+    // so Feishu rejects the final reply after a processing update already used it.
+    const store = SyncStore.open(":memory:");
+    let acceptedSequence = 0;
+    const mutate = vi.fn(async (input: { data: { sequence: number } }) => {
+      if (input.data.sequence <= acceptedSequence) {
+        return { code: 300317, msg: "sequence number compare failed" };
+      }
+      acceptedSequence = input.data.sequence;
+      return { code: 0, data: {} };
+    });
+    const client = {
+      im: { v1: { message: {
+        create: vi.fn(async () => ({ code: 0, data: { message_id: "om-request" } })),
+        reply: vi.fn(async () => ({ code: 0, data: { message_id: "om-card" } })),
+      } } },
+      cardkit: { v1: {
+        card: {
+          create: vi.fn(async () => ({ code: 0, data: { card_id: "card-1" } })),
+          update: mutate,
+          settings: mutate,
+        },
+        cardElement: { content: mutate },
+      } },
+    } as never;
+
+    const beforeRestart = createOfficialDesktopOutboundSender(client, store);
+    await beforeRestart.createReplyStream({
+      chatId: "oc-1",
+      turnId: "turn-restart",
+      sourceMessageId: "om-request",
+      idempotencyKey: "reply-restart",
+    });
+    await beforeRestart.updateStage?.({ chatId: "oc-1", turnId: "turn-restart", label: "正在处理" });
+    const processingSequence = acceptedSequence;
+
+    const afterRestart = createOfficialDesktopOutboundSender(client, store);
+    const final = await afterRestart.createReplyStream({
+      chatId: "oc-1",
+      turnId: "turn-restart",
+      sourceMessageId: "om-request",
+      idempotencyKey: "reply-restart",
+    });
+    await final.append("Final reply");
+    await expect(final.finish()).resolves.toBeUndefined();
+
+    expect(processingSequence).toBeGreaterThan(0);
+    expect(acceptedSequence).toBeGreaterThan(processingSequence);
+    store.close();
+  });
+
   it("posts a standalone interactive card when no source message exists", async () => {
     const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-standalone" } }));
     const reply = vi.fn(async () => ({ code: 0, data: { message_id: "om-reply" } }));

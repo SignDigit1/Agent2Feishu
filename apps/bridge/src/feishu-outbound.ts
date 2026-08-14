@@ -75,7 +75,7 @@ export function createOfficialApprovalCardSender(client: Pick<Client, "im" | "ca
 /** SDK-backed outbound boundary. Every visible request/reply gets a stable Feishu UUID. */
 export function createOfficialDesktopOutboundSender(
   client: Pick<Client, "im" | "cardkit">,
-  store?: Pick<SyncStore, "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
+  store?: Pick<SyncStore, "claimReplyCardSequence" | "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
   notificationPolicy?: DesktopNotificationPolicy,
 ): DesktopOutboundSender {
   const baseTransport = createOfficialReplyTransport(client);
@@ -114,6 +114,7 @@ export function createOfficialDesktopOutboundSender(
         onCardVisible: store === undefined ? undefined : (card) => {
           store.saveReplyCardDelivery({ turnId: input.turnId, ...card });
         },
+        claimSequence: store === undefined ? undefined : (cardId) => store.claimReplyCardSequence(input.turnId, cardId),
       });
       streams.set(input.turnId, stream);
       const stage = store?.findOutboundIntent(`desktop-stage:${input.turnId}`)?.result as { label?: unknown } | null;

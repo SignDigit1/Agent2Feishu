@@ -111,6 +111,30 @@ afterEach(() => {
 });
 
 describe("SyncStore", () => {
+  it("moves legacy reply cards to a safe sequence range before updating them", () => {
+    // Break caught: an installed card has already used remote sequence values,
+    // but a restarted bridge allocates sequence 1 from its zeroed local row.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-schema-v14-reply-sequence-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const legacy = openStore(path);
+    legacy.saveReplyCardDelivery({
+      turnId: "turn-existing",
+      chunkIndex: 0,
+      cardId: "card-existing",
+      messageId: "om-existing",
+    });
+    legacy.close();
+    openStores.splice(openStores.indexOf(legacy), 1);
+
+    const raw = new Database(path);
+    raw.pragma("user_version = 14");
+    raw.close();
+
+    const migrated = openStore(path);
+    expect(migrated.claimReplyCardSequence("turn-existing", "card-existing")).toBe(1_000_000_001);
+  });
+
   it("migrates exact approval rule commits to schema v14", () => {
     // Break caught: an approval response can be written without a durable,
     // privacy-preserving transaction record fencing the eventual exact rule.
@@ -122,7 +146,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const db = new Database(path, { readonly: true });
-    expect(schemaVersion(db)).toBe(14);
+    expect(schemaVersion(db)).toBe(15);
     expect(tableColumns(db, "approval_rule_commits")).toEqual(expect.arrayContaining([
       "request_ref",
       "approval_generation_ref",
@@ -194,7 +218,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(14);
+    expect(raw.pragma("user_version", { simple: true })).toBe(15);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });

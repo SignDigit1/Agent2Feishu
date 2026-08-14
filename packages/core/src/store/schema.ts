@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -284,6 +284,16 @@ const SCHEMA_V14 = `
   ON approval_rule_commits(approval_generation_ref, state);
 `;
 
+// Reply-card versions were not persisted before v15, so an installed card may
+// already have remote mutations while its local last_version is still zero.
+// CardKit sequences are int32 and each card expires after 14 days; this floor
+// safely clears every sequence the previous 2/s sender could have issued.
+const SCHEMA_V15 = `
+  UPDATE reply_cards
+  SET last_version = 1000000000
+  WHERE card_id IS NOT NULL AND last_version < 1000000000;
+`;
+
 function hasTable(db: Database.Database, name: string): boolean {
   return (
     db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
@@ -440,6 +450,12 @@ export function migrateSchema(db: Database.Database): void {
       }
       db.exec(SCHEMA_V14);
       db.pragma("user_version = 14");
+    })();
+  }
+  if (version < 15) {
+    db.transaction(() => {
+      if (hasTable(db, "reply_cards")) db.exec(SCHEMA_V15);
+      db.pragma("user_version = 15");
     })();
   }
 }
