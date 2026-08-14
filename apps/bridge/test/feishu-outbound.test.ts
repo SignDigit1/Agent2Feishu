@@ -4,6 +4,29 @@ import { SyncStore } from "@codex-feishu/core/store";
 import { createOfficialDesktopOutboundSender } from "../src/feishu-outbound.js";
 
 describe("official desktop outbound sender", () => {
+  it("updates one persisted processing card into the final reply without creating another visible message", async () => {
+    const store = SyncStore.open(":memory:");
+    const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-request" } }));
+    const reply = vi.fn(async () => ({ code: 0, data: { message_id: "om-card" } }));
+    const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-1" } }));
+    const cardUpdate = vi.fn(async () => ({ code: 0, data: {} }));
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create: messageCreate, reply } } },
+      cardkit: { v1: { card: { create: cardCreate, update: cardUpdate, settings: vi.fn(async () => ({ code: 0, data: {} })) }, cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) } } },
+    } as never, store);
+
+    await sender.createReplyStream({ chatId: "oc-1", turnId: "turn-1", sourceMessageId: "om-request", idempotencyKey: "reply-1" });
+    await sender.updateStage?.({ chatId: "oc-1", turnId: "turn-1", label: "正在处理" });
+    const final = await sender.createReplyStream({ chatId: "oc-1", turnId: "turn-1", sourceMessageId: "om-request", idempotencyKey: "reply-1" });
+    await final.append("Final reply");
+    await final.finish();
+
+    expect(cardCreate).toHaveBeenCalledOnce();
+    expect(reply).toHaveBeenCalledOnce();
+    expect(cardUpdate.mock.calls.some((call) => call[0].data.card.data.includes("Final reply"))).toBe(true);
+    store.close();
+  });
+
   it("posts a standalone interactive card when no source message exists", async () => {
     const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-standalone" } }));
     const reply = vi.fn(async () => ({ code: 0, data: { message_id: "om-reply" } }));

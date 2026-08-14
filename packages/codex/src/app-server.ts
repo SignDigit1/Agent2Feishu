@@ -20,6 +20,7 @@ import type { TurnStartResponse } from "./generated/v2/TurnStartResponse.js";
 import { JsonRpcClient, type JsonlProcess, type JsonRpcInboundMethod } from "./json-rpc-client.js";
 
 const STABLE_SERVER_NOTIFICATION_METHODS = new Set([
+  "turn/started",
   "item/agentMessage/delta",
   "turn/completed",
   "thread/archived",
@@ -37,6 +38,7 @@ const STABLE_APPROVAL_METHODS = new Set([
 ]);
 
 type StableServerNotificationMethod =
+  | "turn/started"
   | "item/agentMessage/delta"
   | "turn/completed"
   | "thread/archived"

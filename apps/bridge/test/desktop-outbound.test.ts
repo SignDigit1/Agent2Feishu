@@ -43,6 +43,27 @@ function toolHook(sessionId: string, toolName: string, output: string): HookEnve
   };
 }
 
+function startedNotification(sessionId: string, prompt: string, turnId = "turn-1", clientId: string | null = null) {
+  return {
+    method: "turn/started",
+    params: {
+      threadId: sessionId,
+      turn: {
+        id: turnId,
+        status: "inProgress",
+        startedAt: 2_001,
+        completedAt: null,
+        items: [{
+          type: "userMessage",
+          id: `user-${turnId}`,
+          clientId,
+          content: [{ type: "text", text: prompt, text_elements: [] }],
+        }],
+      },
+    },
+  };
+}
+
 function threadReader(): DesktopThreadReader {
   const thread = {
     id: "thr-1",
@@ -110,6 +131,131 @@ afterEach(() => {
 });
 
 describe("DesktopOutboundOrchestrator", () => {
+  it("sends a mapped turn/started input immediately and opens a processing reply card", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    await orchestrator.onNotification(startedNotification("thr-1", "Fix Bluetooth"));
+
+    expect(feishu.requests).toEqual([expect.objectContaining({ chatId: "oc-1", turnId: "turn-1", text: "Fix Bluetooth" })]);
+    expect(feishu.replyTargets).toEqual([{ chatId: "oc-1", sourceMessageId: "om-1" }]);
+    expect(feishu.stages).toEqual([{ chatId: "oc-1", turnId: "turn-1", label: "正在处理" }]);
+  });
+
+  it("deduplicates the same mapped input observed by notification, Hook, and polling", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const thread = {
+      id: "thr-1",
+      cwd: "/repo",
+      name: "Fix Bluetooth",
+      preview: "Fix Bluetooth",
+      source: "vscode" as const,
+      updatedAt: 2_001,
+      turns: [{
+        id: "turn-1",
+        status: "inProgress" as const,
+        startedAt: 2_001,
+        completedAt: null,
+        items: [{ type: "userMessage" as const, content: [{ type: "text" as const, text: "Fix Bluetooth" }] }],
+      }],
+    };
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: { readThread: vi.fn(async () => thread), listThreads: vi.fn(async () => [thread]) },
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+      now: () => 2_000_000,
+    });
+
+    await orchestrator.onNotification(startedNotification("thr-1", "Fix Bluetooth"));
+    await orchestrator.onHook(promptHook("thr-1", "Fix Bluetooth"));
+    await orchestrator.reconcileExistingTaskReplies();
+
+    expect(feishu.requests).toHaveLength(1);
+    expect(feishu.replyTargets).toHaveLength(1);
+    expect(feishu.stages).toHaveLength(1);
+  });
+
+  it("does not create a group or send processing state for an unmapped turn/started input", async () => {
+    const store = openStore();
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    await orchestrator.onNotification(startedNotification("thr-1", "Fix Bluetooth"));
+
+    expect(feishu.createChat).not.toHaveBeenCalled();
+    expect(feishu.requests).toEqual([]);
+    expect(feishu.replyTargets).toEqual([]);
+  });
+
+  it("does not mirror a Feishu-origin turn/started before its durable turn binding completes", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    await orchestrator.onNotification(startedNotification("thr-1", "来自飞书", "turn-feishu", "feishu:om-1"));
+
+    expect(feishu.requests).toEqual([]);
+    expect(feishu.replyTargets).toEqual([]);
+  });
+
+  it("uses polling as a fallback for an in-progress desktop user message", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const thread = {
+      id: "thr-1",
+      cwd: "/repo",
+      name: "Fix Bluetooth",
+      preview: "Fix Bluetooth",
+      source: "vscode" as const,
+      updatedAt: 2_001,
+      turns: [{
+        id: "turn-1",
+        status: "inProgress" as const,
+        startedAt: 2_001,
+        completedAt: null,
+        items: [{ type: "userMessage" as const, content: [{ type: "text" as const, text: "Fix Bluetooth" }] }],
+      }],
+    };
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: { readThread: vi.fn(async () => thread), listThreads: vi.fn(async () => [thread]) },
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+      now: () => 2_000_000,
+    });
+
+    await orchestrator.reconcileExistingTaskReplies();
+
+    expect(feishu.requests).toEqual([expect.objectContaining({ chatId: "oc-1", turnId: "turn-1", text: "Fix Bluetooth" })]);
+    expect(feishu.stages).toEqual([{ chatId: "oc-1", turnId: "turn-1", label: "正在处理" }]);
+  });
   it("does not invent a project name from cwd when Codex has no Git project metadata", async () => {
     const store = openStore();
     const feishu = new FakeFeishu();

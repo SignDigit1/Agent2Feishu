@@ -26,6 +26,7 @@ import {
   type DesktopOutboundOrchestratorOptions,
   type DesktopThread,
   type DesktopThreadReader,
+  type DesktopTurn,
 } from "./orchestrator.js";
 import { bridgeRuntimePaths, type BridgeRuntimePaths } from "./runtime-paths.js";
 import { startDailyDatabaseMaintenance } from "./diagnostics.js";
@@ -256,6 +257,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
     unsubscribe = appServer.onNotification((notification) => {
       if (!acceptingNotifications) return;
       const handling = Promise.resolve().then(async () => {
+        await running!.orchestrator.onNotification(notification);
         await inboundRunner.onNotification(notification);
         await approvalManager!.onNotification(notification);
       });
@@ -348,12 +350,22 @@ function desktopThread(thread: CodexThread): DesktopThread {
     turns: thread.turns.map((turn) => ({
       id: turn.id,
       status: turn.status,
+      startedAt: turn.startedAt,
       completedAt: turn.completedAt,
-      items: turn.items.flatMap((item) =>
-        item.type === "agentMessage"
-          ? [{ type: "agentMessage" as const, text: item.text, phase: item.phase }]
-          : [],
-      ),
+      items: turn.items.reduce<DesktopTurn["items"]>((items, item) => {
+        if (item.type === "agentMessage") {
+          items.push({ type: "agentMessage", text: item.text, phase: item.phase });
+        } else if (item.type === "userMessage") {
+          items.push({
+            type: "userMessage",
+            clientId: item.clientId,
+            content: item.content.flatMap((content) =>
+              content.type === "text" ? [{ type: "text" as const, text: content.text }] : [],
+            ),
+          });
+        }
+        return items;
+      }, []),
     })),
   };
 }

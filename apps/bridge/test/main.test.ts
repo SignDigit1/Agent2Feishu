@@ -60,7 +60,7 @@ describe("startProductionBridge", () => {
       createChannel: (() => ({ connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) })) as never,
       startBridge: vi.fn(async (input) => {
         observed = await input.threadReader?.readThread("thr-existing", true);
-        return { orchestrator: {}, close: async () => { await input.onClose?.(); } } as never;
+        return { orchestrator: { onNotification: vi.fn(async () => undefined) }, close: async () => { await input.onClose?.(); } } as never;
       }),
     });
 
@@ -106,7 +106,7 @@ describe("startProductionBridge", () => {
       startAppServer: async () => appServer as never, probeCompatibility: async () => ({ mode: "full" }),
       createClient: (() => ({ im: { v1: { message: { create: messageCreate, reply: vi.fn() } } }, cardkit: { v1: { card: { create: cardCreate, update: vi.fn(), settings: vi.fn() }, cardElement: { content: vi.fn() } } } })) as never,
       createChannel: ((input: { handlers: { cardAction(action: { operatorOpenId: string; chatId: string; action: unknown }): Promise<void>; message(message: Parameters<NonNullable<typeof messageHandler>>[0]): Promise<void> } }) => { cardActionHandler = input.handlers.cardAction; messageHandler = input.handlers.message; return channel; }) as never,
-      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: {}, close: async () => { await input.onClose?.(); } })) as never,
+      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: { onNotification: vi.fn(async () => undefined) }, close: async () => { await input.onClose?.(); } })) as never,
     });
     const peer = SyncStore.open(path.join(root, "sync.sqlite"));
     peer.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
@@ -172,7 +172,7 @@ describe("startProductionBridge", () => {
       startAppServer, createApprovalConnectionId, probeCompatibility: async () => ({ mode: "outbound-only" as const }),
       createClient: (() => ({ im: { v1: { message: { create: messageCreate, reply: vi.fn() } } }, cardkit: { v1: { card: { create: cardCreate, update: vi.fn(), settings: vi.fn() }, cardElement: { content: vi.fn() } } } })) as never,
       createChannel,
-      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: {}, close: async () => { await input.onClose?.(); } })) as never,
+      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: { onNotification: vi.fn(async () => undefined) }, close: async () => { await input.onClose?.(); } })) as never,
     };
     const notification = { id: "reused-id", method: "item/fileChange/requestApproval", params: {
       threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
@@ -261,7 +261,7 @@ describe("startProductionBridge", () => {
         startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => {
           expect(revoke).not.toHaveBeenCalled();
           expect(mark).not.toHaveBeenCalled();
-          return { orchestrator: {}, close: async () => { await input.onClose?.(); } } as never;
+          return { orchestrator: { onNotification: vi.fn(async () => undefined) }, close: async () => { await input.onClose?.(); } } as never;
         }),
       });
 
@@ -355,7 +355,7 @@ describe("startProductionBridge", () => {
           return channel;
         }) as never,
         startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
-          orchestrator: {},
+          orchestrator: { onNotification: vi.fn(async () => undefined) },
           close: async () => {
             order.push("ipc/orchestrator");
             await input.onClose?.();
@@ -469,7 +469,7 @@ describe("startProductionBridge", () => {
           return channel;
         }) as never,
         startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
-          orchestrator: {},
+          orchestrator: { onNotification: vi.fn(async () => undefined) },
           close: async () => {
             order.push("ipc/orchestrator");
             await input.onClose?.();
@@ -545,7 +545,7 @@ describe("startProductionBridge", () => {
         createClient: (() => ({ im: {}, cardkit: {} })) as never,
         createChannel: (() => channel) as never,
         startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
-          orchestrator: {},
+          orchestrator: { onNotification: vi.fn(async () => undefined) },
           close: async () => {
             order.push("ipc/orchestrator");
             await Promise.allSettled([Promise.resolve().then(() => input.onClose?.())]);
@@ -604,7 +604,7 @@ describe("startProductionBridge", () => {
         createClient: (() => ({ im: {}, cardkit: {} })) as never,
         createChannel: (() => channel) as never,
         startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
-          orchestrator: {},
+          orchestrator: { onNotification: vi.fn(async () => undefined) },
           close: async () => {
             order.push("ipc/orchestrator");
             await input.onClose?.();
@@ -657,9 +657,10 @@ describe("startProductionBridge", () => {
     let cardActionHandler: ((action: { chatId: string; action: unknown }) => Promise<void>) | undefined;
     const channel = { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
     const unsubscribe = vi.fn();
+    let notificationHandler: ((notification: unknown) => void) | undefined;
     const appServer = {
       stop: vi.fn(),
-      onNotification: vi.fn(() => unsubscribe),
+      onNotification: vi.fn((handler: (notification: unknown) => void) => { notificationHandler = handler; return unsubscribe; }),
       readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", name: null, preview: "", source: "vscode", status: { type: "idle" } } })),
       listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
       resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
@@ -673,17 +674,24 @@ describe("startProductionBridge", () => {
       return channel;
     });
     const bridgeClose = vi.fn(async () => undefined);
+    const desktopNotification = vi.fn(async () => undefined);
     const bridge = await startProductionBridge({
       installationNonce: "0123456789abcdef0123456789abcdef", ownerOpenId: "ou-owner", botOpenId: "ou-bot",
       credentials: { appId: "app-id", appSecret: "app-secret" },
       paths: { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: root },
       startAppServer: async () => appServer as never, probeCompatibility: async () => ({ mode: "full" }), createClient: (() => ({ im: {}, cardkit: {} })) as never,
       createChannel: createChannel as never,
-      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: {}, close: async () => { await bridgeClose(); await input.onClose?.(); } })) as never,
+      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: { onNotification: desktopNotification }, close: async () => { await bridgeClose(); await input.onClose?.(); } })) as never,
     });
 
     expect(channel.connect).toHaveBeenCalledOnce();
     expect(appServer.onNotification).toHaveBeenCalledOnce();
+    const started = {
+      method: "turn/started",
+      params: { threadId: "thr-1", turn: { id: "turn-pc", items: [], status: "inProgress" } },
+    };
+    notificationHandler?.(started);
+    await vi.waitFor(() => expect(desktopNotification).toHaveBeenCalledWith(started));
     const peerStore = SyncStore.open(path.join(root, "sync.sqlite"));
     peerStore.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
     peerStore.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });

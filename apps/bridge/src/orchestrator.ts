@@ -20,12 +20,20 @@ export interface DesktopThread {
 export interface DesktopTurn {
   id: string;
   status: "completed" | "interrupted" | "failed" | "inProgress";
+  startedAt?: number | null;
   completedAt: number | null;
-  items: Array<{
-    type: "agentMessage";
-    text: string;
-    phase: "commentary" | "final_answer" | null;
-  }>;
+  items: Array<
+    | {
+        type: "agentMessage";
+        text: string;
+        phase: "commentary" | "final_answer" | null;
+      }
+    | {
+        type: "userMessage";
+        clientId?: string | null;
+        content: Array<{ type: "text"; text: string }>;
+      }
+  >;
 }
 
 export interface DesktopThreadReader {
@@ -130,6 +138,10 @@ function replyIntentKey(event: HookEnvelope): string {
   return `desktop-reply:${event.sessionId}:${turnKey(event)}`;
 }
 
+function processingIntentKey(event: HookEnvelope): string {
+  return `desktop-processing:${event.sessionId}:${turnKey(event)}`;
+}
+
 function stageIntentKey(event: HookEnvelope): string {
   return `desktop-stage:${turnKey(event)}`;
 }
@@ -142,6 +154,20 @@ function promptFrom(intent: OutboundIntent | null): string | null {
 function messageIdFrom(intent: OutboundIntent | null): string | null {
   if (intent === null || !isRecord(intent.result) || typeof intent.result.messageId !== "string") return null;
   return intent.result.messageId;
+}
+
+function textPromptFromItems(items: unknown): string | null {
+  if (!Array.isArray(items)) return null;
+  const text = items.flatMap((item) => {
+    if (!isRecord(item) || item.type !== "userMessage" || !Array.isArray(item.content)) return [];
+    if (typeof item.clientId === "string" && item.clientId.startsWith("feishu:")) return [];
+    return item.content.flatMap((content) =>
+      isRecord(content) && content.type === "text" && typeof content.text === "string" && content.text.trim().length > 0
+        ? [content.text]
+        : [],
+    );
+  }).join("\n");
+  return text.trim().length === 0 ? null : text;
 }
 
 function stageLabel(toolName: string | null | undefined): string {
@@ -225,6 +251,21 @@ export class DesktopOutboundOrchestrator {
     this.#hooks.add(hook);
     void hook.finally(() => this.#hooks.delete(hook)).catch(() => undefined);
     return hook;
+  }
+
+  async onNotification(notification: unknown): Promise<void> {
+    if (!isRecord(notification) || notification.method !== "turn/started" || !isRecord(notification.params)) return;
+    const { threadId, turn } = notification.params;
+    if (typeof threadId !== "string" || !isRecord(turn) || typeof turn.id !== "string") return;
+    const prompt = textPromptFromItems(turn.items);
+    if (prompt === null) return;
+    const mapping = this.#store.findThreadChatMapping(threadId);
+    await this.#observeDesktopPrompt({
+      sessionId: threadId,
+      turnId: turn.id,
+      cwd: mapping?.cwd ?? mapping?.projectKey ?? "",
+      prompt,
+    });
   }
 
   async #handleHook(event: HookEnvelope): Promise<{ continuationPrompt: string | null }> {
@@ -321,7 +362,9 @@ export class DesktopOutboundOrchestrator {
         try {
           const thread = normalizeThread(await this.#threadReader.readThread(listedThread.id, true));
           await this.#syncObservedThreadReplies(thread);
-          this.#observedTaskUpdates.set(listedThread.id, updatedAt);
+          if (!(thread.turns ?? []).some((turn) => turn.status === "inProgress")) {
+            this.#observedTaskUpdates.set(listedThread.id, updatedAt);
+          }
         } catch (error) {
           this.#warn(`Codex existing task ${listedThread.id} reply read failed: ${error instanceof Error ? error.message : "unknown error"}`);
         }
@@ -334,13 +377,25 @@ export class DesktopOutboundOrchestrator {
   }
 
   async #syncObservedThreadReplies(thread: DesktopThread): Promise<void> {
+    const observedTurns = [...(thread.turns ?? [])]
+      .filter((turn) => (turn.startedAt ?? turn.completedAt ?? 0) >= this.#observerStartedAt)
+      .sort((left, right) => (left.startedAt ?? left.completedAt ?? 0) - (right.startedAt ?? right.completedAt ?? 0));
+    for (const turn of observedTurns) {
+      const prompt = textPromptFromItems(turn.items);
+      if (prompt === null) continue;
+      await this.#observeDesktopPrompt({ sessionId: thread.id, turnId: turn.id, cwd: thread.cwd, prompt });
+    }
+
     const turns = [...(thread.turns ?? [])]
       .filter((turn) => turn.status === "completed" && turn.completedAt !== null && turn.completedAt >= this.#observerStartedAt)
       .sort((left, right) => (left.completedAt ?? 0) - (right.completedAt ?? 0));
     for (const turn of turns) {
       const observationKey = `${thread.id}:${turn.id}`;
       if (this.#observedTaskTurns.has(observationKey)) continue;
-      const visible = turn.items.filter((item) => item.phase !== "commentary" && item.text.trim().length > 0);
+      const visible = turn.items.filter(
+        (item): item is Extract<DesktopTurn["items"][number], { type: "agentMessage" }> =>
+          item.type === "agentMessage" && item.phase !== "commentary" && item.text.trim().length > 0,
+      );
       const final = visible.findLast((item) => item.phase === "final_answer") ?? visible.at(-1);
       if (final === undefined) continue;
       await this.onHook({
@@ -399,6 +454,41 @@ export class DesktopOutboundOrchestrator {
       payload: { text } satisfies PromptPayload,
     });
     if (intent.state !== "completed") this.#store.completeOutboundIntent(intent.idempotencyKey);
+  }
+
+  async #observeDesktopPrompt(input: { sessionId: string; turnId: string; cwd: string; prompt: string }): Promise<void> {
+    if (this.#store.findOutboundIntent(`feishu-origin:${input.turnId}`) !== null) return;
+    const event: HookEnvelope = {
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      event: "UserPromptSubmit",
+      cwd: input.cwd,
+      model: null,
+      prompt: input.prompt,
+      lastAssistantMessage: null,
+      stopHookActive: false,
+    };
+    await this.#recordPrompt(event);
+    const mapping = this.#store.findThreadChatMapping(input.sessionId);
+    if (mapping?.state !== "active") return;
+    const sourceMessageId = await this.#sendDeferredRequest(event, mapping.chatId);
+    if (sourceMessageId === null || this.#sender.updateStage === undefined) return;
+    const processingKey = processingIntentKey(event);
+    await this.#runOutbound(
+      processingKey,
+      "desktop-processing",
+      { chatId: mapping.chatId, sourceMessageId },
+      async () => {
+        await this.#sender.createReplyStream({
+          chatId: mapping.chatId,
+          turnId: turnKey(event),
+          sourceMessageId,
+          idempotencyKey: replyIntentKey(event),
+        });
+        await this.#sender.updateStage!({ chatId: mapping.chatId, turnId: turnKey(event), label: "正在处理" });
+        return {};
+      },
+    );
   }
 
   async #sendPromptIfMapped(event: HookEnvelope): Promise<void> {
@@ -475,6 +565,7 @@ export class DesktopOutboundOrchestrator {
       throw new RetryableDesktopOutboundError(message);
     }
 
+    await (this.#outbound.get(processingIntentKey(event)) ?? Promise.resolve()).catch(() => undefined);
     const sourceMessageId = await this.#sendDeferredRequest(event, chatId);
     const key = replyIntentKey(event);
     await this.#runOutbound(key, "desktop-reply", { chatId, sourceMessageId }, async () => {

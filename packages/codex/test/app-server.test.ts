@@ -214,6 +214,27 @@ describe("CodexAppServer", () => {
 
     fake.emitLine({ method: "experimental/changed", params: { value: true } });
     fake.emitLine({
+      method: "turn/started",
+      params: {
+        threadId: "thr-1",
+        turn: {
+          id: "turn-1",
+          items: [{
+            type: "userMessage",
+            id: "user-1",
+            clientId: null,
+            content: [{ type: "text", text: "Fix Bluetooth", text_elements: [] }],
+          }],
+          itemsView: "full",
+          status: "inProgress",
+          error: null,
+          startedAt: 1_700_000_000,
+          completedAt: null,
+          durationMs: null,
+        },
+      },
+    });
+    fake.emitLine({
       method: "item/agentMessage/delta",
       params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-1", delta: "hello" },
     });
@@ -270,6 +291,7 @@ describe("CodexAppServer", () => {
           : null,
       ),
     ).toEqual([
+      "turn/started",
       "item/agentMessage/delta",
       "turn/completed",
       "thread/archived",
@@ -300,7 +322,7 @@ describe("CodexAppServer", () => {
 
     unsubscribe();
     fake.emitLine({ method: "thread/archived", params: { threadId: "thr-1" } });
-    expect(notifications).toHaveLength(7);
+    expect(notifications).toHaveLength(8);
     server.stop();
   });
 
