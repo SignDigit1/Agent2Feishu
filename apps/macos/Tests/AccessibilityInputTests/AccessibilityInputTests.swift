@@ -3,16 +3,11 @@ import XCTest
 @testable import AccessibilityInput
 
 final class AccessibilityInputTests: XCTestCase {
-    func testKeyboardSubmissionUsesRealInputEventsAndReturn() {
+    func testKeyboardSubmissionUsesTheAlwaysSendShortcut() {
         XCTAssertEqual(
             keyboardSubmissionActions(text: "from Feishu"),
-            [.focusComposer, .selectAll, .type("from Feishu"), .pressReturn]
+            [.focusComposer, .selectAll, .type("from Feishu"), .pressCommandReturn]
         )
-    }
-
-    func testQueuedKeyboardSubmissionDoesNotRequireComposerToClear() {
-        XCTAssertEqual(keyboardSubmissionResult(eventsPosted: true), .sent)
-        XCTAssertEqual(keyboardSubmissionResult(eventsPosted: false), .notIssued("keyboard_input_unavailable"))
     }
 
     func testSendsOnlyAfterOpeningTheExactThreadAndFindingTheComposer() async {

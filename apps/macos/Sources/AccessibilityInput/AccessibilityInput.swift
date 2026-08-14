@@ -28,15 +28,11 @@ enum AccessibilityKeyboardAction: Equatable {
     case focusComposer
     case selectAll
     case type(String)
-    case pressReturn
+    case pressCommandReturn
 }
 
 func keyboardSubmissionActions(text: String) -> [AccessibilityKeyboardAction] {
-    [.focusComposer, .selectAll, .type(text), .pressReturn]
-}
-
-func keyboardSubmissionResult(eventsPosted: Bool) -> AccessibilitySendAttempt {
-    eventsPosted ? .sent : .notIssued("keyboard_input_unavailable")
+    [.focusComposer, .selectAll, .type(text), .pressCommandReturn]
 }
 
 public protocol AccessibilityInputEnvironment: Sendable {
@@ -94,7 +90,15 @@ public final class MacAccessibilityInputEnvironment: AccessibilityInputEnvironme
         while clock.now < deadline {
             if screenIsLocked() { return .notIssued("screen_locked") }
             if let composer = locateComposer() {
-                return keyboardSubmissionResult(eventsPosted: performKeyboardSubmission(composer: composer, text: text))
+                guard performKeyboardSubmission(composer: composer, text: text) else {
+                    return .notIssued("keyboard_input_unavailable")
+                }
+                let confirmationDeadline = clock.now.advanced(by: .seconds(1))
+                while clock.now < confirmationDeadline {
+                    if stringAttribute(composer, kAXValueAttribute)?.isEmpty == true { return .sent }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                return .issuedButUnconfirmed("send_confirmation_failed")
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
@@ -125,8 +129,8 @@ public final class MacAccessibilityInputEnvironment: AccessibilityInputEnvironme
                 for chunk in value.unicodeChunks(maxUtf16Count: 256) {
                     guard postUnicode(source: source, value: chunk) else { return false }
                 }
-            case .pressReturn:
-                guard postKey(source: source, keyCode: 36) else { return false }
+            case .pressCommandReturn:
+                guard postKey(source: source, keyCode: 36, flags: .maskCommand) else { return false }
             }
         }
         return true
