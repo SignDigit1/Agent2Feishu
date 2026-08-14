@@ -35,6 +35,10 @@ func keyboardSubmissionActions(text: String) -> [AccessibilityKeyboardAction] {
     [.focusComposer, .selectAll, .type(text), .pressReturn]
 }
 
+func keyboardSubmissionResult(eventsPosted: Bool) -> AccessibilitySendAttempt {
+    eventsPosted ? .sent : .notIssued("keyboard_input_unavailable")
+}
+
 public protocol AccessibilityInputEnvironment: Sendable {
     func screenIsLocked() -> Bool
     func accessibilityIsTrusted(prompt: Bool) -> Bool
@@ -90,15 +94,7 @@ public final class MacAccessibilityInputEnvironment: AccessibilityInputEnvironme
         while clock.now < deadline {
             if screenIsLocked() { return .notIssued("screen_locked") }
             if let composer = locateComposer() {
-                guard performKeyboardSubmission(composer: composer, text: text) else {
-                    return .notIssued("keyboard_input_unavailable")
-                }
-                let confirmationDeadline = clock.now.advanced(by: .seconds(1))
-                while clock.now < confirmationDeadline {
-                    if stringAttribute(composer, kAXValueAttribute)?.isEmpty == true { return .sent }
-                    try? await Task.sleep(for: .milliseconds(50))
-                }
-                return .issuedButUnconfirmed("send_confirmation_failed")
+                return keyboardSubmissionResult(eventsPosted: performKeyboardSubmission(composer: composer, text: text))
             }
             try? await Task.sleep(for: .milliseconds(100))
         }

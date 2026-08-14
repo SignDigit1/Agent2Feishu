@@ -10,6 +10,11 @@ final class AccessibilityInputTests: XCTestCase {
         )
     }
 
+    func testQueuedKeyboardSubmissionDoesNotRequireComposerToClear() {
+        XCTAssertEqual(keyboardSubmissionResult(eventsPosted: true), .sent)
+        XCTAssertEqual(keyboardSubmissionResult(eventsPosted: false), .notIssued("keyboard_input_unavailable"))
+    }
+
     func testSendsOnlyAfterOpeningTheExactThreadAndFindingTheComposer() async {
         let environment = FakeAccessibilityEnvironment()
         let sender = AccessibilityInputSender(environment: environment)
