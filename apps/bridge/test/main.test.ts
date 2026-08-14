@@ -22,6 +22,60 @@ function aggregateLeaves(error: unknown): unknown[] {
 }
 
 describe("startProductionBridge", () => {
+  it("provides completed assistant turns to the existing task observer", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-existing-task-reader-"));
+    directories.push(root);
+    const appServer = {
+      stop: vi.fn(),
+      onNotification: vi.fn(() => vi.fn()),
+      listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
+      readThread: vi.fn(async () => ({
+        thread: {
+          id: "thr-existing",
+          cwd: "/repo",
+          name: "Existing task",
+          preview: "Existing task",
+          source: "vscode",
+          updatedAt: 2_001,
+          turns: [{
+            id: "turn-new",
+            status: "completed",
+            completedAt: 2_001,
+            items: [{ type: "agentMessage", text: "New reply", phase: "final_answer" }],
+          }],
+        },
+      })),
+    };
+    let observed: unknown;
+    const bridge = await startProductionBridge({
+      installationNonce: "0123456789abcdef0123456789abcdef",
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      credentials: { appId: "app-id", appSecret: "app-secret" },
+      paths: { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: root },
+      startAppServer: async () => appServer as never,
+      probeCompatibility: async () => ({ mode: "full" }),
+      createClient: (() => ({ im: { v1: { message: {}, messageResource: {} } }, cardkit: { v1: { card: {}, cardElement: {} } } })) as never,
+      createChannel: (() => ({ connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) })) as never,
+      startBridge: vi.fn(async (input) => {
+        observed = await input.threadReader?.readThread("thr-existing", true);
+        return { orchestrator: {}, close: async () => { await input.onClose?.(); } } as never;
+      }),
+    });
+
+    expect(appServer.readThread).toHaveBeenCalledWith("thr-existing", true);
+    expect(observed).toEqual({ thread: expect.objectContaining({
+      updatedAt: 2_001,
+      turns: [{
+        id: "turn-new",
+        status: "completed",
+        completedAt: 2_001,
+        items: [{ type: "agentMessage", text: "New reply", phase: "final_answer" }],
+      }],
+    }) });
+    await bridge.close();
+  });
+
   it("routes admitted approval cards to the manager and writes the exact App Server response once", async () => {
     // Break caught: production sending an approval card without its callback
     // reaching the JSON-RPC request, or confusing approval actions with stop.

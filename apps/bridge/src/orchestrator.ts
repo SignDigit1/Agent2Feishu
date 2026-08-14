@@ -12,13 +12,29 @@ export interface DesktopThread {
   name: string | null;
   preview: string;
   source: "vscode" | string;
+  updatedAt?: number;
+  turns?: DesktopTurn[];
+}
+
+export interface DesktopTurn {
+  id: string;
+  status: "completed" | "interrupted" | "failed" | "inProgress";
+  completedAt: number | null;
+  items: Array<{
+    type: "agentMessage";
+    text: string;
+    phase: "commentary" | "final_answer" | null;
+  }>;
 }
 
 export interface DesktopThreadReader {
-  readThread(threadId: string): Promise<DesktopThread | { thread: DesktopThread }>;
+  readThread(threadId: string, includeTurns?: boolean): Promise<DesktopThread | { thread: DesktopThread }>;
   listThreads(input: {
     archived: boolean;
     cursor?: string | null;
+    limit?: number;
+    sortKey?: "updated_at";
+    sortDirection?: "desc";
     sourceKinds?: string[];
     useStateDbOnly?: boolean;
   }): Promise<DesktopThread[] | { data: DesktopThread[]; nextCursor?: string | null }>;
@@ -58,6 +74,7 @@ export interface DesktopOutboundOrchestratorOptions {
   sender: DesktopOutboundSender;
   warn?(message: string): void;
   timers?: Pick<typeof globalThis, "setInterval" | "clearInterval">;
+  now?(): number;
 }
 
 interface PromptPayload {
@@ -179,9 +196,14 @@ export class DesktopOutboundOrchestrator {
   readonly #sender: DesktopOutboundSender;
   readonly #warn: (message: string) => void;
   readonly #timers: Required<DesktopOutboundOrchestratorOptions>["timers"];
+  readonly #now: () => number;
+  readonly #observerStartedAt: number;
   readonly #outbound = new Map<string, Promise<unknown>>();
+  readonly #observedTaskUpdates = new Map<string, number>();
+  readonly #observedTaskTurns = new Set<string>();
   readonly #ownerToken = randomUUID();
   #reconciliationTimer: ReturnType<typeof setInterval> | undefined;
+  #existingTaskTimer: ReturnType<typeof setInterval> | undefined;
   readonly #reconciliations = new Set<Promise<void>>();
   readonly #hooks = new Set<Promise<{ continuationPrompt: string | null }>>();
 
@@ -193,6 +215,8 @@ export class DesktopOutboundOrchestrator {
     this.#sender = options.sender;
     this.#warn = options.warn ?? ((message) => console.warn(message));
     this.#timers = options.timers ?? { setInterval, clearInterval };
+    this.#now = options.now ?? Date.now;
+    this.#observerStartedAt = Math.floor(this.#now() / 1_000);
   }
 
   onHook(event: HookEnvelope): Promise<{ continuationPrompt: string | null }> {
@@ -207,6 +231,7 @@ export class DesktopOutboundOrchestrator {
     // reach IPC so its Stop safe-point transaction can release one queued
     // continuation, but they must not render a duplicate prompt/reply.
     if (event.turnId !== null && this.#store.findOutboundIntent(`feishu-origin:${event.turnId}`) !== null) {
+      this.#observedTaskTurns.add(`${event.sessionId}:${event.turnId}`);
       return { continuationPrompt: null };
     }
     switch (event.event) {
@@ -219,6 +244,7 @@ export class DesktopOutboundOrchestrator {
         return { continuationPrompt: null };
       case "Stop":
         await this.#completeStop(event);
+        if (event.turnId !== null) this.#observedTaskTurns.add(`${event.sessionId}:${event.turnId}`);
         return { continuationPrompt: null };
       case "SessionEnd":
         this.#scheduleReconciliation();
@@ -230,17 +256,26 @@ export class DesktopOutboundOrchestrator {
 
   start(): void {
     this.#scheduleReconciliation();
+    this.#scheduleExistingTaskReplyReconciliation();
     if (this.#reconciliationTimer !== undefined) return;
     this.#reconciliationTimer = this.#timers.setInterval(() => {
       this.#scheduleReconciliation();
     }, 60_000);
     unrefTimer(this.#reconciliationTimer);
+    this.#existingTaskTimer = this.#timers.setInterval(() => {
+      this.#scheduleExistingTaskReplyReconciliation();
+    }, 5_000);
+    unrefTimer(this.#existingTaskTimer);
   }
 
   async close(): Promise<void> {
     if (this.#reconciliationTimer !== undefined) {
       this.#timers.clearInterval(this.#reconciliationTimer);
       this.#reconciliationTimer = undefined;
+    }
+    if (this.#existingTaskTimer !== undefined) {
+      this.#timers.clearInterval(this.#existingTaskTimer);
+      this.#existingTaskTimer = undefined;
     }
     await Promise.all([...this.#hooks, ...this.#reconciliations]);
   }
@@ -251,6 +286,73 @@ export class DesktopOutboundOrchestrator {
     });
     this.#reconciliations.add(reconciliation);
     void reconciliation.finally(() => this.#reconciliations.delete(reconciliation));
+  }
+
+  #scheduleExistingTaskReplyReconciliation(): void {
+    const reconciliation = this.reconcileExistingTaskReplies().catch((error) => {
+      this.#warn(`Codex existing task reply reconciliation failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    });
+    this.#reconciliations.add(reconciliation);
+    void reconciliation.finally(() => this.#reconciliations.delete(reconciliation));
+  }
+
+  async reconcileExistingTaskReplies(): Promise<void> {
+    if (this.#compatibility.mode !== "full" || this.#threadReader === null) return;
+    let cursor: string | null = null;
+    const seen = new Set<string>();
+    for (let page = 0; page < 100; page += 1) {
+      const listed = normalizeThreads(await this.#threadReader.listThreads({
+        archived: false,
+        cursor,
+        limit: 100,
+        sortKey: "updated_at",
+        sortDirection: "desc",
+        sourceKinds: ["vscode"],
+        useStateDbOnly: true,
+      }));
+      for (const listedThread of listed.threads) {
+        const updatedAt = listedThread.updatedAt ?? 0;
+        if (
+          listedThread.source !== "vscode" ||
+          updatedAt < this.#observerStartedAt ||
+          (this.#observedTaskUpdates.get(listedThread.id) ?? -1) >= updatedAt
+        ) continue;
+        try {
+          const thread = normalizeThread(await this.#threadReader.readThread(listedThread.id, true));
+          await this.#syncObservedThreadReplies(thread);
+          this.#observedTaskUpdates.set(listedThread.id, updatedAt);
+        } catch (error) {
+          this.#warn(`Codex existing task ${listedThread.id} reply read failed: ${error instanceof Error ? error.message : "unknown error"}`);
+        }
+      }
+      if (listed.nextCursor === null || seen.has(listed.nextCursor)) return;
+      seen.add(listed.nextCursor);
+      cursor = listed.nextCursor;
+    }
+    this.#warn("Codex existing task reply reconciliation stopped after 100 pages.");
+  }
+
+  async #syncObservedThreadReplies(thread: DesktopThread): Promise<void> {
+    const turns = [...(thread.turns ?? [])]
+      .filter((turn) => turn.status === "completed" && turn.completedAt !== null && turn.completedAt >= this.#observerStartedAt)
+      .sort((left, right) => (left.completedAt ?? 0) - (right.completedAt ?? 0));
+    for (const turn of turns) {
+      const observationKey = `${thread.id}:${turn.id}`;
+      if (this.#observedTaskTurns.has(observationKey)) continue;
+      const visible = turn.items.filter((item) => item.phase !== "commentary" && item.text.trim().length > 0);
+      const final = visible.findLast((item) => item.phase === "final_answer") ?? visible.at(-1);
+      if (final === undefined) continue;
+      await this.onHook({
+        sessionId: thread.id,
+        turnId: turn.id,
+        event: "Stop",
+        cwd: thread.cwd,
+        model: null,
+        prompt: null,
+        lastAssistantMessage: final.text,
+        stopHookActive: false,
+      });
+    }
   }
 
   async reconcileMappedThreads(): Promise<void> {

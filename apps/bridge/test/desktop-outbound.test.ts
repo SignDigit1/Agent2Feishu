@@ -108,6 +108,105 @@ afterEach(() => {
 });
 
 describe("DesktopOutboundOrchestrator", () => {
+  it("syncs a new reply from an existing task without backfilling its earlier reply", async () => {
+    const store = openStore();
+    const feishu = new FakeFeishu();
+    const thread = {
+      id: "thr-existing",
+      cwd: "/Users/example/projects/bluetooth",
+      name: "Existing task",
+      preview: "Existing task",
+      source: "vscode" as const,
+      updatedAt: 1_999,
+      turns: [
+        {
+          id: "turn-old",
+          status: "completed" as const,
+          completedAt: 1_999,
+          items: [{ type: "agentMessage" as const, text: "Historical reply", phase: "final_answer" as const }],
+        },
+      ],
+    };
+    const reader: DesktopThreadReader = {
+      listThreads: vi.fn(async () => [thread]),
+      readThread: vi.fn(async () => thread),
+    };
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: reader,
+      compatibility: { mode: "full" },
+      groups: {
+        ensureChatForFirstReply: async (summary) => {
+          const created = await feishu.createChat();
+          store.bindThreadChat({ threadId: summary.threadId, chatId: created.chatId, projectKey: summary.projectKey });
+          return created;
+        },
+        reconcileChatName: vi.fn(async () => "unchanged"),
+      },
+      sender: feishu,
+      now: () => 2_000_000,
+    });
+
+    await orchestrator.reconcileExistingTaskReplies();
+    expect(feishu.replyCount()).toBe(0);
+
+    thread.updatedAt = 2_001;
+    thread.turns.push({
+      id: "turn-new",
+      status: "completed",
+      completedAt: 2_001,
+      items: [{ type: "agentMessage", text: "New reply", phase: "final_answer" }],
+    });
+    await orchestrator.reconcileExistingTaskReplies();
+    await orchestrator.reconcileExistingTaskReplies();
+
+    expect(feishu.createChat).toHaveBeenCalledTimes(1);
+    expect(feishu.replyCount()).toBe(1);
+    expect(reader.readThread).toHaveBeenCalledTimes(2);
+  });
+
+  it("deduplicates an existing task reply observed by both Hook and polling", async () => {
+    const store = openStore();
+    const feishu = new FakeFeishu();
+    const thread = {
+      id: "thr-1",
+      cwd: "/Users/example/projects/bluetooth",
+      name: "Existing task",
+      preview: "Existing task",
+      source: "vscode" as const,
+      updatedAt: 2_001,
+      turns: [
+        {
+          id: "turn-1",
+          status: "completed" as const,
+          completedAt: 2_001,
+          items: [{ type: "agentMessage" as const, text: "Same reply", phase: "final_answer" as const }],
+        },
+      ],
+    };
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: { listThreads: vi.fn(async () => [thread]), readThread: vi.fn(async () => thread) },
+      compatibility: { mode: "full" },
+      groups: {
+        ensureChatForFirstReply: async (summary) => {
+          const created = await feishu.createChat();
+          store.bindThreadChat({ threadId: summary.threadId, chatId: created.chatId, projectKey: summary.projectKey });
+          return created;
+        },
+        reconcileChatName: vi.fn(async () => "unchanged"),
+      },
+      sender: feishu,
+      now: () => 2_000_000,
+    });
+
+    await orchestrator.onHook(stopHook("thr-1", "Same reply", "turn-1"));
+    await orchestrator.reconcileExistingTaskReplies();
+
+    expect(feishu.createChat).toHaveBeenCalledTimes(1);
+    expect(feishu.replyCount()).toBe(1);
+  });
+
   it("defers a desktop request until the first reply creates exactly one group and reply card", async () => {
     const store = openStore();
     const feishu = new FakeFeishu();
@@ -492,6 +591,6 @@ describe("DesktopOutboundOrchestrator", () => {
     archived.resolve([]);
     await closing;
     expect(timers.clearInterval).toHaveBeenCalledWith(timer);
-    expect((timer as unknown as { unref: ReturnType<typeof vi.fn> }).unref).toHaveBeenCalledOnce();
+    expect((timer as unknown as { unref: ReturnType<typeof vi.fn> }).unref).toHaveBeenCalledTimes(2);
   });
 });

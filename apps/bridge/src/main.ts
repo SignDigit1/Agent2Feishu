@@ -21,7 +21,12 @@ import { createOfficialApprovalCardSender, createOfficialDesktopOutboundSender }
 import { ApprovalManager } from "./approvals.js";
 import { InboundRunner } from "./inbound-runner.js";
 import { createHookIpcServer, type HookIpcServer } from "./ipc/server.js";
-import { DesktopOutboundOrchestrator, type DesktopOutboundOrchestratorOptions, type DesktopThreadReader } from "./orchestrator.js";
+import {
+  DesktopOutboundOrchestrator,
+  type DesktopOutboundOrchestratorOptions,
+  type DesktopThread,
+  type DesktopThreadReader,
+} from "./orchestrator.js";
 import { bridgeRuntimePaths, type BridgeRuntimePaths } from "./runtime-paths.js";
 import { startDailyDatabaseMaintenance } from "./diagnostics.js";
 import { CredentialManager, KeychainHelperClient, type CredentialStore } from "./credentials.js";
@@ -188,14 +193,17 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
     const reader: DesktopThreadReader | null =
       compatibility.mode === "full"
         ? {
-            readThread: async (threadId) => {
-              const response = await appServer!.readThread(threadId);
+            readThread: async (threadId, includeTurns = false) => {
+              const response = await appServer!.readThread(threadId, includeTurns);
               return { thread: desktopThread(response.thread) };
             },
             listThreads: async (input) => {
               const response = await appServer!.listThreads({
                 archived: input.archived,
                 cursor: input.cursor,
+                limit: input.limit,
+                sortKey: input.sortKey,
+                sortDirection: input.sortDirection,
                 sourceKinds: ["vscode"],
                 useStateDbOnly: true,
               });
@@ -324,19 +332,26 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   }
 }
 
-function desktopThread(thread: {
-  id: string;
-  cwd: string;
-  name: string | null;
-  preview: string;
-  source: unknown;
-}): { id: string; cwd: string; name: string | null; preview: string; source: string } {
+type CodexThread = Awaited<ReturnType<CodexAppServer["readThread"]>>["thread"];
+
+function desktopThread(thread: CodexThread): DesktopThread {
   return {
     id: thread.id,
     cwd: thread.cwd,
     name: thread.name,
     preview: thread.preview,
     source: thread.source === "vscode" ? "vscode" : "unknown",
+    updatedAt: thread.updatedAt,
+    turns: thread.turns.map((turn) => ({
+      id: turn.id,
+      status: turn.status,
+      completedAt: turn.completedAt,
+      items: turn.items.flatMap((item) =>
+        item.type === "agentMessage"
+          ? [{ type: "agentMessage" as const, text: item.text, phase: item.phase }]
+          : [],
+      ),
+    })),
   };
 }
 
