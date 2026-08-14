@@ -61,6 +61,7 @@ export function runtimeArtifactPaths(workspaceRoot: string): {
   control: string;
   menu: string;
   keychain: string;
+  uiSender: string;
 } {
   return {
     bridge: path.join(workspaceRoot, "apps", "bridge", "dist", "main.js"),
@@ -68,6 +69,7 @@ export function runtimeArtifactPaths(workspaceRoot: string): {
     control: path.join(workspaceRoot, "apps", "control-cli", "dist", "main.js"),
     menu: path.join(workspaceRoot, "apps", "macos", ".build", "release", "CodexFeishuMenu"),
     keychain: path.join(workspaceRoot, "apps", "macos", ".build", "release", "codex-feishu-keychain"),
+    uiSender: path.join(workspaceRoot, "apps", "macos", ".build", "release", "codex-feishu-ui-send"),
   };
 }
 
@@ -198,6 +200,7 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
   await copyRuntimeArtifact(artifacts.control, path.join(plan.stagingDirectory, "js", "control.js"));
   await copyRuntimeArtifact(artifacts.menu, path.join(plan.stagingDirectory, "bin", "CodexFeishuMenu"), 0o700);
   await copyRuntimeArtifact(artifacts.keychain, path.join(plan.stagingDirectory, "bin", "codex-feishu-keychain"), 0o700);
+  await copyRuntimeArtifact(artifacts.uiSender, path.join(plan.stagingDirectory, "bin", "codex-feishu-ui-send"), 0o700);
   await publishStagedRuntime(plan);
 
   const binDirectory = path.join(plan.applicationSupportDirectory, "bin");
@@ -207,6 +210,7 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
   await writeExecutable(path.join(binDirectory, "codex-feishu-bridge"), renderNodeWrapper(context.nodePath, path.join(plan.currentLink, "js", "bridge.cjs")));
   await writeExecutable(path.join(binDirectory, "codex-feishu-hook"), renderNodeWrapper(context.nodePath, path.join(plan.currentLink, "js", "hook.js")));
   await writeExecutable(path.join(binDirectory, "codex-feishu-ctl"), renderNodeWrapper(context.nodePath, path.join(plan.currentLink, "js", "control.js")));
+  await copyRuntimeArtifact(artifacts.uiSender, path.join(binDirectory, "codex-feishu-ui-send"), 0o700);
 
   const bridgePlist = renderLaunchAgent({
     label: BRIDGE_LABEL,

@@ -112,6 +112,7 @@ describe("macOS installer", () => {
   it("copies the actual ESM bridge bundle emitted by tsup", () => {
     // Break caught: installation succeeding through build then copying nonexistent main.js instead of main.mjs.
     expect(runtimeArtifactPaths("/repo").bridge).toBe("/repo/apps/bridge/dist/main.js");
+    expect(runtimeArtifactPaths("/repo").uiSender).toBe("/repo/apps/macos/.build/release/codex-feishu-ui-send");
   });
 
   it("resolves the native SQLite addon included with the installed bridge", () => {
