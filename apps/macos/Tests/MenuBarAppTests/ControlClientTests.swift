@@ -48,6 +48,26 @@ final class ControlClientTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(SetupPayload.self, from: invocation.standardInput), payload)
     }
 
+    func testSetupCheckKeepsSecretOutOfArgumentsAndParsesGuidedActions() throws {
+        let payload = SetupCheckPayload(appId: "cli-app", appSecret: "secret-value")
+        let invocation = try ControlClient.setupCheckInvocation(for: payload)
+
+        XCTAssertEqual(invocation.arguments, ["setup", "--check-json-stdin"])
+        XCTAssertFalse(invocation.arguments.joined().contains("secret-value"))
+        XCTAssertEqual(try JSONDecoder().decode(SetupCheckPayload.self, from: invocation.standardInput), payload)
+
+        let guide = try SetupGuide.parse(Data(#"{"validated":true,"checks":[{"id":"credentials","status":"passed","title":"应用凭证与机器人","detail":"已验证","actionTitle":null,"actionUrl":null},{"id":"permissions","status":"action_required","title":"应用权限","detail":"开通权限","actionTitle":"去配置","actionUrl":"https://open.feishu.cn/app/cli-app/auth"}]}"#.utf8))
+        XCTAssertTrue(guide.validated)
+        XCTAssertEqual(guide.checks.map(\.status), [.passed, .actionRequired])
+        XCTAssertEqual(guide.checks.last?.actionTitle, "去配置")
+    }
+
+    func testSetupFailureUsesStructuredRedactedMessage() {
+        let data = Data(#"{"code":"owner_permission","message":"请开通权限后重试。"}"#.utf8)
+        XCTAssertEqual(SetupPresentationState.setupFailureMessage(for: ControlClientError.failed(1, data)), "请开通权限后重试。")
+        XCTAssertEqual(SetupPresentationState.setupFailureMessage(for: ControlClientError.setupNotConfigured), SetupPresentationState.setupFailureMessage)
+    }
+
     func testUnconfiguredStatusAutoPresentsSetupAndConfiguredStatusDoesNot() throws {
         // Break caught: first launch remaining invisible, or repeatedly opening setup after a successful binding.
         XCTAssertTrue(SetupPresentationState.shouldAutoPresent(SetupStatus(configured: false)))

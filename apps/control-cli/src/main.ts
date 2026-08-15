@@ -206,6 +206,44 @@ export interface InstalledSetupOptions {
   restart?(): Promise<void>;
 }
 
+export interface SetupGuideItem {
+  id: "credentials" | "permissions" | "events" | "publish";
+  status: "passed" | "action_required";
+  title: string;
+  detail: string;
+  actionTitle?: string;
+  actionUrl?: string;
+}
+
+export interface SetupGuideResult {
+  validated: true;
+  checks: SetupGuideItem[];
+}
+
+export interface InstalledSetupCheckOptions {
+  requestBotInfo?: (credentials: { appId: string; appSecret: string }) => Promise<unknown>;
+}
+
+const REQUIRED_TENANT_SCOPES = [
+  "im:chat:create",
+  "im:chat",
+  "im:chat:readonly",
+  "im:chat:operate_as_owner",
+  "im:message",
+  "im:message:send_as_bot",
+  "im:message.group_at_msg:readonly",
+  "im:resource",
+  "cardkit:card",
+  "contact:user.id:readonly",
+] as const;
+
+class SetupUserError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "SetupUserError";
+  }
+}
+
 export interface InstalledNotificationOptions {
   applicationSupportDirectory?: string;
   restart?(): Promise<void>;
@@ -355,6 +393,66 @@ export async function runInstalledSetupJson(text: string, options: InstalledSetu
   });
 }
 
+export async function runInstalledSetupCheckJson(text: string, options: InstalledSetupCheckOptions = {}): Promise<SetupGuideResult> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new SetupUserError("invalid_request", "请输入有效的 App ID 和 App Secret。");
+  }
+  if (!isStrictSetupCheckInput(parsed)) {
+    throw new SetupUserError("invalid_request", "请输入有效的 App ID 和 App Secret。");
+  }
+  await validateBotCredentials(parsed, options.requestBotInfo ?? requestOfficialBotInfo);
+  return setupGuideFor(parsed.appId);
+}
+
+function isStrictSetupCheckInput(value: unknown): value is { appId: string; appSecret: string } {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).sort().join(",") !== "appId,appSecret") return false;
+  return [record.appId, record.appSecret].every((field) => typeof field === "string" && field.trim() !== "");
+}
+
+function setupGuideFor(appId: string): SetupGuideResult {
+  const appRoot = `https://open.feishu.cn/app/${encodeURIComponent(appId)}`;
+  const permissionQuery = new URLSearchParams({
+    q: REQUIRED_TENANT_SCOPES.join(","),
+    op_from: "openapi",
+    token_type: "tenant",
+  });
+  return {
+    validated: true,
+    checks: [
+      { id: "credentials", status: "passed", title: "应用凭证与机器人", detail: "已验证，机器人已启用" },
+      {
+        id: "permissions",
+        status: "action_required",
+        title: "应用权限与通讯录范围",
+        detail: "开通所需应用身份权限，并确保通讯录范围包含你的账号",
+        actionTitle: "去配置",
+        actionUrl: `${appRoot}/auth?${permissionQuery.toString()}`,
+      },
+      {
+        id: "events",
+        status: "action_required",
+        title: "事件与回调",
+        detail: "选择长连接并添加接收消息、机器人离群和卡片回调",
+        actionTitle: "去配置",
+        actionUrl: `${appRoot}/event`,
+      },
+      {
+        id: "publish",
+        status: "action_required",
+        title: "版本发布",
+        detail: "配置有变更时创建并发布新版本，使权限和事件生效",
+        actionTitle: "去配置",
+        actionUrl: `${appRoot}/version`,
+      },
+    ],
+  };
+}
+
 function isStrictSetupInput(value: unknown): value is { appId: string; appSecret: string; mobile: string } {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
@@ -369,7 +467,12 @@ export async function runInstalledSetup(options: InstalledSetupOptions = {}): Pr
   const prompt = options.prompt ?? promptText;
   const appId = (await prompt("App ID")).trim();
   const appSecret = await (options.promptSecret ?? promptHiddenSecret)();
-  const mobile = normalizeFeishuMobile(await prompt("Feishu Mobile"));
+  let mobile: string;
+  try {
+    mobile = normalizeFeishuMobile(await prompt("Feishu Mobile"));
+  } catch {
+    throw new SetupUserError("invalid_mobile", "手机号格式不正确。中国大陆手机号请输入 11 位数字，海外手机号请包含 + 国家/地区代码。");
+  }
   if (!appId || !appSecret.trim()) throw new Error("App ID, App Secret, and Feishu Mobile are required");
   const requestBotInfo = options.requestBotInfo ?? requestOfficialBotInfo;
   const requestOwnerLookup = options.requestOwnerLookup ?? requestOfficialOwnerLookup;
@@ -381,8 +484,26 @@ export async function runInstalledSetup(options: InstalledSetupOptions = {}): Pr
   const controller = new SetupController({
     keychain,
     robot: {
-      validateCredentials: async (credentials) => parseBotInfo(await requestBotInfo(credentials)),
-      lookupOwnerByMobile: async ({ appId, appSecret, mobile: ownerMobile }) => parseOwnerLookupResponse(await requestOwnerLookup({ appId, appSecret }, ownerMobile)),
+      validateCredentials: async (credentials) => validateBotCredentials(credentials, requestBotInfo),
+      lookupOwnerByMobile: async ({ appId, appSecret, mobile: ownerMobile }) => {
+        let response: unknown;
+        try {
+          response = await requestOwnerLookup({ appId, appSecret }, ownerMobile);
+        } catch {
+          throw new SetupUserError("owner_permission", "无法查询手机号。请开通 contact:user.id:readonly，并确认通讯录权限范围包含你的账号。");
+        }
+        try {
+          return parseOwnerLookupResponse(response);
+        } catch {
+          const code = typeof response === "object" && response !== null && "code" in response
+            ? (response as { code?: unknown }).code
+            : undefined;
+          if (code !== 0) {
+            throw new SetupUserError("owner_permission", "无法查询手机号。请开通 contact:user.id:readonly，并确认通讯录权限范围包含你的账号。");
+          }
+          throw new SetupUserError("owner_not_found", "没有找到唯一账号。请检查手机号，并确认通讯录权限范围包含你的账号。");
+        }
+      },
       confirmOwner: async () => false,
       pauseIngress: async () => undefined,
       resumeIngress: async () => undefined,
@@ -466,10 +587,22 @@ async function restoreInstalledConfig(support: string, configPath: string, conte
 function parseBotInfo(value: unknown): { botOpenId: string } {
   const response = value as { code?: unknown; bot?: { open_id?: unknown; activate_status?: unknown } };
   if (response.code !== 0 || typeof response.bot?.open_id !== "string" || response.bot.open_id === "") {
-    throw new Error("Unable to validate Feishu bot credentials");
+    throw new SetupUserError("credentials", "App ID 或 App Secret 无效，或机器人能力尚未启用。");
   }
-  if (response.bot.activate_status !== 2) throw new Error("Feishu bot is not active in this tenant");
+  if (response.bot.activate_status !== 2) throw new SetupUserError("bot_inactive", "机器人尚未在当前企业启用，请先完成应用发布或管理员审核。");
   return { botOpenId: response.bot.open_id };
+}
+
+async function validateBotCredentials(
+  credentials: { appId: string; appSecret: string },
+  request: (credentials: { appId: string; appSecret: string }) => Promise<unknown>,
+): Promise<{ botOpenId: string }> {
+  try {
+    return parseBotInfo(await request(credentials));
+  } catch (error) {
+    if (error instanceof SetupUserError) throw error;
+    throw new SetupUserError("credentials", "无法验证应用。请检查 App ID、App Secret、网络和机器人能力。");
+  }
 }
 
 async function requestOfficialBotInfo(credentials: { appId: string; appSecret: string }): Promise<unknown> {
@@ -595,16 +728,29 @@ export async function main(argv = process.argv.slice(2), runtime?: ControlRuntim
   }
   if (command === "setup" || command === "replace-bot") {
     if (command === "setup") {
-      const keychain = defaultInstalledKeychain();
-      if (argv.includes("--status")) {
-        process.stdout.write(`${JSON.stringify(await readInstalledSetupStatus(keychain))}\n`);
+      try {
+        const keychain = defaultInstalledKeychain();
+        if (argv.includes("--status")) {
+          process.stdout.write(`${JSON.stringify(await readInstalledSetupStatus(keychain))}\n`);
+          return;
+        }
+        if (argv.includes("--check-json-stdin")) {
+          process.stdout.write(`${JSON.stringify(await runInstalledSetupCheckJson(await readBoundedStdin()))}\n`);
+          return;
+        }
+        const result = argv.includes("--json-stdin")
+          ? await runInstalledSetupJson(await readBoundedStdin(), { keychain })
+          : await runInstalledSetup({ keychain });
+        process.stdout.write(`${JSON.stringify(result)}\n`);
+        return;
+      } catch (error) {
+        const failure = error instanceof SetupUserError
+          ? { code: error.code, message: error.message }
+          : { code: "setup_failed", message: "连接失败，请检查飞书后台配置后重试。" };
+        process.stderr.write(`${JSON.stringify(failure)}\n`);
+        process.exitCode = 1;
         return;
       }
-      const result = argv.includes("--json-stdin")
-        ? await runInstalledSetupJson(await readBoundedStdin(), { keychain })
-        : await runInstalledSetup({ keychain });
-      process.stdout.write(`${JSON.stringify(result)}\n`);
-      return;
     }
     process.stderr.write("replace-bot is not available until the bridge control channel is connected\n");
     process.exitCode = 1;

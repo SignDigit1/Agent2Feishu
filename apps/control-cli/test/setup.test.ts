@@ -14,6 +14,7 @@ import {
   readInstalledSetupStatus,
   runInstalledProject,
   runInstalledSetup,
+  runInstalledSetupCheckJson,
   runInstalledSetupJson,
   type ControlRuntime,
   type RobotSetupGateway,
@@ -115,6 +116,29 @@ function robot(overrides: Partial<RobotSetupGateway> = {}): RobotSetupGateway {
 }
 
 describe("secure setup and robot replacement", () => {
+  it("validates credentials before phone entry and returns app-specific configuration links", async () => {
+    const requestBotInfo = vi.fn(async () => ({ code: 0, bot: { open_id: "ou-bot", activate_status: 2 } }));
+
+    const result = await runInstalledSetupCheckJson(JSON.stringify({ appId: "cli_app", appSecret: "secret-value" }), { requestBotInfo });
+
+    expect(requestBotInfo).toHaveBeenCalledWith({ appId: "cli_app", appSecret: "secret-value" });
+    expect(result.validated).toBe(true);
+    expect(result.checks[0]).toMatchObject({ id: "credentials", status: "passed" });
+    expect(result.checks.find((item) => item.id === "permissions")?.actionUrl).toContain("https://open.feishu.cn/app/cli_app/auth?");
+    expect(result.checks.find((item) => item.id === "permissions")?.actionUrl).toContain("contact%3Auser.id%3Areadonly");
+    expect(result.checks.find((item) => item.id === "events")?.actionUrl).toBe("https://open.feishu.cn/app/cli_app/event");
+    expect(result.checks.find((item) => item.id === "publish")?.actionUrl).toBe("https://open.feishu.cn/app/cli_app/version");
+    expect(JSON.stringify(result)).not.toContain("secret-value");
+  });
+
+  it("rejects malformed setup checks before making a Feishu request", async () => {
+    const requestBotInfo = vi.fn();
+
+    await expect(runInstalledSetupCheckJson(JSON.stringify({ appId: "cli_app", appSecret: "", mobile: "13800138000" }), { requestBotInfo }))
+      .rejects.toThrow("请输入有效的 App ID 和 App Secret");
+    expect(requestBotInfo).not.toHaveBeenCalled();
+  });
+
   it("stages credentials only in Keychain and never writes the secret to config", async () => {
     // Break caught: setup persisting a Feishu App Secret in JSON or process-visible arguments.
     const keychain = new MemoryKeychain();
@@ -364,7 +388,7 @@ describe("secure setup and robot replacement", () => {
       requestBotInfo: async () => ({ code: 0, bot: { open_id: "ou-bot", activate_status: 2 } }),
       requestOwnerLookup: async () => ({ code: 0, data: { user_list: [] } }),
       restart: async () => undefined,
-    })).rejects.toThrow(/Unable to resolve Feishu owner/u);
+    })).rejects.toThrow(/没有找到唯一账号/u);
 
     expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppId)).toBe(false);
     expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppSecret)).toBe(false);

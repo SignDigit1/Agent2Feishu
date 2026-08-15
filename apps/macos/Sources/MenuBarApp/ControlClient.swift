@@ -6,6 +6,39 @@ struct SetupPayload: Codable, Equatable {
     let mobile: String
 }
 
+struct SetupCheckPayload: Codable, Equatable {
+    let appId: String
+    let appSecret: String
+}
+
+enum SetupCheckStatus: String, Codable, Equatable {
+    case passed
+    case actionRequired = "action_required"
+}
+
+struct SetupCheckItem: Codable, Equatable {
+    let id: String
+    let status: SetupCheckStatus
+    let title: String
+    let detail: String
+    let actionTitle: String?
+    let actionUrl: String?
+}
+
+struct SetupGuide: Codable, Equatable {
+    let validated: Bool
+    let checks: [SetupCheckItem]
+
+    static func parse(_ data: Data) throws -> SetupGuide {
+        try JSONDecoder().decode(SetupGuide.self, from: data)
+    }
+}
+
+struct SetupFailure: Codable, Equatable {
+    let code: String
+    let message: String
+}
+
 struct SetupStatus: Codable, Equatable {
     let configured: Bool
 
@@ -30,6 +63,21 @@ struct SetupPresentationState: Equatable {
 
     static func validationFailureMessage(for payload: SetupPayload) -> String? {
         payload.appId.isEmpty || payload.appSecret.isEmpty || payload.mobile.isEmpty ? setupFailureMessage : nil
+    }
+
+    static func credentialsValidationFailureMessage(appId: String, appSecret: String) -> String? {
+        appId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || appSecret.isEmpty
+            ? "请输入 App ID 和 App Secret。"
+            : nil
+    }
+
+    static func setupFailureMessage(for error: Error) -> String {
+        guard case let ControlClientError.failed(_, data) = error,
+              let failure = try? JSONDecoder().decode(SetupFailure.self, from: data),
+              !failure.message.isEmpty else {
+            return setupFailureMessage
+        }
+        return failure.message
     }
 
     mutating func beginSubmission() -> Bool {
@@ -152,6 +200,10 @@ final class ControlClient: @unchecked Sendable {
         SetupInvocation(arguments: ["setup", "--json-stdin"], standardInput: try JSONEncoder().encode(payload))
     }
 
+    static func setupCheckInvocation(for payload: SetupCheckPayload) throws -> SetupInvocation {
+        SetupInvocation(arguments: ["setup", "--check-json-stdin"], standardInput: try JSONEncoder().encode(payload))
+    }
+
     func setupStatus() throws -> SetupStatus {
         try SetupStatus.parse(run(arguments: ["setup", "--status", "--json"]))
     }
@@ -161,6 +213,11 @@ final class ControlClient: @unchecked Sendable {
         guard try SetupStatus.parse(run(arguments: invocation.arguments, standardInput: invocation.standardInput)).configured else {
             throw ControlClientError.setupNotConfigured
         }
+    }
+
+    func checkBot(_ payload: SetupCheckPayload) throws -> SetupGuide {
+        let invocation = try Self.setupCheckInvocation(for: payload)
+        return try SetupGuide.parse(run(arguments: invocation.arguments, standardInput: invocation.standardInput))
     }
 
     func status() throws -> BridgeMenuStatus {

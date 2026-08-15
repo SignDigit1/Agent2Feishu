@@ -207,7 +207,10 @@ it("redacts a real SDK controlled-transport failure in the built setup runtime",
 
   expect(result.code).toBe(1);
   expect(result.stdout).toBe("");
-  expect(result.stderr).toBe("Unable to configure Codex Feishu Sync. Check the Feishu app settings and try again.\n");
+  expect(JSON.parse(result.stderr)).toEqual({
+    code: "owner_permission",
+    message: "无法查询手机号。请开通 contact:user.id:readonly，并确认通讯录权限范围包含你的账号。",
+  });
   for (const output of [result.stdout, result.stderr]) {
     expect(output).not.toContain(fixtureMobile);
     expect(output).not.toContain(fixtureSecret);
