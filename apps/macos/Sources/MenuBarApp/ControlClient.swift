@@ -65,6 +65,14 @@ struct SetupPresentationState: Equatable {
 
     static func shouldAutoPresent(_ status: SetupStatus) -> Bool { !status.configured }
 
+    static func userAuthorizationConfigurationURL(appId: String) -> URL? {
+        let appId = appId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
+        guard !appId.isEmpty,
+              let encodedAppId = appId.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        return URL(string: "https://open.feishu.cn/app/\(encodedAppId)/safe")
+    }
+
     static func validationFailureMessage(for payload: SetupPayload) -> String? {
         payload.appId.isEmpty || payload.appSecret.isEmpty || payload.mobile.isEmpty ? setupFailureMessage : nil
     }

@@ -307,10 +307,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func openUserAuthorizationConfiguration() {
-        let appId = appIdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !appId.isEmpty,
-              let encodedAppId = appId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let url = URL(string: "https://open.feishu.cn/app/\(encodedAppId)/security") else { return }
+        guard let url = SetupPresentationState.userAuthorizationConfigurationURL(appId: appIdField.stringValue) else { return }
         NSWorkspace.shared.open(url)
     }
 

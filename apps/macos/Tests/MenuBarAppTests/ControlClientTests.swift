@@ -79,6 +79,14 @@ final class ControlClientTests: XCTestCase {
         XCTAssertEqual(try SetupStatus.parse(Data(#"{"configured":false}"#.utf8)), SetupStatus(configured: false))
     }
 
+    func testUserAuthorizationOpensTheExactFeishuSafeSettingsPage() {
+        XCTAssertEqual(
+            SetupPresentationState.userAuthorizationConfigurationURL(appId: " cli_example_app_id ")?.absoluteString,
+            "https://open.feishu.cn/app/cli_example_app_id/safe"
+        )
+        XCTAssertNil(SetupPresentationState.userAuthorizationConfigurationURL(appId: ""))
+    }
+
     func testPresentationStatePreventsDuplicateSubmissionAndClearsSensitiveFieldsOnSuccess() {
         // Break caught: two setup processes racing, or native fields retaining a promoted Secret or phone number.
         var state = SetupPresentationState(appSecret: "secret-value", mobile: "13800138000")
