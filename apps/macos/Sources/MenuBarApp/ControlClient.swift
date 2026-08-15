@@ -13,7 +13,8 @@ struct SetupCheckPayload: Codable, Equatable {
 
 enum SetupCheckStatus: String, Codable, Equatable {
     case passed
-    case actionRequired = "action_required"
+    case missing
+    case pending
 }
 
 struct SetupCheckItem: Codable, Equatable {
@@ -32,6 +33,8 @@ struct SetupGuide: Codable, Equatable {
     static func parse(_ data: Data) throws -> SetupGuide {
         try JSONDecoder().decode(SetupGuide.self, from: data)
     }
+
+    var hasBlockingIssues: Bool { checks.contains(where: { $0.status == .missing }) }
 }
 
 struct SetupFailure: Codable, Equatable {

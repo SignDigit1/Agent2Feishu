@@ -14,10 +14,11 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
     private let primaryButton = NSButton(title: "检查并继续", target: nil, action: nil)
     private let backButton = NSButton(title: "返回修改", target: nil, action: nil)
     private var presentationState = SetupPresentationState()
+    private var currentGuide: SetupGuide?
 
     init(client: ControlClient) {
         self.client = client
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 520), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 650, height: 680), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "配置飞书机器人"
         window.center()
         super.init(window: window)
@@ -98,6 +99,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func primaryAction() {
         if guideView.isHidden { checkCredentials() }
+        else if currentGuide?.hasBlockingIssues == true { checkCredentials() }
         else { configureBot() }
     }
 
@@ -126,6 +128,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
 
     private func showGuide(_ guide: SetupGuide) {
         presentationState.finishSubmission(succeeded: false)
+        currentGuide = guide
         guideView.arrangedSubviews.forEach {
             guideView.removeArrangedSubview($0)
             $0.removeFromSuperview()
@@ -137,7 +140,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         let separator = NSBox()
         separator.boxType = .separator
         separator.translatesAutoresizingMaskIntoConstraints = false
-        separator.widthAnchor.constraint(equalToConstant: 564).isActive = true
+        separator.widthAnchor.constraint(equalToConstant: 594).isActive = true
         guideView.addArrangedSubview(separator)
 
         let phoneTitle = NSTextField(labelWithString: "完成以上配置后，输入 owner 的飞书手机号")
@@ -150,24 +153,38 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
 
         credentialsView.isHidden = true
         guideView.isHidden = false
-        titleLabel.stringValue = "2. 完成飞书后台配置"
-        primaryButton.title = "重新检测并连接"
+        titleLabel.stringValue = "2. 飞书后台配置检测"
+        primaryButton.title = guide.hasBlockingIssues ? "重新检测" : "检测手机号并连接"
         primaryButton.isEnabled = true
         backButton.isHidden = false
-        statusLabel.stringValue = "点击“去配置”会打开当前应用的对应后台页面；配置完成后再连接。"
+        statusLabel.stringValue = guide.hasBlockingIssues
+            ? "红色项目需要处理；完成后点击“重新检测”。"
+            : "后台配置已通过；输入手机号后检查通讯录范围并连接。"
         statusLabel.textColor = .secondaryLabelColor
     }
 
     private func makeGuideRow(_ item: SetupCheckItem) -> NSView {
-        let marker = item.status == .passed ? "✓" : "○"
+        let marker: String
+        let color: NSColor
+        switch item.status {
+        case .passed:
+            marker = "✓"
+            color = .systemGreen
+        case .missing:
+            marker = "✕"
+            color = .systemRed
+        case .pending:
+            marker = "…"
+            color = .systemOrange
+        }
         let title = NSTextField(labelWithString: "\(marker)  \(item.title)")
         title.font = .systemFont(ofSize: 13, weight: .medium)
-        title.textColor = item.status == .passed ? .systemGreen : .labelColor
+        title.textColor = color
         let detail = NSTextField(wrappingLabelWithString: item.detail)
         detail.textColor = .secondaryLabelColor
-        detail.maximumNumberOfLines = 2
+        detail.maximumNumberOfLines = 5
         detail.translatesAutoresizingMaskIntoConstraints = false
-        detail.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        detail.widthAnchor.constraint(equalToConstant: 445).isActive = true
         let labels = NSStackView(views: [title, detail])
         labels.orientation = .vertical
         labels.alignment = .leading
@@ -186,7 +203,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         row.distribution = .fill
         row.spacing = 12
         row.translatesAutoresizingMaskIntoConstraints = false
-        row.widthAnchor.constraint(equalToConstant: 564).isActive = true
+        row.widthAnchor.constraint(equalToConstant: 594).isActive = true
         return row
     }
 
@@ -242,6 +259,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func showCredentialsStep() {
+        currentGuide = nil
         credentialsView.isHidden = false
         guideView.isHidden = true
         titleLabel.stringValue = "1. 验证飞书应用"

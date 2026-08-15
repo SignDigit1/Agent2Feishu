@@ -18,7 +18,43 @@ import {
   runInstalledSetupJson,
   type ControlRuntime,
   type RobotSetupGateway,
+  type SetupInspection,
 } from "../src/main.js";
+
+const completeInspection: SetupInspection = {
+  available: true,
+  currentScopes: [
+    "application:application:self_manage",
+    "im:chat:create",
+    "im:chat",
+    "im:chat:readonly",
+    "im:chat:operate_as_owner",
+    "im:message",
+    "im:message:send_as_bot",
+    "im:message.group_at_msg:readonly",
+    "im:resource",
+    "cardkit:card:write",
+    "contact:user.id:readonly",
+  ],
+  onlineVersionId: "oav-live",
+  onlineVersion: "1.0.0",
+  onlineScopes: [
+    "application:application:self_manage",
+    "im:chat:create",
+    "im:chat",
+    "im:chat:readonly",
+    "im:chat:operate_as_owner",
+    "im:message",
+    "im:message:send_as_bot",
+    "im:message.group_at_msg:readonly",
+    "im:resource",
+    "cardkit:card:write",
+    "contact:user.id:readonly",
+  ],
+  onlineEvents: ["im.message.receive_v1", "im.chat.member.bot.deleted_v1"],
+  callbackType: "websocket",
+  callbacks: ["card.action.trigger"],
+};
 
 function localPaths(root: string) {
   return {
@@ -118,17 +154,61 @@ function robot(overrides: Partial<RobotSetupGateway> = {}): RobotSetupGateway {
 describe("secure setup and robot replacement", () => {
   it("validates credentials before phone entry and returns app-specific configuration links", async () => {
     const requestBotInfo = vi.fn(async () => ({ code: 0, bot: { open_id: "ou-bot", activate_status: 2 } }));
+    const inspectApplication = vi.fn(async () => completeInspection);
 
-    const result = await runInstalledSetupCheckJson(JSON.stringify({ appId: "cli_app", appSecret: "secret-value" }), { requestBotInfo });
+    const result = await runInstalledSetupCheckJson(JSON.stringify({ appId: "cli_app", appSecret: "secret-value" }), { requestBotInfo, inspectApplication });
 
     expect(requestBotInfo).toHaveBeenCalledWith({ appId: "cli_app", appSecret: "secret-value" });
+    expect(inspectApplication).toHaveBeenCalledWith({ appId: "cli_app", appSecret: "secret-value" });
     expect(result.validated).toBe(true);
     expect(result.checks[0]).toMatchObject({ id: "credentials", status: "passed" });
+    expect(result.checks.find((item) => item.id === "permissions")).toMatchObject({ status: "passed" });
+    expect(result.checks.find((item) => item.id === "events")).toMatchObject({ status: "passed" });
+    expect(result.checks.find((item) => item.id === "publish")).toMatchObject({ status: "passed", detail: "线上版本 1.0.0 已生效" });
+    expect(result.checks.find((item) => item.id === "owner_lookup")).toMatchObject({ status: "pending" });
     expect(result.checks.find((item) => item.id === "permissions")?.actionUrl).toContain("https://open.feishu.cn/app/cli_app/auth?");
     expect(result.checks.find((item) => item.id === "permissions")?.actionUrl).toContain("contact%3Auser.id%3Areadonly");
     expect(result.checks.find((item) => item.id === "events")?.actionUrl).toBe("https://open.feishu.cn/app/cli_app/event");
     expect(result.checks.find((item) => item.id === "publish")?.actionUrl).toBe("https://open.feishu.cn/app/cli_app/version");
     expect(JSON.stringify(result)).not.toContain("secret-value");
+  });
+
+  it("lists the exact missing permissions and events instead of marking every check as required", async () => {
+    const result = await runInstalledSetupCheckJson(JSON.stringify({ appId: "cli_app", appSecret: "secret-value" }), {
+      requestBotInfo: async () => ({ code: 0, bot: { open_id: "ou-bot", activate_status: 2 } }),
+      inspectApplication: async () => ({
+        ...completeInspection,
+        currentScopes: completeInspection.currentScopes.filter((scope) => scope !== "cardkit:card:write"),
+        onlineScopes: completeInspection.onlineScopes.filter((scope) => scope !== "cardkit:card:write"),
+        onlineEvents: ["im.message.receive_v1"],
+      }),
+    });
+
+    expect(result.checks.find((item) => item.id === "permissions")).toMatchObject({
+      status: "missing",
+      detail: expect.stringContaining("创建与更新卡片（cardkit:card:write）"),
+    });
+    expect(result.checks.find((item) => item.id === "events")).toMatchObject({
+      status: "missing",
+      detail: expect.stringContaining("机器人被移出群（im.chat.member.bot.deleted_v1）"),
+    });
+    expect(result.checks.find((item) => item.id === "publish")).toMatchObject({
+      status: "missing",
+      detail: expect.stringContaining("补齐后请发布新版本"),
+    });
+    expect(result.checks.find((item) => item.id === "credentials")?.status).toBe("passed");
+  });
+
+  it("explains the self-inspection permission when Feishu configuration cannot be read", async () => {
+    const result = await runInstalledSetupCheckJson(JSON.stringify({ appId: "cli_app", appSecret: "secret-value" }), {
+      requestBotInfo: async () => ({ code: 0, bot: { open_id: "ou-bot", activate_status: 2 } }),
+      inspectApplication: async () => ({ ...completeInspection, available: false }),
+    });
+
+    expect(result.checks.find((item) => item.id === "permissions")).toMatchObject({
+      status: "missing",
+      detail: expect.stringContaining("application:application:self_manage"),
+    });
   });
 
   it("rejects malformed setup checks before making a Feishu request", async () => {

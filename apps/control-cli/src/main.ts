@@ -207,8 +207,8 @@ export interface InstalledSetupOptions {
 }
 
 export interface SetupGuideItem {
-  id: "credentials" | "permissions" | "events" | "publish";
-  status: "passed" | "action_required";
+  id: "credentials" | "permissions" | "events" | "publish" | "owner_lookup";
+  status: "passed" | "missing" | "pending";
   title: string;
   detail: string;
   actionTitle?: string;
@@ -222,9 +222,11 @@ export interface SetupGuideResult {
 
 export interface InstalledSetupCheckOptions {
   requestBotInfo?: (credentials: { appId: string; appSecret: string }) => Promise<unknown>;
+  inspectApplication?: (credentials: { appId: string; appSecret: string }) => Promise<SetupInspection>;
 }
 
 const REQUIRED_TENANT_SCOPES = [
+  "application:application:self_manage",
   "im:chat:create",
   "im:chat",
   "im:chat:readonly",
@@ -233,9 +235,40 @@ const REQUIRED_TENANT_SCOPES = [
   "im:message:send_as_bot",
   "im:message.group_at_msg:readonly",
   "im:resource",
-  "cardkit:card",
+  "cardkit:card:write",
   "contact:user.id:readonly",
 ] as const;
+
+const REQUIRED_SCOPE_LABELS: Record<(typeof REQUIRED_TENANT_SCOPES)[number], string> = {
+  "application:application:self_manage": "管理应用自身资源",
+  "im:chat:create": "创建群聊",
+  "im:chat": "获取与更新群组信息",
+  "im:chat:readonly": "获取群组信息",
+  "im:chat:operate_as_owner": "更新应用创建的群",
+  "im:message": "获取群组消息",
+  "im:message:send_as_bot": "以机器人身份发消息",
+  "im:message.group_at_msg:readonly": "接收群聊中 @机器人消息",
+  "im:resource": "获取消息资源",
+  "cardkit:card:write": "创建与更新卡片",
+  "contact:user.id:readonly": "通过手机号获取用户 ID",
+};
+
+const REQUIRED_EVENTS = [
+  { type: "im.message.receive_v1", label: "接收消息" },
+  { type: "im.chat.member.bot.deleted_v1", label: "机器人被移出群" },
+  { type: "card.action.trigger", label: "卡片回调" },
+] as const;
+
+export interface SetupInspection {
+  available: boolean;
+  currentScopes: string[];
+  onlineVersionId: string | null;
+  onlineVersion: string | null;
+  onlineScopes: string[];
+  onlineEvents: string[];
+  callbackType: string | null;
+  callbacks: string[];
+}
 
 class SetupUserError extends Error {
   constructor(readonly code: string, message: string) {
@@ -404,7 +437,8 @@ export async function runInstalledSetupCheckJson(text: string, options: Installe
     throw new SetupUserError("invalid_request", "请输入有效的 App ID 和 App Secret。");
   }
   await validateBotCredentials(parsed, options.requestBotInfo ?? requestOfficialBotInfo);
-  return setupGuideFor(parsed.appId);
+  const inspection = await (options.inspectApplication ?? requestOfficialSetupInspection)(parsed);
+  return setupGuideFor(parsed.appId, inspection);
 }
 
 function isStrictSetupCheckInput(value: unknown): value is { appId: string; appSecret: string } {
@@ -414,40 +448,97 @@ function isStrictSetupCheckInput(value: unknown): value is { appId: string; appS
   return [record.appId, record.appSecret].every((field) => typeof field === "string" && field.trim() !== "");
 }
 
-function setupGuideFor(appId: string): SetupGuideResult {
+function setupGuideFor(appId: string, inspection: SetupInspection): SetupGuideResult {
   const appRoot = `https://open.feishu.cn/app/${encodeURIComponent(appId)}`;
   const permissionQuery = new URLSearchParams({
     q: REQUIRED_TENANT_SCOPES.join(","),
     op_from: "openapi",
     token_type: "tenant",
   });
+  const permissionUrl = `${appRoot}/auth?${permissionQuery.toString()}`;
+  if (!inspection.available) {
+    return {
+      validated: true,
+      checks: [
+        { id: "credentials", status: "passed", title: "应用凭证与机器人", detail: "已验证，机器人已启用" },
+        {
+          id: "permissions",
+          status: "missing",
+          title: "应用权限",
+          detail: "无法读取配置状态。请先开通 管理应用自身资源（application:application:self_manage），然后重新检测。",
+          actionTitle: "去配置",
+          actionUrl: permissionUrl,
+        },
+        { id: "events", status: "pending", title: "事件与回调", detail: "开通上方检测权限后自动检查", actionTitle: "查看配置", actionUrl: `${appRoot}/event` },
+        { id: "publish", status: "pending", title: "线上版本", detail: "开通上方检测权限后自动检查", actionTitle: "查看版本", actionUrl: `${appRoot}/version` },
+        { id: "owner_lookup", status: "pending", title: "手机号与通讯录范围", detail: "输入手机号后通过真实查询接口检查", actionTitle: "查看范围", actionUrl: `${appRoot}/auth` },
+      ],
+    };
+  }
+
+  const effectiveScopes = new Set(inspection.onlineScopes);
+  const currentScopes = new Set(inspection.currentScopes);
+  const missingScopes = REQUIRED_TENANT_SCOPES.filter((scope) => !effectiveScopes.has(scope));
+  const pendingPublishScopes = missingScopes.filter((scope) => currentScopes.has(scope));
+  const effectiveEvents = new Set([
+    ...inspection.onlineEvents,
+    ...inspection.callbacks,
+  ]);
+  const missingEvents = REQUIRED_EVENTS.filter((event) => !effectiveEvents.has(event.type));
+  const permissionDetail = missingScopes.length === 0
+    ? `已开通全部 ${REQUIRED_TENANT_SCOPES.length} 项：${REQUIRED_TENANT_SCOPES.map((scope) => REQUIRED_SCOPE_LABELS[scope]).join("、")}`
+    : `缺少：${missingScopes.map((scope) => `${REQUIRED_SCOPE_LABELS[scope]}（${scope}）`).join("、")}`;
+  const eventDetail = missingEvents.length === 0 && inspection.callbackType === "websocket"
+    ? `已使用长连接并订阅：${REQUIRED_EVENTS.map((event) => `${event.label}（${event.type}）`).join("、")}`
+    : [
+      inspection.callbackType === "websocket" ? null : "未使用长连接",
+      missingEvents.length === 0 ? null : `缺少：${missingEvents.map((event) => `${event.label}（${event.type}）`).join("、")}`,
+    ].filter(Boolean).join("；");
+  const needsPublish = missingScopes.length > 0 || missingEvents.length > 0 || inspection.callbackType !== "websocket";
+  const publishPassed = inspection.onlineVersionId !== null && !needsPublish;
+  const publishDetail = inspection.onlineVersionId === null
+    ? "尚未检测到线上版本，请创建并发布版本"
+    : needsPublish
+      ? pendingPublishScopes.length > 0
+        ? `线上版本 ${inspection.onlineVersion ?? "当前版本"} 尚未包含：${pendingPublishScopes.map((scope) => REQUIRED_SCOPE_LABELS[scope]).join("、")}；补齐后请发布新版本`
+        : `线上版本 ${inspection.onlineVersion ?? "当前版本"} 尚未包含上述全部配置；补齐后请发布新版本`
+      : `线上版本 ${inspection.onlineVersion ?? "已发布"} 已生效`;
+
   return {
     validated: true,
     checks: [
       { id: "credentials", status: "passed", title: "应用凭证与机器人", detail: "已验证，机器人已启用" },
       {
         id: "permissions",
-        status: "action_required",
-        title: "应用权限与通讯录范围",
-        detail: "开通所需应用身份权限，并确保通讯录范围包含你的账号",
-        actionTitle: "去配置",
-        actionUrl: `${appRoot}/auth?${permissionQuery.toString()}`,
+        status: missingScopes.length === 0 ? "passed" : "missing",
+        title: "应用权限",
+        detail: permissionDetail,
+        actionTitle: missingScopes.length === 0 ? "查看权限" : "去配置",
+        actionUrl: permissionUrl,
       },
       {
         id: "events",
-        status: "action_required",
+        status: missingEvents.length === 0 && inspection.callbackType === "websocket" ? "passed" : "missing",
         title: "事件与回调",
-        detail: "选择长连接并添加接收消息、机器人离群和卡片回调",
-        actionTitle: "去配置",
+        detail: eventDetail,
+        actionTitle: missingEvents.length === 0 && inspection.callbackType === "websocket" ? "查看事件" : "去配置",
         actionUrl: `${appRoot}/event`,
       },
       {
         id: "publish",
-        status: "action_required",
-        title: "版本发布",
-        detail: "配置有变更时创建并发布新版本，使权限和事件生效",
-        actionTitle: "去配置",
+        status: publishPassed ? "passed" : "missing",
+        title: "线上版本",
+        detail: publishDetail,
+        actionTitle: publishPassed ? "查看版本" : "去发布",
         actionUrl: `${appRoot}/version`,
+      },
+      {
+        id: "owner_lookup",
+        status: "pending",
+        title: "手机号与通讯录范围",
+        detail: "输入手机号后通过真实查询接口检查该账号是否在通讯录权限范围内",
+        actionTitle: "查看范围",
+        actionUrl: `${appRoot}/auth`,
       },
     ],
   };
@@ -608,6 +699,82 @@ async function validateBotCredentials(
 async function requestOfficialBotInfo(credentials: { appId: string; appSecret: string }): Promise<unknown> {
   const client = new Client({ ...credentials, logger: SILENT_SDK_LOGGER });
   return client.request({ method: "GET", url: "https://open.feishu.cn/open-apis/bot/v3/info" });
+}
+
+async function requestOfficialSetupInspection(credentials: { appId: string; appSecret: string }): Promise<SetupInspection> {
+  const unavailable: SetupInspection = {
+    available: false,
+    currentScopes: [],
+    onlineVersionId: null,
+    onlineVersion: null,
+    onlineScopes: [],
+    onlineEvents: [],
+    callbackType: null,
+    callbacks: [],
+  };
+  try {
+    const client = new Client({ ...credentials, logger: SILENT_SDK_LOGGER });
+    const applicationResponse = await client.application.v6.application.get({
+      path: { app_id: "me" },
+      params: { lang: "zh_cn", user_id_type: "open_id" },
+    });
+    const application = asRecord(asRecord(applicationResponse).data)?.app;
+    if (!isRecordValue(application)) return unavailable;
+    const onlineVersionId = stringValue(application.online_version_id);
+    const callbackInfo = isRecordValue(application.callback_info) ? application.callback_info : {};
+    const base: SetupInspection = {
+      available: true,
+      currentScopes: scopeIds(application.scopes),
+      onlineVersionId,
+      onlineVersion: null,
+      onlineScopes: [],
+      onlineEvents: [],
+      callbackType: stringValue(callbackInfo.callback_type),
+      callbacks: stringArray(callbackInfo.subscribed_callbacks),
+    };
+    if (onlineVersionId === null) return base;
+    const versionResponse = await client.application.v6.applicationAppVersion.get({
+      path: { app_id: "me", version_id: onlineVersionId },
+      params: { lang: "zh_cn", user_id_type: "open_id" },
+    });
+    const version = asRecord(asRecord(versionResponse).data)?.app_version;
+    if (!isRecordValue(version)) return base;
+    return {
+      ...base,
+      onlineVersion: stringValue(version.version),
+      onlineScopes: scopeIds(version.scopes),
+      onlineEvents: Array.isArray(version.event_infos)
+        ? version.event_infos.flatMap((item) => isRecordValue(item) && typeof item.event_type === "string" ? [item.event_type] : [])
+        : [],
+    };
+  } catch {
+    return unavailable;
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return isRecordValue(value) ? value : {};
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function stringValue(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+}
+
+function scopeIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    if (typeof item === "string" && item.length > 0) return [item];
+    if (isRecordValue(item) && typeof item.scope === "string" && item.scope.length > 0) return [item.scope];
+    return [];
+  });
 }
 
 async function promptText(label: string): Promise<string> {

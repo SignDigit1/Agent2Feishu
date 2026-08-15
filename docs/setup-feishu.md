@@ -6,6 +6,7 @@
 
 在“权限管理”中按应用身份开通以下权限点。飞书后台显示名称可能随语言变化，括号内是权限标识：
 
+- 管理应用自身资源，用于配置向导只读检查当前应用的线上权限、事件和版本（`application:application:self_manage`）
 - 创建群聊（`im:chat:create`）
 - 获取与更新群组信息（`im:chat`、`im:chat:readonly`）
 - 更新应用所创建群的群信息（`im:chat:operate_as_owner`）
@@ -13,7 +14,7 @@
 - 以应用身份发消息（`im:message:send_as_bot`）
 - 接收群聊中 @ 机器人的消息（`im:message.group_at_msg:readonly`）
 - 获取消息中的资源文件（`im:resource`）
-- 创建与更新卡片实体（`cardkit:card`）
+- 创建与更新卡片实体（`cardkit:card:write`）
 - 通过手机号获取用户 ID（`contact:user.id:readonly`）
 
 只开通上述实际使用的权限；除通过手机号获取用户 ID 所需的权限外，不要授予其他通讯录、云文档、日历或用户访问令牌权限。创建群、拉机器人进群和更新群名还要求机器人仍在对应群中。
@@ -55,7 +56,7 @@ pnpm --filter @codex-feishu/installer start -- install
 配置窗口采用分步引导：
 
 1. 先填写 App ID 和 App Secret，自动验证应用身份、机器人能力和启用状态。
-2. 验证通过后，窗口显示“应用权限与通讯录范围”“事件与回调”“版本发布”检查项。每项的“去配置”会打开当前 App ID 对应的飞书后台页面；完成后回到窗口继续。
+2. 验证通过后，窗口读取当前应用的线上版本，逐项显示“已通过/缺失/待检测”。应用权限会列出全部必需权限或精确缺项；事件会检查长连接、`im.message.receive_v1`、`im.chat.member.bot.deleted_v1` 和 `card.action.trigger`；版本会显示当前线上版本。每项按钮会打开当前 App ID 对应的飞书后台页面，处理缺项后点击“重新检测”。
 3. 最后输入 owner 的飞书手机号并点击“重新检测并连接”。此时会真实调用手机号查询接口，复检 `contact:user.id:readonly` 和通讯录数据范围；失败时窗口会保留输入并给出对应修复说明。
 
 中国大陆手机号填写 11 位数字；海外手机号必须包含 `+` 开头的国家/地区代码。App Secret 使用原生密码框，只通过子进程 stdin 写入 macOS Keychain，不进入命令参数、配置文件、配置链接或日志。连接成功后会绑定唯一 owner、保存非敏感 bot Open ID，并自动重启后台同步。

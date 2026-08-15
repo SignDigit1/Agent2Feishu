@@ -56,10 +56,11 @@ final class ControlClientTests: XCTestCase {
         XCTAssertFalse(invocation.arguments.joined().contains("secret-value"))
         XCTAssertEqual(try JSONDecoder().decode(SetupCheckPayload.self, from: invocation.standardInput), payload)
 
-        let guide = try SetupGuide.parse(Data(#"{"validated":true,"checks":[{"id":"credentials","status":"passed","title":"应用凭证与机器人","detail":"已验证","actionTitle":null,"actionUrl":null},{"id":"permissions","status":"action_required","title":"应用权限","detail":"开通权限","actionTitle":"去配置","actionUrl":"https://open.feishu.cn/app/cli-app/auth"}]}"#.utf8))
+        let guide = try SetupGuide.parse(Data(#"{"validated":true,"checks":[{"id":"credentials","status":"passed","title":"应用凭证与机器人","detail":"已验证","actionTitle":null,"actionUrl":null},{"id":"permissions","status":"missing","title":"应用权限","detail":"缺少权限","actionTitle":"去配置","actionUrl":"https://open.feishu.cn/app/cli-app/auth"},{"id":"owner_lookup","status":"pending","title":"手机号","detail":"待检测","actionTitle":null,"actionUrl":null}]}"#.utf8))
         XCTAssertTrue(guide.validated)
-        XCTAssertEqual(guide.checks.map(\.status), [.passed, .actionRequired])
-        XCTAssertEqual(guide.checks.last?.actionTitle, "去配置")
+        XCTAssertTrue(guide.hasBlockingIssues)
+        XCTAssertEqual(guide.checks.map(\.status), [.passed, .missing, .pending])
+        XCTAssertEqual(guide.checks[1].actionTitle, "去配置")
     }
 
     func testSetupFailureUsesStructuredRedactedMessage() {
