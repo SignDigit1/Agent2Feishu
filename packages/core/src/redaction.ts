@@ -17,6 +17,58 @@ const windowsPathSegment = "(?:\\\\ |[^\\s\\\"'`<>()[\\]{}\\\\])+";
 const windowsAbsolutePath = new RegExp(String.raw`\b[A-Za-z]:\\(?:${windowsPathSegment}\\)*${windowsPathSegment}`, "g");
 const codexAnnotation = /:codex-annotation\{index="\d+"\}[ \t]*/g;
 const codexCitation = /\uE200(?:cite|filecite)\uE202[^\uE201\r\n]*\uE201/g;
+const responseAnnotationsHeader = "# Response annotations:";
+const responseAnnotationsTag = "<response-annotations>";
+const responseAnnotationsCloseTag = "</response-annotations>";
+const myRequestHeader = "## My request:";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function compactReference(value: string): string {
+  const compact = value.replace(/\s+/gu, " ").trim();
+  return compact.length <= 160 ? compact : `${compact.slice(0, 159)}…`;
+}
+
+function renderResponseAnnotations(value: string): string {
+  const leadingWhitespace = value.match(/^\s*/u)?.[0] ?? "";
+  const input = value.slice(leadingWhitespace.length);
+  if (!input.startsWith(responseAnnotationsHeader)) return value;
+
+  const requestIndex = input.indexOf(myRequestHeader);
+  const annotationRegion = requestIndex === -1 ? input : input.slice(0, requestIndex);
+  const request = requestIndex === -1 ? "" : input.slice(requestIndex + myRequestHeader.length).trim();
+  const openIndex = annotationRegion.indexOf(responseAnnotationsTag);
+  const closeIndex = annotationRegion.indexOf(responseAnnotationsCloseTag, openIndex + responseAnnotationsTag.length);
+  const jsonRegion = openIndex === -1
+    ? ""
+    : annotationRegion.slice(
+      openIndex + responseAnnotationsTag.length,
+      closeIndex === -1 ? annotationRegion.length : closeIndex,
+    );
+  const arrayStart = jsonRegion.indexOf("[");
+  const arrayEnd = jsonRegion.lastIndexOf("]");
+  const rendered: string[] = [];
+
+  if (arrayStart !== -1 && arrayEnd > arrayStart) {
+    try {
+      const parsed: unknown = JSON.parse(jsonRegion.slice(arrayStart, arrayEnd + 1));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!isRecord(item) || typeof item.annotation !== "string" || item.annotation.trim().length === 0) continue;
+          const reference = typeof item.text === "string" ? compactReference(item.text) : "";
+          rendered.push(reference.length === 0 ? item.annotation.trim() : `↪ 引用：${reference}\n${item.annotation.trim()}`);
+        }
+      }
+    } catch {
+      // Malformed Codex transport metadata is omitted instead of exposed to Feishu.
+    }
+  }
+
+  if (request.length > 0) rendered.push(request);
+  return rendered.join("\n\n");
+}
 
 function decodedBasename(path: string): string {
   try {
@@ -27,7 +79,7 @@ function decodedBasename(path: string): string {
 }
 
 export function redactForFeishu(value: string): string {
-  return value
+  return renderResponseAnnotations(value)
     .replace(codexAnnotation, "")
     .replace(codexCitation, "")
     .replace(localFileUrl, (_match, path: string) => decodedBasename(path))

@@ -60,4 +60,16 @@ describe("redactForFeishu", () => {
       redactForFeishu(':codex-annotation{index="1"} 这是引用后的回答。\n依据资料citeturn1search0，继续说明。'),
     ).toBe("这是引用后的回答。\n依据资料，继续说明。");
   });
+
+  it("renders Codex response annotations as a compact quoted user message", () => {
+    expect(redactForFeishu(`# Response annotations:
+Each item contains internal Codex transport instructions.
+<response-annotations>
+[{"text":"已改好并部署：","annotation":"测试下飞书引用"}]
+</response-annotations>
+
+## My request:
+
+还是一堆奇奇怪怪的`)).toBe("↪ 引用：已改好并部署：\n测试下飞书引用\n\n还是一堆奇奇怪怪的");
+  });
 });
