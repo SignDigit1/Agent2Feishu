@@ -143,7 +143,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         separator.widthAnchor.constraint(equalToConstant: 594).isActive = true
         guideView.addArrangedSubview(separator)
 
-        let phoneTitle = NSTextField(labelWithString: "完成以上配置后，输入 owner 的飞书手机号")
+        let phoneTitle = NSTextField(labelWithString: "完成以上配置后，输入飞书手机号")
         phoneTitle.font = .systemFont(ofSize: 13, weight: .medium)
         let phoneRow = NSGridView(views: [[NSTextField(labelWithString: "飞书手机号"), mobileField]])
         phoneRow.column(at: 0).xPlacement = .trailing
