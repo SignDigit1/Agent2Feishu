@@ -56,11 +56,14 @@ final class ControlClientTests: XCTestCase {
         XCTAssertFalse(invocation.arguments.joined().contains("secret-value"))
         XCTAssertEqual(try JSONDecoder().decode(SetupCheckPayload.self, from: invocation.standardInput), payload)
 
-        let guide = try SetupGuide.parse(Data(#"{"validated":true,"checks":[{"id":"credentials","status":"passed","title":"应用凭证与机器人","detail":"已验证","actionTitle":null,"actionUrl":null},{"id":"permissions","status":"missing","title":"应用权限","detail":"缺少权限","actionTitle":"去配置","actionUrl":"https://open.feishu.cn/app/cli-app/auth"},{"id":"owner_lookup","status":"pending","title":"手机号","detail":"待检测","actionTitle":null,"actionUrl":null}]}"#.utf8))
+        let guide = try SetupGuide.parse(Data(#"{"validated":true,"checks":[{"id":"credentials","status":"passed","title":"应用凭证与机器人","detail":"已验证","actionTitle":null,"actionUrl":null},{"id":"events","status":"warning","title":"事件与回调","detail":"缺少可选事件","actionTitle":"查看事件","actionUrl":"https://open.feishu.cn/app/cli-app/event"},{"id":"permissions","status":"missing","title":"应用权限","detail":"缺少权限","actionTitle":"去配置","actionUrl":"https://open.feishu.cn/app/cli-app/auth"},{"id":"owner_lookup","status":"pending","title":"手机号","detail":"待检测","actionTitle":null,"actionUrl":null}]}"#.utf8))
         XCTAssertTrue(guide.validated)
         XCTAssertTrue(guide.hasBlockingIssues)
-        XCTAssertEqual(guide.checks.map(\.status), [.passed, .missing, .pending])
-        XCTAssertEqual(guide.checks[1].actionTitle, "去配置")
+        XCTAssertEqual(guide.checks.map(\.status), [.passed, .warning, .missing, .pending])
+        XCTAssertEqual(guide.checks[2].actionTitle, "去配置")
+
+        let warningsOnly = SetupGuide(validated: true, checks: [guide.checks[1], guide.checks[3]])
+        XCTAssertFalse(warningsOnly.hasBlockingIssues)
     }
 
     func testSetupFailureUsesStructuredRedactedMessage() {

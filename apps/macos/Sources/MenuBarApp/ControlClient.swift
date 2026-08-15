@@ -14,6 +14,7 @@ struct SetupCheckPayload: Codable, Equatable {
 enum SetupCheckStatus: String, Codable, Equatable {
     case passed
     case missing
+    case warning
     case pending
 }
 

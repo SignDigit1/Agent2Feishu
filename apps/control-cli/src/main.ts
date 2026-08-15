@@ -207,8 +207,8 @@ export interface InstalledSetupOptions {
 }
 
 export interface SetupGuideItem {
-  id: "credentials" | "permissions" | "events" | "publish" | "owner_lookup";
-  status: "passed" | "missing" | "pending";
+  id: "credentials" | "permissions" | "events" | "owner_lookup";
+  status: "passed" | "missing" | "warning" | "pending";
   title: string;
   detail: string;
   actionTitle?: string;
@@ -255,8 +255,11 @@ const REQUIRED_SCOPE_LABELS: Record<(typeof REQUIRED_TENANT_SCOPES)[number], str
 
 const REQUIRED_EVENTS = [
   { type: "im.message.receive_v1", label: "接收消息" },
-  { type: "im.chat.member.bot.deleted_v1", label: "机器人被移出群" },
   { type: "card.action.trigger", label: "卡片回调" },
+] as const;
+
+const OPTIONAL_EVENTS = [
+  { type: "im.chat.member.bot.deleted_v1", label: "机器人被移出群" },
 ] as const;
 
 export interface SetupInspection {
@@ -470,39 +473,36 @@ function setupGuideFor(appId: string, inspection: SetupInspection): SetupGuideRe
           actionUrl: permissionUrl,
         },
         { id: "events", status: "pending", title: "事件与回调", detail: "开通上方检测权限后自动检查", actionTitle: "查看配置", actionUrl: `${appRoot}/event` },
-        { id: "publish", status: "pending", title: "线上版本", detail: "开通上方检测权限后自动检查", actionTitle: "查看版本", actionUrl: `${appRoot}/version` },
         { id: "owner_lookup", status: "pending", title: "手机号与通讯录范围", detail: "输入手机号后通过真实查询接口检查", actionTitle: "查看范围", actionUrl: `${appRoot}/auth` },
       ],
     };
   }
 
   const effectiveScopes = new Set(inspection.onlineScopes);
-  const currentScopes = new Set(inspection.currentScopes);
   const missingScopes = REQUIRED_TENANT_SCOPES.filter((scope) => !effectiveScopes.has(scope));
-  const pendingPublishScopes = missingScopes.filter((scope) => currentScopes.has(scope));
   const effectiveEvents = new Set([
     ...inspection.onlineEvents,
     ...inspection.callbacks,
   ]);
   const missingEvents = REQUIRED_EVENTS.filter((event) => !effectiveEvents.has(event.type));
+  const missingOptionalEvents = OPTIONAL_EVENTS.filter((event) => !effectiveEvents.has(event.type));
   const permissionDetail = missingScopes.length === 0
     ? `已开通全部 ${REQUIRED_TENANT_SCOPES.length} 项：${REQUIRED_TENANT_SCOPES.map((scope) => REQUIRED_SCOPE_LABELS[scope]).join("、")}`
     : `缺少：${missingScopes.map((scope) => `${REQUIRED_SCOPE_LABELS[scope]}（${scope}）`).join("、")}`;
-  const eventDetail = missingEvents.length === 0 && inspection.callbackType === "websocket"
-    ? `已使用长连接并订阅：${REQUIRED_EVENTS.map((event) => `${event.label}（${event.type}）`).join("、")}`
-    : [
+  const coreEventsPassed = missingEvents.length === 0 && inspection.callbackType === "websocket";
+  const eventStatus: SetupGuideItem["status"] = !coreEventsPassed
+    ? "missing"
+    : missingOptionalEvents.length > 0
+      ? "warning"
+      : "passed";
+  const eventDetail = !coreEventsPassed
+    ? [
       inspection.callbackType === "websocket" ? null : "未使用长连接",
       missingEvents.length === 0 ? null : `缺少：${missingEvents.map((event) => `${event.label}（${event.type}）`).join("、")}`,
-    ].filter(Boolean).join("；");
-  const needsPublish = missingScopes.length > 0 || missingEvents.length > 0 || inspection.callbackType !== "websocket";
-  const publishPassed = inspection.onlineVersionId !== null && !needsPublish;
-  const publishDetail = inspection.onlineVersionId === null
-    ? "尚未检测到线上版本，请创建并发布版本"
-    : needsPublish
-      ? pendingPublishScopes.length > 0
-        ? `线上版本 ${inspection.onlineVersion ?? "当前版本"} 尚未包含：${pendingPublishScopes.map((scope) => REQUIRED_SCOPE_LABELS[scope]).join("、")}；补齐后请发布新版本`
-        : `线上版本 ${inspection.onlineVersion ?? "当前版本"} 尚未包含上述全部配置；补齐后请发布新版本`
-      : `线上版本 ${inspection.onlineVersion ?? "已发布"} 已生效`;
+    ].filter(Boolean).join("；")
+    : missingOptionalEvents.length > 0
+      ? `核心事件已通过；可选事件未订阅：${missingOptionalEvents.map((event) => `${event.label}（${event.type}）`).join("、")}。仅影响机器人离群后的自动清理，不影响正常收发。`
+      : `已使用长连接并订阅核心事件；可选的机器人离群清理事件也已订阅。`;
 
   return {
     validated: true,
@@ -518,19 +518,11 @@ function setupGuideFor(appId: string, inspection: SetupInspection): SetupGuideRe
       },
       {
         id: "events",
-        status: missingEvents.length === 0 && inspection.callbackType === "websocket" ? "passed" : "missing",
+        status: eventStatus,
         title: "事件与回调",
         detail: eventDetail,
-        actionTitle: missingEvents.length === 0 && inspection.callbackType === "websocket" ? "查看事件" : "去配置",
+        actionTitle: coreEventsPassed ? "查看事件" : "去配置",
         actionUrl: `${appRoot}/event`,
-      },
-      {
-        id: "publish",
-        status: publishPassed ? "passed" : "missing",
-        title: "线上版本",
-        detail: publishDetail,
-        actionTitle: publishPassed ? "查看版本" : "去发布",
-        actionUrl: `${appRoot}/version`,
       },
       {
         id: "owner_lookup",

@@ -26,7 +26,7 @@
 订阅：
 
 - 接收消息 `im.message.receive_v1`
-- 机器人被移出群 `im.chat.member.bot.deleted_v1`
+- 机器人被移出群 `im.chat.member.bot.deleted_v1`（可选；缺少时仅警告，只影响离群后的自动清理）
 - 卡片回传交互（Card JSON 2.0 卡片回调）
 
 发布一个包含上述权限和订阅的应用版本，并等待管理员审核生效。
@@ -56,7 +56,7 @@ pnpm --filter @codex-feishu/installer start -- install
 配置窗口采用分步引导：
 
 1. 先填写 App ID 和 App Secret，自动验证应用身份、机器人能力和启用状态。
-2. 验证通过后，窗口读取当前应用的线上版本，逐项显示“已通过/缺失/待检测”。应用权限会列出全部必需权限或精确缺项；事件会检查长连接、`im.message.receive_v1`、`im.chat.member.bot.deleted_v1` 和 `card.action.trigger`；版本会显示当前线上版本。每项按钮会打开当前 App ID 对应的飞书后台页面，处理缺项后点击“重新检测”。
+2. 验证通过后，窗口逐项显示“已通过/缺失/警告/待检测”。应用权限会列出全部必需权限或精确缺项；事件会检查长连接、核心的 `im.message.receive_v1` 和 `card.action.trigger`。缺少可选的 `im.chat.member.bot.deleted_v1` 只显示警告，不阻止连接。每项按钮会打开当前 App ID 对应的飞书后台页面，处理核心缺项后点击“重新检测”。
 3. 最后输入 owner 的飞书手机号并点击“重新检测并连接”。此时会真实调用手机号查询接口，复检 `contact:user.id:readonly` 和通讯录数据范围；失败时窗口会保留输入并给出对应修复说明。
 
 中国大陆手机号填写 11 位数字；海外手机号必须包含 `+` 开头的国家/地区代码。App Secret 使用原生密码框，只通过子进程 stdin 写入 macOS Keychain，不进入命令参数、配置文件、配置链接或日志。连接成功后会绑定唯一 owner、保存非敏感 bot Open ID，并自动重启后台同步。

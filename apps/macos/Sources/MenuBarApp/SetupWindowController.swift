@@ -46,7 +46,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
     private func configureContent(in window: NSWindow) {
         titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
 
-        let explanation = NSTextField(wrappingLabelWithString: "先验证应用身份，再引导完成权限、事件和版本配置。App Secret 只发送给本机配置进程。")
+        let explanation = NSTextField(wrappingLabelWithString: "先验证应用身份，再检查权限和核心事件。App Secret 只发送给本机配置进程。")
         explanation.textColor = .secondaryLabelColor
 
         let form = NSGridView(views: [
@@ -173,6 +173,9 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         case .missing:
             marker = "✕"
             color = .systemRed
+        case .warning:
+            marker = "!"
+            color = .systemOrange
         case .pending:
             marker = "…"
             color = .systemOrange
