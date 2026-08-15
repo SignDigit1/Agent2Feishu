@@ -49,7 +49,7 @@ function nestedString(value: unknown, keys: string[]): string | null {
 }
 
 function noActiveTurn(error: string | undefined): boolean {
-  return typeof error === "string" && /(?:does not have|without|no) an? active turn|no active turn/i.test(error);
+  return typeof error === "string" && /(?:does not have|without|no) an? active turn|no active turn|active turn already ended|is not being streamed/i.test(error);
 }
 
 function definitelyNotIssued(error: string | undefined): boolean {

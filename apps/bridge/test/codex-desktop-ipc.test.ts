@@ -62,7 +62,7 @@ describe("CodexDesktopIpcDelivery", () => {
   it("starts a desktop-owned idle thread when steering is definitely rejected", async () => {
     const request = vi.fn()
       .mockResolvedValueOnce({ resultType: "success", result: {}, handledByClientId: "owner-1" })
-      .mockResolvedValueOnce({ resultType: "error", error: "Conversation thr-1 does not have an active turn." })
+      .mockResolvedValueOnce({ resultType: "error", error: "Conversation thr-1 is not being streamed." })
       .mockResolvedValueOnce({ resultType: "success", result: { result: { turn: { id: "turn-new" } } } });
     const delivery = new CodexDesktopIpcDelivery({ request });
 
