@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   FeishuHistoryPoller,
   createOfficialFeishuHistoryApi,
+  createOfficialFeishuQuotedMessageResolver,
   type FeishuHistoryItem,
 } from "../src/feishu-history-poller.js";
 
@@ -27,9 +28,11 @@ function textMessage(input: {
   senderId?: string;
   mentionBot?: boolean;
   text?: string;
+  parentId?: string;
 }): FeishuHistoryItem {
   return {
     message_id: input.messageId,
+    ...(input.parentId === undefined ? {} : { parent_id: input.parentId }),
     chat_id: "oc-active",
     msg_type: "text",
     create_time: String(input.createdAt),
@@ -118,6 +121,53 @@ describe("FeishuHistoryPoller", () => {
       attachments: [],
     });
     await poller.close();
+  });
+
+  it("preserves quoted-message context in the history fallback", async () => {
+    const onMessage = vi.fn(async () => undefined);
+    const resolveQuotedMessage = vi.fn(async () => "历史引用");
+    const poller = new FeishuHistoryPoller({
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      mappingLookup: { findActiveThreadByChatId: () => ({ threadId: "thr-active", chatId: "oc-active", projectKey: "p-active" }) },
+      listActiveChatIds: () => ["oc-active"],
+      listMessages: vi.fn(async () => ({
+        items: [textMessage({ messageId: "om-quoted", parentId: "om-parent", createdAt: 10_000 })],
+        hasMore: false,
+      })),
+      resolveQuotedMessage,
+      onMessage,
+      now: () => 10_000,
+      timers: new ManualTimers(),
+    });
+
+    await poller.start();
+    await poller.flush();
+
+    expect(resolveQuotedMessage).toHaveBeenCalledWith("om-parent");
+    expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({
+      text: "引用的飞书消息：\n> 历史引用\n\n当前输入：\n测试",
+    }));
+    await poller.close();
+  });
+
+  it("reads the visible body from a quoted Codex reply card", async () => {
+    const get = vi.fn(async () => ({
+      code: 0,
+      data: { items: [{
+        msg_type: "interactive",
+        body: { content: JSON.stringify({
+          body: { elements: [{ tag: "markdown", element_id: "reply_body", content: "quoted Codex reply" }] },
+        }) },
+      }] },
+    }));
+    const resolve = createOfficialFeishuQuotedMessageResolver({ im: { v1: { message: { get } } } } as never);
+
+    await expect(resolve("om-parent")).resolves.toBe("quoted Codex reply");
+    expect(get).toHaveBeenCalledWith({
+      path: { message_id: "om-parent" },
+      params: { user_id_type: "open_id", card_msg_content_type: "user_card_content" },
+    });
   });
 
   it("deduplicates overlapping pages by message id", async () => {

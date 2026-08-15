@@ -1,4 +1,5 @@
 import type { InboundFeishuMessage } from "@codex-feishu/core/contracts";
+import { prependQuotedFeishuMessage } from "@codex-feishu/feishu/channel";
 import { admitMessage, type ActiveChatMappingLookup } from "@codex-feishu/feishu/policy";
 import type { Client } from "@larksuiteoapi/node-sdk";
 
@@ -7,9 +8,12 @@ const HISTORY_OVERLAP_MS = 60_000;
 const SEEN_RETENTION_MS = 2 * HISTORY_OVERLAP_MS;
 const MAX_PAGES_PER_CHAT = 10;
 const MAX_MESSAGE_AGE_MS = 12 * 60 * 60 * 1_000;
+const MAX_QUOTED_TEXT_CHARS = 12_000;
 
 export interface FeishuHistoryItem {
   message_id?: string;
+  root_id?: string;
+  parent_id?: string;
   chat_id?: string;
   msg_type?: string;
   create_time?: string;
@@ -51,6 +55,7 @@ export interface FeishuHistoryPollerOptions {
   mappingLookup: ActiveChatMappingLookup;
   listActiveChatIds(): string[];
   listMessages(input: FeishuHistoryQuery): Promise<FeishuHistoryPage>;
+  resolveQuotedMessage?(messageId: string): Promise<string | null>;
   onMessage(message: InboundFeishuMessage): Promise<void> | void;
   now?: () => number;
   intervalMs?: number;
@@ -60,6 +65,69 @@ export interface FeishuHistoryPollerOptions {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parsedContent(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+function findCardText(value: unknown, elementId: string): string | null {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findCardText(item, elementId);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (!isRecord(value)) return null;
+  if (value.element_id === elementId && typeof value.content === "string" && value.content.trim().length > 0) {
+    return value.content.trim();
+  }
+  for (const child of Object.values(value)) {
+    const found = findCardText(child, elementId);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function richTextRows(value: unknown): string | null {
+  if (!Array.isArray(value)) return null;
+  const rows = value.flatMap((row) => {
+    if (!Array.isArray(row)) return [];
+    const text = row.flatMap((element) => {
+      if (!isRecord(element)) return [];
+      if ((element.tag === "text" || element.tag === "md" || element.tag === "a" || element.tag === "code_block") && typeof element.text === "string") {
+        return [element.text];
+      }
+      return [];
+    }).join("").trim();
+    return text.length === 0 ? [] : [text];
+  });
+  return rows.length === 0 ? null : rows.join("\n");
+}
+
+function quotedMessageText(item: FeishuHistoryItem): string | null {
+  if (typeof item.body?.content !== "string") return null;
+  const content = parsedContent(item.body.content);
+  let text: string | null = null;
+  if (item.msg_type === "text" && isRecord(content) && typeof content.text === "string") {
+    text = content.text;
+  } else if (item.msg_type === "post" && isRecord(content)) {
+    const localized = isRecord(content.zh_cn) ? content.zh_cn : content;
+    text = richTextRows(localized.content_v2) ?? richTextRows(localized.content);
+  } else if (item.msg_type === "interactive" && isRecord(content)) {
+    text = findCardText(content, "reply_body");
+    if (text === null && isRecord(content.config) && isRecord(content.config.summary) && typeof content.config.summary.content === "string") {
+      text = content.config.summary.content;
+    }
+  }
+  if (text === null || text.trim().length === 0) return null;
+  const trimmed = text.trim();
+  return trimmed.length <= MAX_QUOTED_TEXT_CHARS ? trimmed : `${trimmed.slice(0, MAX_QUOTED_TEXT_CHARS - 1)}…`;
 }
 
 function messageText(item: FeishuHistoryItem, botOpenId: string): string | null {
@@ -205,7 +273,18 @@ export class FeishuHistoryPoller {
           this.#seen.set(message.messageId, message.createdAt);
           continue;
         }
-        await this.#options.onMessage(message);
+        let delivered = message;
+        if (typeof item.parent_id === "string" && item.parent_id.length > 0 && this.#options.resolveQuotedMessage !== undefined) {
+          try {
+            const quotedText = await this.#options.resolveQuotedMessage(item.parent_id);
+            if (quotedText !== null && quotedText.trim().length > 0) {
+              delivered = { ...message, text: prependQuotedFeishuMessage(message.text, quotedText) };
+            }
+          } catch {
+            // History fallback keeps the current input when quote lookup fails.
+          }
+        }
+        await this.#options.onMessage(delivered);
         this.#seen.set(message.messageId, message.createdAt);
       }
       if (!response.hasMore || response.pageToken === undefined || visitedTokens.has(response.pageToken)) break;
@@ -241,5 +320,19 @@ export function createOfficialFeishuHistoryApi(client: Pick<Client, "im">): {
         ...(response.data?.page_token === undefined ? {} : { pageToken: response.data.page_token }),
       };
     },
+  };
+}
+
+export function createOfficialFeishuQuotedMessageResolver(client: Pick<Client, "im">): (messageId: string) => Promise<string | null> {
+  return async (messageId) => {
+    const response = await client.im.v1.message.get({
+      path: { message_id: messageId },
+      params: { user_id_type: "open_id", card_msg_content_type: "user_card_content" },
+    });
+    if (response.code !== undefined && response.code !== 0) {
+      throw new Error(`Feishu quoted message lookup failed (${response.code})`);
+    }
+    const item = response.data?.items?.[0];
+    return item === undefined ? null : quotedMessageText(item);
   };
 }

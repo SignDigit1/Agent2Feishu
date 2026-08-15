@@ -143,7 +143,10 @@ function recordedMessage(eventId: string, messageId: string, chatId = "oc-mapped
   };
 }
 
-function createHarness(overrides: { now?: () => number } = {}) {
+function createHarness(overrides: {
+  now?: () => number;
+  resolveQuotedMessage?: (messageId: string) => Promise<string | null>;
+} = {}) {
   const transport = new RecordedTransport();
   const messages: unknown[] = [];
   const cardActions: unknown[] = [];
@@ -163,6 +166,7 @@ function createHarness(overrides: { now?: () => number } = {}) {
     },
     transportFactory: () => transport,
     now: overrides.now ?? (() => 2_000_000),
+    resolveQuotedMessage: overrides.resolveQuotedMessage,
     handlers: {
       message(message) {
         messages.push(message);
@@ -212,6 +216,34 @@ describe("FeishuChannelAdapter", () => {
         attachments: [],
       },
     ]);
+  });
+
+  it("resolves a replied-to Feishu message and includes it in the Codex input", async () => {
+    const resolveQuotedMessage = vi.fn(async () => "quoted answer\nsecond line");
+    const { adapter, transport, messages } = createHarness({ resolveQuotedMessage });
+    await adapter.connect();
+    const payload = recordedMessage("evt-quote-1", "om-quote-1");
+    payload.event.message.parent_id = "om-parent-1";
+
+    await transport.emit("message", payload);
+
+    expect(resolveQuotedMessage).toHaveBeenCalledWith("om-parent-1");
+    expect(messages).toEqual([expect.objectContaining({
+      text: "引用的飞书消息：\n> quoted answer\n> second line\n\n当前输入：\nrun tests",
+    })]);
+  });
+
+  it("still delivers the current input when quoted-message lookup fails", async () => {
+    const { adapter, transport, messages } = createHarness({
+      resolveQuotedMessage: vi.fn(async () => { throw new Error("temporary lookup failure"); }),
+    });
+    await adapter.connect();
+    const payload = recordedMessage("evt-quote-failed", "om-quote-failed");
+    payload.event.message.parent_id = "om-parent-failed";
+
+    await transport.emit("message", payload);
+
+    expect(messages).toEqual([expect.objectContaining({ text: "run tests" })]);
   });
 
   it.each([

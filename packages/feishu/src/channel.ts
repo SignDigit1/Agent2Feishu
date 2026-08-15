@@ -70,8 +70,17 @@ export interface FeishuChannelAdapterOptions {
   mappingLookup: ActiveChatMappingLookup;
   handlers?: FeishuChannelHandlers;
   now?: () => number;
+  resolveQuotedMessage?(messageId: string): Promise<string | null>;
   normalizeMessage?: typeof normalize;
   transportFactory?: (credentials: { appId: string; appSecret: string }) => FeishuChannelTransport;
+}
+
+export function prependQuotedFeishuMessage(text: string, quotedText: string): string {
+  const quote = quotedText.trim().split(/\r?\n/u).map((line) => `> ${line}`).join("\n");
+  const current = text.trim();
+  return current.length === 0
+    ? `引用的飞书消息：\n${quote}`
+    : `引用的飞书消息：\n${quote}\n\n当前输入：\n${current}`;
 }
 
 interface EventEnvelope {
@@ -318,6 +327,17 @@ export class FeishuChannelAdapter {
       maxAgeMs: TWELVE_HOURS_MS,
     });
     if (!admission.accepted) return;
+    const parentMessageId = requiredString(raw.message.parent_id);
+    if (parentMessageId !== null && this.#options.resolveQuotedMessage !== undefined) {
+      try {
+        const quotedText = await this.#options.resolveQuotedMessage(parentMessageId);
+        if (quotedText !== null && quotedText.trim().length > 0) {
+          message.text = prependQuotedFeishuMessage(message.text, quotedText);
+        }
+      } catch {
+        // Quoted-message context is best-effort; current input must still arrive.
+      }
+    }
     await this.#dispatchOnce([`event:${eventId}`, `message:${message.messageId}`], message.chatId, async () => {
       await this.#options.handlers?.message?.(message);
     });

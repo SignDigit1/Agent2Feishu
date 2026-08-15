@@ -32,7 +32,11 @@ import { bridgeRuntimePaths, type BridgeRuntimePaths } from "./runtime-paths.js"
 import { startDailyDatabaseMaintenance } from "./diagnostics.js";
 import { CredentialManager, KeychainHelperClient, type CredentialStore } from "./credentials.js";
 import { FeishuUserAuth } from "./feishu-user-auth.js";
-import { FeishuHistoryPoller, createOfficialFeishuHistoryApi } from "./feishu-history-poller.js";
+import {
+  FeishuHistoryPoller,
+  createOfficialFeishuHistoryApi,
+  createOfficialFeishuQuotedMessageResolver,
+} from "./feishu-history-poller.js";
 import { CodexDesktopIpcDelivery, type DesktopIpcDeliveryRequest, type DesktopIpcDeliveryResult } from "./codex-desktop-ipc.js";
 import {
   readNotificationMode,
@@ -260,6 +264,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       onMuteError: () => options.warn?.("Unable to mute the Feishu task chat; message delivery continues"),
     });
     const sendApprovalCard = createOfficialApprovalCardSender(client);
+    const resolveQuotedMessage = createOfficialFeishuQuotedMessageResolver(client);
     // Acquire/start the process-singleton Hook IPC first. Inbound recovery
     // below then has the same lifetime boundary as the owning bridge process.
     running = await (options.startBridge ?? startBridge)({
@@ -324,6 +329,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       ownerOpenId: options.ownerOpenId,
       botOpenId: options.botOpenId,
       mappingLookup: store,
+      resolveQuotedMessage,
       handlers: {
         message: handleInboundMessage,
         cardAction: async (action) => {
@@ -353,6 +359,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       mappingLookup: store,
       listActiveChatIds: () => store.listActiveChatIds(),
       listMessages: (input) => historyApi.listMessages(input),
+      resolveQuotedMessage,
       onMessage: handleInboundMessage,
       warn: options.warn,
     });
