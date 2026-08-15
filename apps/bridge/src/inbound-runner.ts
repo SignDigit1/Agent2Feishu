@@ -90,7 +90,7 @@ export interface InboundRunnerOptions {
       | { type: "readOnly"; networkAccess: boolean }
       | { type: "workspaceWrite"; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean }
       | { type: "dangerFullAccess" };
-  }): Promise<{ status: "sent"; turnId: string } | { status: "retryable" } | { status: "ambiguous" }> };
+  }): Promise<{ status: "sent"; turnId: string } | { status: "accepted" } | { status: "retryable" } | { status: "ambiguous" }> };
 }
 
 export type InboundMessageResult =
@@ -565,10 +565,10 @@ export class InboundRunner {
       clientUserMessageId: intent.clientUserMessageId,
       ...policyFor(policy.accessMode, mapping.cwd),
     });
-    if (result.status === "sent") {
+    if (result.status === "sent" || result.status === "accepted") {
       if (!this.#store.markPendingInputUiIssued(message.messageId, this.#ownerToken, this.#now())) {
         this.#store.markPendingInputUiNeedsConfirmation(message.messageId, this.#ownerToken);
-      } else if (this.#store.bindUiInputTurn({
+      } else if (result.status === "sent" && this.#store.bindUiInputTurn({
         threadId: mapping.threadId,
         turnId: result.turnId,
         prompt: claimed.text,

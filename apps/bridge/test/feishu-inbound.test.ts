@@ -194,6 +194,21 @@ describe("InboundRunner", () => {
     expect(store.findOutboundIntent("feishu-origin:turn-desktop-read")).not.toBeNull();
   });
 
+  it("keeps a handled desktop steer bindable until the real turn notification arrives", async () => {
+    const store = openStore();
+    const codex = new FakeCodex();
+    codex.readThread = vi.fn(async () => {
+      throw Object.assign(new Error("thread thr-1 already has an active writer"), { name: "JsonRpcError" });
+    });
+    const uiDelivery = { send: vi.fn(async () => ({ status: "accepted" as const })) };
+    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn() }, uiDelivery });
+
+    await runner.onMessage({ ...message("om-handled", "wait for notification"), attachments: [] });
+
+    expect(store.bindUiInputTurn({ threadId: "thr-1", turnId: "turn-notified", prompt: "wait for notification" }))
+      .toMatchObject({ messageId: "om-handled", turnId: "turn-notified" });
+  });
+
   it("persists an attachment-only active input as a non-empty normalized FIFO continuation", async () => {
     // Break caught: attachment-only messages becoming empty or losing their
     // descriptor before the one-at-a-time Stop safe point claims them.

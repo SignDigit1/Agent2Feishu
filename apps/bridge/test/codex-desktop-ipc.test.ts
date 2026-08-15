@@ -37,6 +37,20 @@ describe("CodexDesktopIpcDelivery", () => {
     });
   });
 
+  it("accepts a handled active-turn steer while waiting for the real turn notification", async () => {
+    const request = vi.fn(async () => ({ resultType: "success" as const, result: { handled: true } }));
+    const delivery = new CodexDesktopIpcDelivery({ request });
+
+    await expect(delivery.send({
+      threadId: "thr-1",
+      text: "来自飞书",
+      cwd: "/repo",
+      clientUserMessageId: "feishu:om-handled",
+      approvalPolicy: "on-request",
+      sandboxPolicy: { type: "workspaceWrite", writableRoots: ["/repo"], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+    })).resolves.toEqual({ status: "accepted" });
+  });
+
   it("starts a desktop-owned idle thread when steering is definitely rejected", async () => {
     const request = vi.fn()
       .mockResolvedValueOnce({ resultType: "error", error: "Conversation thr-1 does not have an active turn." })

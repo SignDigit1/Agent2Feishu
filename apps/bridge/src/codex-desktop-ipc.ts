@@ -20,6 +20,7 @@ export interface DesktopIpcDeliveryRequest {
 
 export type DesktopIpcDeliveryResult =
   | { status: "sent"; turnId: string }
+  | { status: "accepted" }
   | { status: "retryable" }
   | { status: "ambiguous" };
 
@@ -89,7 +90,10 @@ export class CodexDesktopIpcDelivery {
       });
       if (steered.resultType === "success") {
         const turnId = nestedString(steered.result, ["turnId"]);
-        return turnId === null ? { status: "ambiguous" } : { status: "sent", turnId };
+        if (turnId !== null) return { status: "sent", turnId };
+        return isRecord(steered.result) && steered.result.handled === true
+          ? { status: "accepted" }
+          : { status: "ambiguous" };
       }
       if (!noActiveTurn(steered.error)) {
         return definitelyNotIssued(steered.error) ? { status: "retryable" } : { status: "ambiguous" };
