@@ -70,6 +70,6 @@ Each item contains internal Codex transport instructions.
 
 ## My request:
 
-还是一堆奇奇怪怪的`)).toBe("↪ 引用：已改好并部署：\n测试下飞书引用\n\n还是一堆奇奇怪怪的");
+还是一堆奇奇怪怪的`)).toBe("↪ 引用\n│ 已改好并部署：\n\n💬 输入\n测试下飞书引用\n\n💬 补充输入\n还是一堆奇奇怪怪的");
   });
 });

@@ -58,7 +58,11 @@ function renderResponseAnnotations(value: string): string {
         for (const item of parsed) {
           if (!isRecord(item) || typeof item.annotation !== "string" || item.annotation.trim().length === 0) continue;
           const reference = typeof item.text === "string" ? compactReference(item.text) : "";
-          rendered.push(reference.length === 0 ? item.annotation.trim() : `↪ 引用：${reference}\n${item.annotation.trim()}`);
+          rendered.push(
+            reference.length === 0
+              ? `💬 输入\n${item.annotation.trim()}`
+              : `↪ 引用\n│ ${reference}\n\n💬 输入\n${item.annotation.trim()}`,
+          );
         }
       }
     } catch {
@@ -66,7 +70,7 @@ function renderResponseAnnotations(value: string): string {
     }
   }
 
-  if (request.length > 0) rendered.push(request);
+  if (request.length > 0) rendered.push(rendered.length === 0 ? request : `💬 补充输入\n${request}`);
   return rendered.join("\n\n");
 }
 
