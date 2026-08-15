@@ -494,14 +494,14 @@ function setupGuideFor(appId: string, inspection: SetupInspection): SetupGuideRe
     : missingOptionalEvents.length > 0
       ? "warning"
       : "passed";
-  const eventDetail = !coreEventsPassed
-    ? [
-      inspection.callbackType === "websocket" ? null : "未使用长连接",
-      missingEvents.length === 0 ? null : `缺少：${missingEvents.map((event) => `${event.label}（${event.type}）`).join("、")}`,
-    ].filter(Boolean).join("；")
-    : missingOptionalEvents.length > 0
-      ? `核心事件已通过；可选事件未订阅：${missingOptionalEvents.map((event) => `${event.label}（${event.type}）`).join("、")}。仅影响机器人离群后的自动清理，不影响正常收发。`
-      : `已使用长连接并订阅核心事件；可选的机器人离群清理事件也已订阅。`;
+  const eventDetail = [
+    inspection.callbackType === "websocket" ? "接收方式：✓ 长连接" : "接收方式：✕ 未启用长连接",
+    "核心事件：",
+    ...REQUIRED_EVENTS.map((event) => `  ${effectiveEvents.has(event.type) ? "✓" : "✕"} ${event.label}（${event.type}）`),
+    "可选事件：",
+    ...OPTIONAL_EVENTS.map((event) => `  ${effectiveEvents.has(event.type) ? "✓" : "!"} ${event.label}（${event.type}）${effectiveEvents.has(event.type) ? "" : "— 未订阅"}`),
+    missingOptionalEvents.length > 0 ? "  仅影响离群后的自动清理，不影响正常收发。" : null,
+  ].filter((line): line is string => line !== null).join("\n");
 
   return {
     validated: true,

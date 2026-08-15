@@ -164,6 +164,8 @@ describe("secure setup and robot replacement", () => {
     expect(result.checks[0]).toMatchObject({ id: "credentials", status: "passed" });
     expect(result.checks.find((item) => item.id === "permissions")).toMatchObject({ status: "passed" });
     expect(result.checks.find((item) => item.id === "events")).toMatchObject({ status: "passed" });
+    expect(result.checks.find((item) => item.id === "events")?.detail).toContain("核心事件：\n  ✓ 接收消息");
+    expect(result.checks.find((item) => item.id === "events")?.detail).toContain("可选事件：\n  ✓ 机器人被移出群");
     expect(result.checks.map((item) => item.id)).toEqual(["credentials", "permissions", "events"]);
     expect(result.checks.map((item) => item.id)).not.toContain("publish");
     expect(result.checks.find((item) => item.id === "permissions")?.actionUrl).toContain("https://open.feishu.cn/app/cli_app/auth?");
@@ -208,6 +210,7 @@ describe("secure setup and robot replacement", () => {
       status: "warning",
       detail: expect.stringContaining("不影响正常收发"),
     });
+    expect(result.checks.find((item) => item.id === "events")?.detail).toContain("可选事件：\n  ! 机器人被移出群");
     expect(result.checks.find((item) => item.id === "permissions")?.status).toBe("passed");
   });
 

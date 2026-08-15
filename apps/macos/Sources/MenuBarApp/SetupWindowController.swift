@@ -189,7 +189,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         title.textColor = color
         let detail = NSTextField(wrappingLabelWithString: item.detail)
         detail.textColor = .secondaryLabelColor
-        detail.maximumNumberOfLines = 5
+        detail.maximumNumberOfLines = 8
         detail.translatesAutoresizingMaskIntoConstraints = false
         detail.widthAnchor.constraint(equalToConstant: 445).isActive = true
         let labels = NSStackView(views: [title, detail])
