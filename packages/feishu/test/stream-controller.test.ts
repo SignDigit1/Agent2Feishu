@@ -108,6 +108,46 @@ describe("ReplyStream", () => {
     expect(finalCards.at(-1)?.body.elements[0].content).toBe('<at id="ou-owner"></at>\nFinal reply');
   });
 
+  it("degrades Markdown images to text before sending CardKit content", async () => {
+    // Break caught: Feishu interprets a local image path as an image key and
+    // rejects the terminal card with business error 200570.
+    const transport = new FakeTransport();
+    const stream = new ReplyStream({ transport, sourceMessageId: "om-source" });
+
+    await stream.append("设备：![Apple](/Users/alice/assets/apple.svg)\n\n完成。");
+    await stream.finish();
+
+    expect(transport.lastBody()).toContain("设备：[图片：Apple]");
+    expect(transport.lastBody()).not.toContain("![Apple]");
+    expect(transport.lastBody()).not.toContain("apple.svg");
+  });
+
+  it("finishes a recovered card with a full update instead of expired streaming content", async () => {
+    // Break caught: an old processing card rejects cardElement.content with
+    // 200850 before the terminal full-card update gets a chance to close it.
+    const transport = new FakeTransport();
+    transport.onRequest = (request) => {
+      if (request.operation === "cardElement.content") throw new Error("card streaming timeout (200850)");
+      return {};
+    };
+    const stream = new ReplyStream({
+      transport,
+      sourceMessageId: "om-source",
+      existingCards: [{ cardId: "card-old", messageId: "om-reply" }],
+    });
+
+    await stream.append("Recovered final reply");
+    await stream.finish();
+
+    expect(transport.requests.some((request) => request.operation === "cardElement.content")).toBe(false);
+    const terminal = transport.requests
+      .filter((request) => request.operation === "card.update")
+      .map(cardFromWrite)
+      .at(-1);
+    expect(terminal?.header.template).toBe("green");
+    expect(terminal?.body.elements[0].content).toBe("Recovered final reply");
+  });
+
   it("posts a standalone interactive card with a stable UUID when no source message exists", async () => {
     const transport = new FakeTransport();
     const stream = new ReplyStream({
@@ -207,7 +247,7 @@ describe("ReplyStream", () => {
     async (reason) => {
       const transport = new FakeTransport();
       transport.onRequest = (request) => {
-        if (request.operation === "cardElement.content") throw new CardKitFallbackError(reason, `${reason} rejected`);
+        if (request.operation === "card.update") throw new CardKitFallbackError(reason, `${reason} rejected`);
         if (request.operation === "card.create") return { cardId: "card-visible" };
         if (request.operation === "message.reply") return { messageId: "om-visible" };
         return {};

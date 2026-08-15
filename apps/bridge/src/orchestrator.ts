@@ -395,9 +395,10 @@ export class DesktopOutboundOrchestrator {
       }));
       for (const listedThread of listed.threads) {
         const updatedAt = listedThread.updatedAt ?? 0;
+        const hasIncompleteReply = this.#store.hasIncompleteDesktopReply(listedThread.id);
         if (
           listedThread.source !== "vscode" ||
-          updatedAt < this.#observerStartedAt ||
+          (updatedAt < this.#observerStartedAt && !hasIncompleteReply) ||
           (this.#observedTaskUpdates.get(listedThread.id) ?? -1) >= updatedAt
         ) continue;
         try {
@@ -428,7 +429,13 @@ export class DesktopOutboundOrchestrator {
     }
 
     const turns = [...(thread.turns ?? [])]
-      .filter((turn) => turn.status === "completed" && turn.completedAt !== null && turn.completedAt >= this.#observerStartedAt)
+      .filter((turn) => {
+        if (turn.status !== "completed" || turn.completedAt === null) return false;
+        if (turn.completedAt >= this.#observerStartedAt) return true;
+        const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${turn.id}`);
+        const reply = this.#store.findOutboundIntent(`desktop-reply:${thread.id}:${turn.id}`);
+        return processing?.state === "completed" && reply?.state !== "completed";
+      })
       .sort((left, right) => (left.completedAt ?? 0) - (right.completedAt ?? 0));
     for (const turn of turns) {
       const observationKey = `${thread.id}:${turn.id}`;
@@ -439,16 +446,20 @@ export class DesktopOutboundOrchestrator {
       );
       const final = visible.findLast((item) => item.phase === "final_answer") ?? visible.at(-1);
       if (final === undefined) continue;
-      await this.onHook({
-        sessionId: thread.id,
-        turnId: turn.id,
-        event: "Stop",
-        cwd: thread.cwd,
-        model: null,
-        prompt: null,
-        lastAssistantMessage: final.text,
-        stopHookActive: false,
-      });
+      try {
+        await this.onHook({
+          sessionId: thread.id,
+          turnId: turn.id,
+          event: "Stop",
+          cwd: thread.cwd,
+          model: null,
+          prompt: null,
+          lastAssistantMessage: final.text,
+          stopHookActive: false,
+        });
+      } catch (error) {
+        this.#warn(`Codex existing task ${thread.id} turn ${turn.id} reply sync failed: ${error instanceof Error ? error.message : "unknown error"}`);
+      }
     }
   }
 

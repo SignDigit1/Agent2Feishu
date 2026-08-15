@@ -420,6 +420,54 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(reader.readThread).toHaveBeenCalledTimes(2);
   });
 
+  it("recovers a pre-restart turn that already has a processing card", async () => {
+    // Break caught: observerStartedAt suppresses a terminal reply forever
+    // after restart even though its processing card is durably recorded.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-existing", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const processingKey = "desktop-processing:thr-existing:turn-old";
+    store.recordOutboundIntent({
+      idempotencyKey: processingKey,
+      kind: "desktop-processing",
+      payload: { chatId: "oc-1", sourceMessageId: "om-source" },
+      createdAt: 1_999_000,
+    });
+    store.completeOutboundIntent(processingKey, 1_999_000);
+    const thread = {
+      id: "thr-existing",
+      cwd: "/repo",
+      name: "Existing task",
+      preview: "Existing task",
+      source: "vscode" as const,
+      updatedAt: 1_999,
+      turns: [{
+        id: "turn-old",
+        status: "completed" as const,
+        completedAt: 1_999,
+        items: [{ type: "agentMessage" as const, text: "Recovered reply", phase: "final_answer" as const }],
+      }],
+    };
+    const feishu = new FakeFeishu();
+    const reader: DesktopThreadReader = {
+      listThreads: vi.fn(async () => [thread]),
+      readThread: vi.fn(async () => thread),
+    };
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: reader,
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+      now: () => 2_000_000,
+    });
+
+    await orchestrator.reconcileExistingTaskReplies();
+
+    expect(reader.readThread).toHaveBeenCalledTimes(1);
+    expect(feishu.replyCount()).toBe(1);
+    expect(store.findOutboundIntent("desktop-reply:thr-existing:turn-old")?.state).toBe("completed");
+  });
+
   it("deduplicates an existing task reply observed by both Hook and polling", async () => {
     const store = openStore();
     const feishu = new FakeFeishu();
@@ -460,6 +508,61 @@ describe("DesktopOutboundOrchestrator", () => {
 
     expect(feishu.createChat).toHaveBeenCalledTimes(1);
     expect(feishu.replyCount()).toBe(1);
+  });
+
+  it("continues reconciling later completed turns when one reply fails", async () => {
+    // Break caught: one malformed Feishu card aborts the whole thread scan,
+    // leaving every later completed turn stuck in the processing state.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const finished: string[] = [];
+    const sender: DesktopOutboundSender = {
+      sendDesktopRequest: vi.fn(async ({ turnId }) => ({ messageId: `om-${turnId}` })),
+      createReplyStream: vi.fn(async ({ turnId }) => ({
+        append: vi.fn(async () => undefined),
+        finish: vi.fn(async () => {
+          if (turnId === "turn-bad") throw new Error("invalid image key");
+          finished.push(turnId);
+        }),
+      })),
+    };
+    const thread = {
+      id: "thr-1",
+      cwd: "/repo",
+      name: "Existing task",
+      preview: "Existing task",
+      source: "vscode" as const,
+      updatedAt: 2_002,
+      turns: [
+        {
+          id: "turn-bad",
+          status: "completed" as const,
+          completedAt: 2_001,
+          items: [{ type: "agentMessage" as const, text: "Bad image", phase: "final_answer" as const }],
+        },
+        {
+          id: "turn-good",
+          status: "completed" as const,
+          completedAt: 2_002,
+          items: [{ type: "agentMessage" as const, text: "Later reply", phase: "final_answer" as const }],
+        },
+      ],
+    };
+    const warn = vi.fn();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: { listThreads: vi.fn(async () => [thread]), readThread: vi.fn(async () => thread) },
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: vi.fn(), reconcileChatName: vi.fn(async () => "unchanged") },
+      sender,
+      warn,
+      now: () => 2_000_000,
+    });
+
+    await orchestrator.reconcileExistingTaskReplies();
+
+    expect(finished).toEqual(["turn-good"]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("turn-bad"));
   });
 
   it("defers a desktop request until the first reply creates exactly one group and reply card", async () => {

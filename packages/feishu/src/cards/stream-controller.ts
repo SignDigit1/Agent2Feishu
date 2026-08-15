@@ -10,6 +10,7 @@ import {
   REPLY_BODY_ELEMENT_ID,
   renderReplyCard,
   replySummary,
+  sanitizeReplyMarkdown,
   type ReplyCard,
   type ReplyCardFooter,
 } from "./reply-card.js";
@@ -527,14 +528,13 @@ export class ReplyStream {
       await started;
       this.#state = state;
       this.#footer = { ...this.#footer, ...footer };
-      await this.#flushBody();
       if (this.#fallback) {
         await this.#sendPostFallback();
         return;
       }
       try {
         await this.#replaceCards();
-        const safeBody = redactForFeishu(this.#rawBody);
+        const safeBody = sanitizeReplyMarkdown(redactForFeishu(this.#rawBody));
         for (let index = 0; index < this.#cards.length; index += 1) {
           const fallbackSummary =
             state === "completed" ? "Codex 回复" : state === "failed" ? "执行失败" : "执行已中断";
@@ -610,7 +610,7 @@ export class ReplyStream {
 
   async #flushBody(): Promise<void> {
     if (!this.#dirty || this.#fallback) return;
-    const chunks = this.#cardChunks(redactForFeishu(this.#rawBody));
+    const chunks = this.#cardChunks(sanitizeReplyMarkdown(redactForFeishu(this.#rawBody)));
     const countChanged = chunks.length !== this.#chunks.length;
     this.#chunks = chunks;
     this.#dirty = false;
@@ -659,7 +659,7 @@ export class ReplyStream {
   }
 
   async #replaceCards(): Promise<void> {
-    const safeBody = redactForFeishu(this.#rawBody);
+    const safeBody = sanitizeReplyMarkdown(redactForFeishu(this.#rawBody));
     this.#chunks = this.#cardChunks(safeBody);
     for (let index = 0; index < this.#cards.length; index += 1) {
       const card = renderReplyCard({
@@ -711,7 +711,7 @@ export class ReplyStream {
   async #sendPostFallback(): Promise<void> {
     if (this.#fallbackPosted) return;
     this.#fallbackPosted = true;
-    const body = redactForFeishu(this.#rawBody) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
+    const body = sanitizeReplyMarkdown(redactForFeishu(this.#rawBody)) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
     const safeBody = this.#terminalMentionOpenId === undefined
       ? body
       : `<at id="${this.#terminalMentionOpenId}"></at>\n${body}`;

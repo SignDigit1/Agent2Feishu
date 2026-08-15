@@ -1089,6 +1089,22 @@ export class SyncStore {
     return row === undefined ? null : outboundIntentFromRow(row);
   }
 
+  hasIncompleteDesktopReply(threadId: string): boolean {
+    const prefix = `desktop-processing:${threadId}:`;
+    const row = this.#db.prepare<[number, string], { found: number }>(`
+      SELECT 1 AS found
+      FROM outbound_intents AS processing
+      LEFT JOIN outbound_intents AS reply
+        ON reply.idempotency_key = 'desktop-reply:' || substr(processing.idempotency_key, length('desktop-processing:') + 1)
+      WHERE processing.kind = 'desktop-processing'
+        AND processing.state = 'completed'
+        AND substr(processing.idempotency_key, 1, ?) = ?
+        AND (reply.idempotency_key IS NULL OR reply.state <> 'completed')
+      LIMIT 1
+    `).get(prefix.length, prefix);
+    return row !== undefined;
+  }
+
   findApprovalIntent(requestRef: string, approvalGenerationRef: string): OutboundIntent | null {
     const row = this.#db.prepare<[string, string], OutboundIntentRow>(`
       SELECT idempotency_key, kind, payload_json, state, result_json, created_at, completed_at

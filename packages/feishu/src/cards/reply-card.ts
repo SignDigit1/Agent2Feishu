@@ -58,6 +58,40 @@ function terminal(state: ReplyState): boolean {
   return state === "completed" || state === "failed" || state === "interrupted";
 }
 
+/**
+ * Feishu Markdown treats the image target as an uploaded image key. Codex
+ * replies commonly contain local paths or ordinary URLs instead, which makes
+ * CardKit reject the whole card. Preserve the useful alt text and discard the
+ * unusable target, while leaving fenced code examples unchanged.
+ */
+export function sanitizeReplyMarkdown(markdown: string): string {
+  let fence: { character: "`" | "~"; length: number } | null = null;
+  const parts = markdown.split(/(\r?\n)/u);
+  for (let index = 0; index < parts.length; index += 2) {
+    const line = parts[index] ?? "";
+    if (fence === null) {
+      const opening = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/u);
+      const marker = opening?.[1] ?? "";
+      const character = marker[0];
+      if (
+        (character === "`" || character === "~") &&
+        !(character === "`" && (opening?.[2] ?? "").includes("`"))
+      ) {
+        fence = { character, length: marker.length };
+        continue;
+      }
+      parts[index] = line.replace(
+        /!\[([^\]\r\n]*)\]\(\s*(?:<[^>\r\n]*>|[^)\r\n]*)\s*\)/gu,
+        (_match, alt: string) => alt.trim().length === 0 ? "[图片]" : `[图片：${alt.trim()}]`,
+      );
+      continue;
+    }
+    const escaped = fence.character === "`" ? "`" : "~";
+    if (new RegExp(`^ {0,3}${escaped}{${fence.length},}[ \\t]*$`, "u").test(line)) fence = null;
+  }
+  return parts.join("");
+}
+
 export function replySummary(body: string, fallback: string): string {
   const firstLine = body
     .split(/\r?\n/u)
@@ -71,7 +105,7 @@ export function replySummary(body: string, fallback: string): string {
 export function renderReplyCard(input: RenderReplyCardInput): ReplyCard {
   const statePresentation = presentation[input.state];
   const title = input.title ?? statePresentation.title;
-  const body = redactForFeishu(input.body);
+  const body = sanitizeReplyMarkdown(redactForFeishu(input.body));
   const streamingMode = input.streamingMode ?? !terminal(input.state);
   const mention = terminal(input.state) && input.mentionOpenId !== undefined && /^[A-Za-z0-9_-]+$/u.test(input.mentionOpenId)
     ? `<at id="${input.mentionOpenId}"></at>\n`
