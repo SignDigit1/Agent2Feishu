@@ -162,6 +162,51 @@ describe("Feishu user authorization", () => {
     );
   });
 
+  it("sends annotated desktop input as a structured rich post", async () => {
+    const store = new MemoryCredentials();
+    await store.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      accessToken: "u-access-live",
+      refreshToken: "ur-refresh-live",
+      accessExpiresAt: 9_999_999,
+      refreshExpiresAt: 99_999_999,
+      scopes: ["im:chat.user_setting:write", "im:message", "im:message.send_as_user", "offline_access"],
+    })));
+    const requestJson = vi.fn(async () => ({ code: 0, data: { message_id: "om-rich-user" } }));
+    const auth = new FeishuUserAuth({ store, appId: "cli-app", appSecret: "app-secret", now: () => 1_000, requestJson });
+    const text = [
+      "↪ 引用",
+      "│ 第一段引用",
+      "",
+      "💬 输入",
+      "测试引用 1",
+      "",
+      "↪ 引用",
+      "│ 第二段引用",
+      "",
+      "💬 输入",
+      "测试引用 2",
+      "",
+      "💬 补充输入",
+      "额外输入",
+    ].join("\n");
+
+    await expect(auth.sendTextMessage("oc-task", text, "b".repeat(50))).resolves.toEqual({ messageId: "om-rich-user" });
+
+    expect(requestJson).toHaveBeenCalledOnce();
+    const request = requestJson.mock.calls[0]?.[1];
+    expect(request?.body.msg_type).toBe("post");
+    expect(JSON.parse(request?.body.content as string)).toEqual({
+      zh_cn: {
+        title: "",
+        content: [[{
+          tag: "md",
+          text: "**引用 1**\n> 第一段引用\n\n**输入 1**\n测试引用 1\n\n---\n\n**引用 2**\n> 第二段引用\n\n**输入 2**\n测试引用 2\n\n---\n\n**补充输入**\n额外输入",
+        }]],
+      },
+    });
+  });
+
   it("fails when Feishu reports that the requested chat was not updated", async () => {
     const store = new MemoryCredentials();
     await store.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from(JSON.stringify({

@@ -10,6 +10,11 @@ const SEND_AS_USER_SCOPE = "im:message.send_as_user";
 const REQUIRED_SCOPES = [USER_SETTING_SCOPE, MESSAGE_SCOPE, SEND_AS_USER_SCOPE] as const;
 const REFRESH_SKEW_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
+const POST_CONTENT_MAX_BYTES = 30_000;
+const QUOTE_HEADER = "↪ 引用\n";
+const NEXT_QUOTE = "\n\n↪ 引用\n";
+const INPUT_HEADER = "\n\n💬 输入\n";
+const EXTRA_INPUT_HEADER = "\n\n💬 补充输入\n";
 
 export interface JsonRequestOptions {
   headers: Record<string, string>;
@@ -72,6 +77,37 @@ function nonEmptyString(value: unknown): value is string {
 
 function positiveNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function annotatedPostMarkdown(text: string): string | null {
+  if (!text.startsWith(QUOTE_HEADER)) return null;
+  const extraIndex = text.indexOf(EXTRA_INPUT_HEADER);
+  const annotated = extraIndex === -1 ? text : text.slice(0, extraIndex);
+  const extraInput = extraIndex === -1 ? "" : text.slice(extraIndex + EXTRA_INPUT_HEADER.length).trim();
+  const blocks = annotated.slice(QUOTE_HEADER.length).split(NEXT_QUOTE);
+  const sections: string[] = [];
+
+  for (const [index, block] of blocks.entries()) {
+    const inputIndex = block.indexOf(INPUT_HEADER);
+    if (!block.startsWith("│ ") || inputIndex === -1) return null;
+    const reference = block.slice(2, inputIndex).trim();
+    const input = block.slice(inputIndex + INPUT_HEADER.length).trim();
+    if (reference.length === 0 || input.length === 0) return null;
+    const number = index + 1;
+    sections.push(`**引用 ${number}**\n> ${reference}\n\n**输入 ${number}**\n${input}`);
+  }
+
+  if (extraInput.length > 0) sections.push(`**补充输入**\n${extraInput}`);
+  return sections.length === 0 ? null : sections.join("\n\n---\n\n");
+}
+
+function userMessagePayload(text: string): { msg_type: "text" | "post"; content: string } {
+  const markdown = annotatedPostMarkdown(text);
+  if (markdown !== null) {
+    const content = JSON.stringify({ zh_cn: { title: "", content: [[{ tag: "md", text: markdown }]] } });
+    if (Buffer.byteLength(content) <= POST_CONTENT_MAX_BYTES) return { msg_type: "post", content };
+  }
+  return { msg_type: "text", content: JSON.stringify({ text }) };
 }
 
 function parseBundle(value: Uint8Array | null): UserOAuthBundle | null {
@@ -194,6 +230,7 @@ export class FeishuUserAuth {
       throw new Error("Invalid Feishu chat ID");
     }
     const accessToken = await this.#accessTokenFor([MESSAGE_SCOPE, SEND_AS_USER_SCOPE]);
+    const payload = userMessagePayload(text);
     const response = await this.#requestJson(SEND_MESSAGE_URL, {
       headers: {
         authorization: `Bearer ${accessToken}`,
@@ -201,8 +238,8 @@ export class FeishuUserAuth {
       },
       body: {
         receive_id: chatId,
-        msg_type: "text",
-        content: JSON.stringify({ text }),
+        msg_type: payload.msg_type,
+        content: payload.content,
         uuid,
       },
     });
