@@ -89,12 +89,12 @@ function annotatedPostMarkdown(text: string): string | null {
 
   for (const [index, block] of blocks.entries()) {
     const inputIndex = block.indexOf(INPUT_HEADER);
-    if (!block.startsWith("│ ") || inputIndex === -1) return null;
-    const reference = block.slice(2, inputIndex).trim();
-    const input = block.slice(inputIndex + INPUT_HEADER.length).trim();
-    if (reference.length === 0 || input.length === 0) return null;
+    if (!block.startsWith("│ ")) return null;
+    const reference = block.slice(2, inputIndex === -1 ? undefined : inputIndex).trim();
+    const input = inputIndex === -1 ? "" : block.slice(inputIndex + INPUT_HEADER.length).trim();
+    if (reference.length === 0) return null;
     const number = index + 1;
-    sections.push(`**引用 ${number}**\n> ${reference}\n\n**输入 ${number}**\n${input}`);
+    sections.push(`**引用 ${number}**\n> ${reference}${input.length === 0 ? "" : `\n\n${input}`}`);
   }
 
   if (extraInput.length > 0) sections.push(`**补充输入**\n${extraInput}`);

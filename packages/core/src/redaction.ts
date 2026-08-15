@@ -56,13 +56,13 @@ function renderResponseAnnotations(value: string): string {
       const parsed: unknown = JSON.parse(jsonRegion.slice(arrayStart, arrayEnd + 1));
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
-          if (!isRecord(item) || typeof item.annotation !== "string" || item.annotation.trim().length === 0) continue;
+          if (!isRecord(item)) continue;
           const reference = typeof item.text === "string" ? compactReference(item.text) : "";
-          rendered.push(
-            reference.length === 0
-              ? `💬 输入\n${item.annotation.trim()}`
-              : `↪ 引用\n│ ${reference}\n\n💬 输入\n${item.annotation.trim()}`,
-          );
+          const annotation = typeof item.annotation === "string" ? item.annotation.trim() : "";
+          if (reference.length === 0 && annotation.length === 0) continue;
+          if (reference.length === 0) rendered.push(`💬 输入\n${annotation}`);
+          else if (annotation.length === 0) rendered.push(`↪ 引用\n│ ${reference}`);
+          else rendered.push(`↪ 引用\n│ ${reference}\n\n💬 输入\n${annotation}`);
         }
       }
     } catch {

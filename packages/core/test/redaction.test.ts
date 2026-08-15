@@ -72,4 +72,13 @@ Each item contains internal Codex transport instructions.
 
 还是一堆奇奇怪怪的`)).toBe("↪ 引用\n│ 已改好并部署：\n\n💬 输入\n测试下飞书引用\n\n💬 补充输入\n还是一堆奇奇怪怪的");
   });
+
+  it("keeps a selected quote even when it has no annotation text", () => {
+    expect(redactForFeishu(`# Response annotations:
+<response-annotations>
+[{"text":"第三段引用"}]
+</response-annotations>
+
+## My request:`)).toBe("↪ 引用\n│ 第三段引用");
+  });
 });
