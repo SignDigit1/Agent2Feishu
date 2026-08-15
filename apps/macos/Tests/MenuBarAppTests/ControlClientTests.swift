@@ -4,21 +4,25 @@ import XCTest
 @testable import MenuBarApp
 
 final class ControlClientTests: XCTestCase {
-    func testParsesOnlyTheFourSupportedStatusLabels() throws {
+    func testParsesSupportedStatusLabelsAndLocalBridgeFailure() throws {
         // Break caught: menu text drifting from the four user-facing states.
         XCTAssertEqual(try BridgeMenuStatus.parse(Data(#"{"state":"connected"}"#.utf8)), .connected)
         XCTAssertEqual(try BridgeMenuStatus.parse(Data(#"{"state":"paused"}"#.utf8)), .paused)
         XCTAssertEqual(try BridgeMenuStatus.parse(Data(#"{"state":"feishu_disconnected"}"#.utf8)), .feishuDisconnected)
         XCTAssertEqual(try BridgeMenuStatus.parse(Data(#"{"state":"codex_unavailable"}"#.utf8)), .codexUnavailable)
+        XCTAssertEqual(try BridgeMenuStatus.parse(Data(#"{"state":"bridge_unavailable"}"#.utf8)), .bridgeUnavailable)
         XCTAssertThrowsError(try BridgeMenuStatus.parse(Data(#"{"state":"unknown"}"#.utf8)))
+    }
+
+    func testParsesProjectListWithoutExposingCredentials() throws {
+        let list = try ProjectList.parse(Data(#"{"projects":[{"threadId":"thr-1","chatId":"oc-1","name":"项目 | 任务","accessMode":"workspace-write"}]}"#.utf8))
+        XCTAssertEqual(list.projects.first?.displayName, "项目 | 任务（工作区写入）")
     }
 
     func testMenuActionsMapToControlCLIWithoutCredentials() throws {
         // Break caught: passing App Secret to the menu process or invoking the wrong control operation.
         XCTAssertEqual(ControlClient.arguments(for: .pause), ["pause", "--json"])
         XCTAssertEqual(ControlClient.arguments(for: .resume), ["resume", "--json"])
-        XCTAssertEqual(ControlClient.arguments(for: .projectSettings), ["project"])
-        XCTAssertEqual(ControlClient.arguments(for: .permissionSettings), ["project", "--permissions"])
         XCTAssertEqual(ControlClient.arguments(for: .replaceBot), ["replace-bot"])
         XCTAssertEqual(ControlClient.arguments(for: .redactedLogs), ["doctor", "--logs", "--redacted"])
         XCTAssertEqual(ControlClient.arguments(for: .notification(.smart)), ["notification", "smart", "--json"])

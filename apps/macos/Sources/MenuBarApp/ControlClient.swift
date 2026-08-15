@@ -52,6 +52,7 @@ enum BridgeMenuStatus: String, Codable, Equatable {
     case paused
     case feishuDisconnected = "feishu_disconnected"
     case codexUnavailable = "codex_unavailable"
+    case bridgeUnavailable = "bridge_unavailable"
 
     var label: String {
         switch self {
@@ -59,12 +60,38 @@ enum BridgeMenuStatus: String, Codable, Equatable {
         case .paused: return "同步已暂停"
         case .feishuDisconnected: return "飞书断线"
         case .codexUnavailable: return "Codex 不可用"
+        case .bridgeUnavailable: return "桥接未运行"
         }
     }
 
     static func parse(_ data: Data) throws -> BridgeMenuStatus {
         struct Payload: Decodable { let state: BridgeMenuStatus }
         return try JSONDecoder().decode(Payload.self, from: data).state
+    }
+}
+
+struct ProjectSummary: Codable, Equatable, Sendable {
+    let threadId: String
+    let chatId: String
+    let name: String
+    let accessMode: String
+
+    var displayName: String {
+        let mode: String
+        switch accessMode {
+        case "read-only": mode = "只读"
+        case "full-access": mode = "完全访问"
+        default: mode = "工作区写入"
+        }
+        return "\(name)（\(mode)）"
+    }
+}
+
+struct ProjectList: Codable, Equatable {
+    let projects: [ProjectSummary]
+
+    static func parse(_ data: Data) throws -> ProjectList {
+        try JSONDecoder().decode(ProjectList.self, from: data)
     }
 }
 
@@ -93,8 +120,6 @@ struct NotificationPreference: Codable, Equatable {
 enum MenuAction: Sendable {
     case pause
     case resume
-    case projectSettings
-    case permissionSettings
     case replaceBot
     case redactedLogs
     case notification(NotificationMode)
@@ -118,8 +143,6 @@ final class ControlClient: @unchecked Sendable {
         switch action {
         case .pause: return ["pause", "--json"]
         case .resume: return ["resume", "--json"]
-        case .projectSettings: return ["project"]
-        case .permissionSettings: return ["project", "--permissions"]
         case .replaceBot: return ["replace-bot"]
         case .redactedLogs: return ["doctor", "--logs", "--redacted"]
         case .notification(let mode): return ["notification", mode.rawValue, "--json"]
@@ -148,6 +171,14 @@ final class ControlClient: @unchecked Sendable {
 
     func notificationPreference() throws -> NotificationPreference {
         try NotificationPreference.parse(run(arguments: ["notification", "--json"]))
+    }
+
+    func projects() throws -> [ProjectSummary] {
+        try ProjectList.parse(run(arguments: ["project", "--list", "--json"])).projects
+    }
+
+    func sendPermissions(threadId: String) throws {
+        _ = try run(arguments: ["project", threadId, "--permissions", "--json"])
     }
 
     @discardableResult

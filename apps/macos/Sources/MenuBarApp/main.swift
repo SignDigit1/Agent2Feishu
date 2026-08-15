@@ -13,6 +13,7 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.mainMenu = EditingMenuFactory.make()
+        menu.autoenablesItems = false
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
         menu.addItem(.separator())
@@ -59,7 +60,7 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
     @objc private func refreshStatus() {
         let client = self.client
         Task.detached(priority: .utility) { [weak self] in
-            let status = (try? client.status()) ?? .codexUnavailable
+            let status = (try? client.status()) ?? .bridgeUnavailable
             let notificationMode = (try? client.notificationPreference().mode) ?? .smart
             await MainActor.run {
                 self?.statusMenuItem.title = status.label
@@ -87,11 +88,64 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         invoke(.notification(mode))
     }
     @objc private func authorizeUser() { invoke(.authorizeUser) }
-    @objc private func projectSettings() { invoke(.projectSettings) }
-    @objc private func permissionSettings() { invoke(.permissionSettings) }
+    @objc private func projectSettings() { presentProjectPicker(kind: .openChat) }
+    @objc private func permissionSettings() { presentProjectPicker(kind: .permissions) }
     @objc private func replaceBot() { invoke(.replaceBot) }
     @objc private func redactedLogs() { invoke(.redactedLogs) }
     @objc private func quit() { NSApplication.shared.terminate(nil) }
+
+    private enum ProjectPickerKind { case openChat, permissions }
+
+    private func presentProjectPicker(kind: ProjectPickerKind) {
+        let client = self.client
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let projects = try client.projects()
+                await MainActor.run { self?.showProjectPicker(projects, kind: kind) }
+            } catch {
+                await MainActor.run { self?.showMessage(title: "无法读取项目", text: "请确认本机桥接正在运行。") }
+            }
+        }
+    }
+
+    private func showProjectPicker(_ projects: [ProjectSummary], kind: ProjectPickerKind) {
+        guard !projects.isEmpty else {
+            showMessage(title: "暂无可用项目", text: "Codex 任务首次同步到飞书后会显示在这里。")
+            return
+        }
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 360, height: 28))
+        for project in projects { picker.addItem(withTitle: project.displayName) }
+        let alert = NSAlert()
+        alert.messageText = kind == .permissions ? "权限设置" : "项目设置"
+        alert.informativeText = "请选择一个正在同步的任务。"
+        alert.accessoryView = picker
+        alert.addButton(withTitle: kind == .permissions ? "发送权限卡" : "打开飞书群")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let selected = projects[picker.indexOfSelectedItem]
+        if kind == .openChat {
+            var components = URLComponents(string: "https://applink.feishu.cn/client/chat/open")
+            components?.queryItems = [URLQueryItem(name: "openChatId", value: selected.chatId)]
+            if let url = components?.url { NSWorkspace.shared.open(url) }
+            return
+        }
+        let client = self.client
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try client.sendPermissions(threadId: selected.threadId)
+                await MainActor.run { self?.showMessage(title: "已发送", text: "权限设置卡已发送到对应飞书群。") }
+            } catch {
+                await MainActor.run { self?.showMessage(title: "发送失败", text: "请确认桥接和飞书机器人连接正常。") }
+            }
+        }
+    }
+
+    private func showMessage(title: String, text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
+    }
 }
 
 let application = NSApplication.shared

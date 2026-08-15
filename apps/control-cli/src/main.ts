@@ -2,6 +2,7 @@
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import net from "node:net";
 import { realpathSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -11,7 +12,11 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
 import { Client } from "@larksuiteoapi/node-sdk";
+import { SyncStore } from "@codex-feishu/core/store";
 import { CredentialManager, KEYCHAIN_SERVICES, KeychainHelperClient, type CredentialStore } from "@codex-feishu/bridge/credentials";
+import { createOfficialApprovalCardSender } from "@codex-feishu/bridge/feishu-outbound";
+import { bridgeRuntimePaths, type BridgeRuntimePaths } from "@codex-feishu/bridge/runtime-paths";
+import { renderProjectModeCard } from "@codex-feishu/feishu/cards/approval-card";
 import {
   readNotificationMode,
   writeNotificationMode,
@@ -204,6 +209,20 @@ export interface InstalledSetupOptions {
 export interface InstalledNotificationOptions {
   applicationSupportDirectory?: string;
   restart?(): Promise<void>;
+}
+
+export interface InstalledControlOptions {
+  paths?: BridgeRuntimePaths;
+  keychain?: CredentialStore;
+  connect?(socketPath: string): Promise<boolean>;
+  createClient?(credentials: { appId: string; appSecret: string }): Pick<Client, "im" | "cardkit">;
+}
+
+export interface InstalledProjectSummary {
+  threadId: string;
+  chatId: string;
+  name: string;
+  accessMode: "read-only" | "workspace-write" | "full-access";
 }
 
 interface AuthorizationCodeReceiverInput {
@@ -465,6 +484,68 @@ function runCommand(executable: string, arguments_: string[]): Promise<void> {
   });
 }
 
+function probeInstalledBridge(socketPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection(socketPath);
+    let settled = false;
+    const finish = (live: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(live);
+    };
+    const timer = setTimeout(() => finish(false), 500);
+    timer.unref();
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
+
+export async function readInstalledBridgeStatus(options: InstalledControlOptions = {}): Promise<{ state: "connected" | "bridge_unavailable" }> {
+  const paths = options.paths ?? bridgeRuntimePaths();
+  const connected = await (options.connect ?? probeInstalledBridge)(path.join(paths.runDirectory, "bridge.sock"));
+  return { state: connected ? "connected" : "bridge_unavailable" };
+}
+
+function installedProjectRef(projectKey: string): string {
+  return `project:${createHash("sha256").update(projectKey).digest("hex")}`;
+}
+
+export async function runInstalledProject(argv: string[], options: InstalledControlOptions = {}): Promise<{ projects: InstalledProjectSummary[] } | { sent: true }> {
+  const paths = options.paths ?? bridgeRuntimePaths();
+  const store = SyncStore.open(paths.databasePath);
+  try {
+    const mappings = store.listActiveThreadChatMappings();
+    if (argv.length === 0 || argv[0] === "--list") {
+      return {
+        projects: mappings.map((mapping) => ({
+          threadId: mapping.threadId,
+          chatId: mapping.chatId,
+          name: mapping.expectedName?.trim() || "未命名任务",
+          accessMode: store.findProjectPolicy(mapping.projectKey)?.accessMode ?? "workspace-write",
+        })),
+      };
+    }
+    const threadId = argv[0]?.trim();
+    if (!threadId || !argv.includes("--permissions")) throw new Error("project requires a selected task and --permissions");
+    const mapping = mappings.find((candidate) => candidate.threadId === threadId);
+    if (mapping === undefined) throw new Error("Selected task is no longer active");
+    const policy = store.findProjectPolicy(mapping.projectKey) ?? store.saveProjectPolicy({ projectKey: mapping.projectKey, accessMode: "workspace-write" });
+    const keychain = options.keychain ?? defaultInstalledKeychain();
+    const credentials = await new CredentialManager(keychain).readActive();
+    const client = (options.createClient ?? ((input) => new Client({ ...input, logger: SILENT_SDK_LOGGER })))(credentials);
+    await createOfficialApprovalCardSender(client)({
+      chatId: mapping.chatId,
+      card: renderProjectModeCard({ threadId: mapping.threadId, projectRef: installedProjectRef(mapping.projectKey), currentMode: policy.accessMode }),
+      idempotencyKey: `menu-project-mode:${mapping.threadId}:${Date.now()}`,
+    });
+    return { sent: true };
+  } finally {
+    store.close();
+  }
+}
+
 export async function main(argv = process.argv.slice(2), runtime?: ControlRuntime): Promise<void> {
   const command = argv[0];
   if (!CONTROL_COMMANDS.includes(command as ControlCommand)) {
@@ -495,6 +576,14 @@ export async function main(argv = process.argv.slice(2), runtime?: ControlRuntim
   }
   if (command === "authorize-user") {
     process.stdout.write(`${JSON.stringify(await runInstalledUserAuthorization())}\n`);
+    return;
+  }
+  if (!runtime && command === "status") {
+    process.stdout.write(`${JSON.stringify(await readInstalledBridgeStatus())}\n`);
+    return;
+  }
+  if (!runtime && command === "project") {
+    process.stdout.write(`${JSON.stringify(await runInstalledProject(argv.slice(1).filter((value) => value !== "--json")))}\n`);
     return;
   }
   if (!runtime) {

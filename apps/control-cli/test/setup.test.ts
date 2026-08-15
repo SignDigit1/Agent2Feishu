@@ -1,20 +1,31 @@
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
 import { KEYCHAIN_SERVICES, type CredentialStore } from "@codex-feishu/bridge/credentials";
+import { SyncStore } from "@codex-feishu/core/store";
 import {
   CONTROL_COMMANDS,
   SetupController,
   dispatchControlCommand,
+  readInstalledBridgeStatus,
   readInstalledSetupStatus,
+  runInstalledProject,
   runInstalledSetup,
   runInstalledSetupJson,
   type ControlRuntime,
   type RobotSetupGateway,
 } from "../src/main.js";
+
+function localPaths(root: string) {
+  return {
+    applicationSupportDirectory: root,
+    databasePath: path.join(root, "sync.sqlite"),
+    runDirectory: path.join(root, "run"),
+  };
+}
 
 class MemoryKeychain implements CredentialStore {
   readonly values = new Map<string, Uint8Array>();
@@ -250,6 +261,45 @@ describe("secure setup and robot replacement", () => {
     await expect(dispatchControlCommand(["doctor"], runtime)).resolves.toEqual({ healthy: true });
     expect(CONTROL_COMMANDS).toContain("setup");
     expect(CONTROL_COMMANDS).toContain("replace-bot");
+  });
+
+  it("reports the installed bridge socket instead of treating every control error as Codex unavailable", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-control-"));
+    const paths = localPaths(root);
+    const connect = vi.fn(async () => true);
+
+    await expect(readInstalledBridgeStatus({ paths, connect })).resolves.toEqual({ state: "connected" });
+    expect(connect).toHaveBeenCalledWith(path.join(paths.runDirectory, "bridge.sock"));
+    await expect(readInstalledBridgeStatus({ paths, connect: async () => false })).resolves.toEqual({ state: "bridge_unavailable" });
+  });
+
+  it("lists active projects and sends a permission card for the selected task", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-projects-"));
+    const paths = localPaths(root);
+    await mkdir(paths.runDirectory, { recursive: true });
+    const store = SyncStore.open(paths.databasePath);
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/private/project", cwd: "/private/project", expectedName: "项目 | 任务" });
+    store.saveProjectPolicy({ projectKey: "/private/project", accessMode: "read-only" });
+    store.close();
+
+    const listed = await runInstalledProject(["--list"], { paths });
+    expect(listed).toEqual({ projects: [{ threadId: "thr-1", chatId: "oc-1", name: "项目 | 任务", accessMode: "read-only" }] });
+    expect(JSON.stringify(listed)).not.toContain("/private/project");
+
+    const keychain = new MemoryKeychain();
+    await keychain.set(KEYCHAIN_SERVICES.appId, Buffer.from("cli-app"));
+    await keychain.set(KEYCHAIN_SERVICES.appSecret, Buffer.from("secret-value"));
+    await keychain.set(KEYCHAIN_SERVICES.ownerOpenId, Buffer.from("ou-owner"));
+    await keychain.set(KEYCHAIN_SERVICES.installNonce, Buffer.from("install-nonce"));
+    const createCard = vi.fn(async () => ({ code: 0, data: { card_id: "card-1" } }));
+    const createMessage = vi.fn(async () => ({ code: 0, data: { message_id: "om-1" } }));
+
+    await expect(runInstalledProject(["thr-1", "--permissions"], {
+      paths,
+      keychain,
+      createClient: () => ({ cardkit: { v1: { card: { create: createCard } } }, im: { v1: { message: { create: createMessage } } } } as never),
+    })).resolves.toEqual({ sent: true });
+    expect(createMessage).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ receive_id: "oc-1", msg_type: "interactive" }) }));
   });
 
   it("runs installed setup from a mobile without writing the App Secret outside Keychain", async () => {

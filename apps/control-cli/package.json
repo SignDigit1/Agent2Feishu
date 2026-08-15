@@ -12,6 +12,9 @@
   },
   "dependencies": {
     "@codex-feishu/bridge": "workspace:*",
-    "@larksuiteoapi/node-sdk": "1.73.0"
+    "@codex-feishu/core": "workspace:*",
+    "@codex-feishu/feishu": "workspace:*",
+    "@larksuiteoapi/node-sdk": "1.73.0",
+    "better-sqlite3": "12.6.2"
   }
 }

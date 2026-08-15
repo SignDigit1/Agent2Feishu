@@ -552,6 +552,36 @@ export class SyncStore {
       .map((row) => row.chat_id);
   }
 
+  listActiveThreadChatMappings(): ThreadChatMapping[] {
+    return this.#db
+      .prepare<
+        [],
+        {
+          thread_id: string;
+          chat_id: string;
+          project_key: string;
+          cwd: string | null;
+          expected_name: string | null;
+          state: ThreadChatMappingState;
+        }
+      >(`
+        SELECT chats.thread_id, chats.chat_id, threads.project_key, threads.cwd, chats.expected_name, chats.state
+        FROM chats
+        INNER JOIN threads ON threads.thread_id = chats.thread_id
+        WHERE chats.state = 'active'
+        ORDER BY threads.last_observed_at DESC, chats.id DESC
+      `)
+      .all()
+      .map((row) => ({
+        threadId: row.thread_id,
+        chatId: row.chat_id,
+        projectKey: row.project_key,
+        ...(row.cwd === null ? {} : { cwd: row.cwd }),
+        expectedName: row.expected_name,
+        state: row.state,
+      }));
+  }
+
   findThreadChatMapping(threadId: string): ThreadChatMapping | null {
     const row = this.#db
       .prepare<
