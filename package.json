@@ -5,6 +5,7 @@
   "engines": { "node": ">=20.20.2" },
   "scripts": {
     "build": "pnpm -r build",
+    "package:mac": "bash scripts/build-macos-pkg.sh",
     "test": "vitest run",
     "typecheck": "pnpm -r typecheck",
     "lint": "pnpm typecheck",
