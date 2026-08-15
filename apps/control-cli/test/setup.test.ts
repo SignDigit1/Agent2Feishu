@@ -164,7 +164,7 @@ describe("secure setup and robot replacement", () => {
     expect(result.checks[0]).toMatchObject({ id: "credentials", status: "passed" });
     expect(result.checks.find((item) => item.id === "permissions")).toMatchObject({ status: "passed" });
     expect(result.checks.find((item) => item.id === "events")).toMatchObject({ status: "passed" });
-    expect(result.checks.find((item) => item.id === "owner_lookup")).toMatchObject({ status: "pending" });
+    expect(result.checks.map((item) => item.id)).toEqual(["credentials", "permissions", "events"]);
     expect(result.checks.map((item) => item.id)).not.toContain("publish");
     expect(result.checks.find((item) => item.id === "permissions")?.actionUrl).toContain("https://open.feishu.cn/app/cli_app/auth?");
     expect(result.checks.find((item) => item.id === "permissions")?.actionUrl).toContain("contact%3Auser.id%3Areadonly");

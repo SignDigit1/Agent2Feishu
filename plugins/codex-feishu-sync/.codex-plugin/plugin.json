@@ -1,6 +1,6 @@
 {
   "name": "codex-feishu-sync",
-  "version": "0.1.0+codex.20260815115440",
+  "version": "0.1.0+codex.20260815115956",
   "description": "Synchronize Codex desktop task lifecycle events with a local Feishu bridge.",
   "author": {
     "name": "Local developer"

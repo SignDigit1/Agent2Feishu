@@ -207,7 +207,7 @@ export interface InstalledSetupOptions {
 }
 
 export interface SetupGuideItem {
-  id: "credentials" | "permissions" | "events" | "owner_lookup";
+  id: "credentials" | "permissions" | "events";
   status: "passed" | "missing" | "warning" | "pending";
   title: string;
   detail: string;
@@ -473,7 +473,6 @@ function setupGuideFor(appId: string, inspection: SetupInspection): SetupGuideRe
           actionUrl: permissionUrl,
         },
         { id: "events", status: "pending", title: "事件与回调", detail: "开通上方检测权限后自动检查", actionTitle: "查看配置", actionUrl: `${appRoot}/event` },
-        { id: "owner_lookup", status: "pending", title: "手机号与通讯录范围", detail: "输入手机号后通过真实查询接口检查", actionTitle: "查看范围", actionUrl: `${appRoot}/auth` },
       ],
     };
   }
@@ -523,14 +522,6 @@ function setupGuideFor(appId: string, inspection: SetupInspection): SetupGuideRe
         detail: eventDetail,
         actionTitle: coreEventsPassed ? "查看事件" : "去配置",
         actionUrl: `${appRoot}/event`,
-      },
-      {
-        id: "owner_lookup",
-        status: "pending",
-        title: "手机号与通讯录范围",
-        detail: "输入手机号后通过真实查询接口检查该账号是否在通讯录权限范围内",
-        actionTitle: "查看范围",
-        actionUrl: `${appRoot}/auth`,
       },
     ],
   };
