@@ -374,6 +374,10 @@ export async function runInstalledSetup(options: InstalledSetupOptions = {}): Pr
   const requestBotInfo = options.requestBotInfo ?? requestOfficialBotInfo;
   const requestOwnerLookup = options.requestOwnerLookup ?? requestOfficialOwnerLookup;
   const configPath = path.join(support, "config.json");
+  const previousConfig = await readInstalledConfig(configPath);
+  const previousBotOpenId = installedBotOpenId(previousConfig);
+  const restart = options.restart ?? restartInstalledBridge;
+  let nextBotOpenId: string | null = null;
   const controller = new SetupController({
     keychain,
     robot: {
@@ -388,13 +392,49 @@ export async function runInstalledSetup(options: InstalledSetupOptions = {}): Pr
       markAwaitingManualBot: async () => undefined,
       confirmReplacement: async () => false,
     },
-    writeConfig: async (config) => writeInstalledConfig(support, Buffer.from(`${JSON.stringify(config)}\n`, "utf8")),
+    writeConfig: async (config) => {
+      nextBotOpenId = config.botOpenId;
+      await writeInstalledConfig(support, Buffer.from(`${JSON.stringify(config)}\n`, "utf8"));
+    },
     readConfig: async () => readInstalledConfig(configPath),
     restoreConfig: async (config) => restoreInstalledConfig(support, configPath, config),
-    restart: options.restart ?? restartInstalledBridge,
+    restart: async () => {
+      const botChanged = previousConfig !== null && previousBotOpenId !== nextBotOpenId;
+      if (!botChanged) return restart();
+      const previousUserOAuth = await keychain.get(KEYCHAIN_SERVICES.userOAuth);
+      const store = SyncStore.open(path.join(support, "sync.sqlite"));
+      let deactivatedChatIds: string[] = [];
+      try {
+        deactivatedChatIds = store.deactivateActiveChatMappings();
+        await keychain.delete(KEYCHAIN_SERVICES.userOAuth);
+        await restart();
+      } catch (error) {
+        const rollback = await Promise.allSettled([
+          Promise.resolve().then(() => store.reactivateChatMappings(deactivatedChatIds)),
+          previousUserOAuth === null
+            ? keychain.delete(KEYCHAIN_SERVICES.userOAuth)
+            : keychain.set(KEYCHAIN_SERVICES.userOAuth, previousUserOAuth),
+        ]);
+        const failures = rollback.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+        if (failures.length > 0) throw new AggregateError([error, ...failures], "Unable to restore the prior bot mapping state");
+        throw error;
+      } finally {
+        store.close();
+      }
+    },
   });
   await controller.setup({ appId, appSecret, mobile });
   return { configured: true as const };
+}
+
+function installedBotOpenId(contents: Uint8Array | null): string | null {
+  if (contents === null) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(contents).toString("utf8")) as { botOpenId?: unknown };
+    return typeof parsed.botOpenId === "string" && parsed.botOpenId.length > 0 ? parsed.botOpenId : null;
+  } catch {
+    return null;
+  }
 }
 
 async function writeInstalledConfig(support: string, contents: Uint8Array): Promise<void> {

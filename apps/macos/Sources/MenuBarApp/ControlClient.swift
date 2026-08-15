@@ -120,7 +120,6 @@ struct NotificationPreference: Codable, Equatable {
 enum MenuAction: Sendable {
     case pause
     case resume
-    case replaceBot
     case redactedLogs
     case notification(NotificationMode)
     case authorizeUser
@@ -143,7 +142,6 @@ final class ControlClient: @unchecked Sendable {
         switch action {
         case .pause: return ["pause", "--json"]
         case .resume: return ["resume", "--json"]
-        case .replaceBot: return ["replace-bot"]
         case .redactedLogs: return ["doctor", "--logs", "--redacted"]
         case .notification(let mode): return ["notification", mode.rawValue, "--json"]
         case .authorizeUser: return ["authorize-user", "--json"]

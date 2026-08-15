@@ -24,7 +24,6 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         add("重新授权飞书用户身份…", action: #selector(authorizeUser))
         add("项目设置", action: #selector(projectSettings))
         add("权限设置", action: #selector(permissionSettings))
-        add("更换机器人", action: #selector(replaceBot))
         add("查看脱敏日志", action: #selector(redactedLogs))
         menu.addItem(.separator())
         add("退出", action: #selector(quit))
@@ -90,7 +89,6 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
     @objc private func authorizeUser() { invoke(.authorizeUser) }
     @objc private func projectSettings() { presentProjectPicker(kind: .openChat) }
     @objc private func permissionSettings() { presentProjectPicker(kind: .permissions) }
-    @objc private func replaceBot() { invoke(.replaceBot) }
     @objc private func redactedLogs() { invoke(.redactedLogs) }
     @objc private func quit() { NSApplication.shared.terminate(nil) }
 

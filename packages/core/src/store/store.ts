@@ -582,6 +582,26 @@ export class SyncStore {
       }));
   }
 
+  deactivateActiveChatMappings(): string[] {
+    const deactivate = this.#db.transaction(() => {
+      const chatIds = this.#db
+        .prepare<[], { chat_id: string }>("SELECT chat_id FROM chats WHERE state = 'active' ORDER BY id")
+        .all()
+        .map((row) => row.chat_id);
+      this.#db.prepare("UPDATE chats SET state = 'inactive' WHERE state = 'active'").run();
+      return chatIds;
+    });
+    return deactivate.immediate();
+  }
+
+  reactivateChatMappings(chatIds: string[]): void {
+    const reactivate = this.#db.transaction((ids: string[]) => {
+      const statement = this.#db.prepare<[string]>("UPDATE chats SET state = 'active' WHERE chat_id = ? AND state = 'inactive'");
+      for (const chatId of ids) statement.run(chatId);
+    });
+    reactivate.immediate(chatIds);
+  }
+
   findThreadChatMapping(threadId: string): ThreadChatMapping | null {
     const row = this.#db
       .prepare<

@@ -324,6 +324,34 @@ describe("secure setup and robot replacement", () => {
     expect(Buffer.from(keychain.values.get(KEYCHAIN_SERVICES.appSecret)!)).toEqual(Buffer.from("secret-value"));
   });
 
+  it("uses the single setup flow to replace a bot, retire old groups, and require fresh user authorization", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-replace-"));
+    await writeFile(path.join(root, "config.json"), '{"botOpenId":"ou-old-bot"}\n');
+    const store = SyncStore.open(path.join(root, "sync.sqlite"));
+    store.bindThreadChat({ threadId: "thr-old", chatId: "oc-old", projectKey: "/private/project", expectedName: "项目 | 旧任务" });
+    store.close();
+    const keychain = new MemoryKeychain();
+    installActiveCredentials(keychain);
+    await keychain.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from("old-user-token"));
+    const restart = vi.fn(async () => undefined);
+
+    await runInstalledSetup({
+      applicationSupportDirectory: root,
+      keychain,
+      prompt: async (label) => label === "App ID" ? "cli-new" : "+8613812345678",
+      promptSecret: async () => "new-secret",
+      requestBotInfo: async () => ({ code: 0, bot: { open_id: "ou-new-bot", activate_status: 2 } }),
+      requestOwnerLookup: async () => ({ code: 0, data: { user_list: [{ user_id: "ou_owner", status: { is_activated: true } }] } }),
+      restart,
+    });
+
+    const reopened = SyncStore.open(path.join(root, "sync.sqlite"));
+    expect(reopened.findThreadChatMapping("thr-old")?.state).toBe("inactive");
+    reopened.close();
+    expect(await keychain.get(KEYCHAIN_SERVICES.userOAuth)).toBeNull();
+    expect(restart).toHaveBeenCalledOnce();
+  });
+
   it("removes staged keys and preserves active keys when Feishu returns a malformed owner lookup response", async () => {
     // Break caught: malformed official lookup data promoting a new app or overwriting a working active binding.
     const keychain = new MemoryKeychain();
@@ -351,6 +379,10 @@ describe("secure setup and robot replacement", () => {
     await writeFile(configPath, originalConfig);
     const keychain = new MemoryKeychain();
     const active = installActiveCredentials(keychain);
+    await keychain.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from("old-user-token"));
+    const store = SyncStore.open(path.join(root, "sync.sqlite"));
+    store.bindThreadChat({ threadId: "thr-old", chatId: "oc-old", projectKey: "/private/project" });
+    store.close();
 
     await expect(runInstalledSetup({
       applicationSupportDirectory: root,
@@ -366,6 +398,10 @@ describe("secure setup and robot replacement", () => {
     expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppId)).toBe(false);
     expect(keychain.values.has(KEYCHAIN_SERVICES.stagedAppSecret)).toBe(false);
     expectActiveCredentials(keychain, active);
+    expect(Buffer.from((await keychain.get(KEYCHAIN_SERVICES.userOAuth))!)).toEqual(Buffer.from("old-user-token"));
+    const reopened = SyncStore.open(path.join(root, "sync.sqlite"));
+    expect(reopened.findThreadChatMapping("thr-old")?.state).toBe("active");
+    reopened.close();
   });
 
   it("reports only whether all active Keychain credentials are configured", async () => {
