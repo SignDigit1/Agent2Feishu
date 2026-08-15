@@ -28,9 +28,10 @@ interface RouterResponse {
   resultType: "success" | "error";
   result?: unknown;
   error?: string;
+  handledByClientId?: string;
 }
 
-type DesktopIpcRequest = (method: string, params: unknown) => Promise<RouterResponse>;
+type DesktopIpcRequest = (method: string, params: unknown, options?: { targetClientId?: string }) => Promise<RouterResponse>;
 
 interface RecordValue { [key: string]: unknown }
 
@@ -61,14 +62,29 @@ function thrownAfterIssue(error: unknown): boolean {
 
 export class CodexDesktopIpcDelivery {
   readonly #request: DesktopIpcRequest;
+  readonly #hostId: string;
 
-  constructor(options: { request?: DesktopIpcRequest; socketPath?: string } = {}) {
+  constructor(options: { request?: DesktopIpcRequest; socketPath?: string; hostId?: string } = {}) {
     const socketPath = options.socketPath ?? path.join(homedir(), ".codex", "ipc", "ipc.sock");
-    this.#request = options.request ?? ((method, params) => requestDesktopRouter(socketPath, method, params));
+    this.#request = options.request ?? ((method, params, requestOptions) => requestDesktopRouter(socketPath, method, params, requestOptions));
+    this.#hostId = options.hostId ?? "local";
   }
 
   async send(input: DesktopIpcDeliveryRequest): Promise<DesktopIpcDeliveryResult> {
     const userInput = [{ type: "text" as const, text: input.text, text_elements: [] as [] }];
+    let targetClientId: string;
+    try {
+      const owner = await this.#request("thread-owner-discovery", {
+        hostId: this.#hostId,
+        conversationId: input.threadId,
+      });
+      if (owner.resultType !== "success" || typeof owner.handledByClientId !== "string" || owner.handledByClientId.length === 0) {
+        return { status: "retryable" };
+      }
+      targetClientId = owner.handledByClientId;
+    } catch {
+      return { status: "retryable" };
+    }
     try {
       const steered = await this.#request("thread-follower-steer-turn", {
         conversationId: input.threadId,
@@ -87,7 +103,7 @@ export class CodexDesktopIpcDelivery {
         },
         attachments: [],
         clientUserMessageId: input.clientUserMessageId,
-      });
+      }, { targetClientId });
       if (steered.resultType === "success") {
         const turnId = nestedString(steered.result, ["turnId"]);
         if (turnId !== null) return { status: "sent", turnId };
@@ -107,7 +123,7 @@ export class CodexDesktopIpcDelivery {
           sandboxPolicy: input.sandboxPolicy,
         },
         mcpAppModelContextAttachments: [],
-      });
+      }, { targetClientId });
       if (started.resultType === "success") {
         const turnId = nestedString(started.result, ["result", "turn", "id"])
           ?? nestedString(started.result, ["turn", "id"]);
@@ -130,7 +146,12 @@ class DesktopIpcTransportError extends Error {
   }
 }
 
-async function requestDesktopRouter(socketPath: string, method: string, params: unknown): Promise<RouterResponse> {
+async function requestDesktopRouter(
+  socketPath: string,
+  method: string,
+  params: unknown,
+  options: { targetClientId?: string } = {},
+): Promise<RouterResponse> {
   const metadata = await lstat(socketPath).catch(() => null);
   if (metadata === null || !metadata.isSocket() || (typeof process.getuid === "function" && metadata.uid !== process.getuid())) {
     throw new DesktopIpcTransportError("desktop IPC socket unavailable", false);
@@ -205,6 +226,7 @@ async function requestDesktopRouter(socketPath: string, method: string, params: 
             type: "request",
             requestId,
             sourceClientId: initializedClientId,
+            ...(options.targetClientId === undefined ? {} : { targetClientId: options.targetClientId }),
             version: 1,
             method,
             params,
@@ -217,6 +239,7 @@ async function requestDesktopRouter(socketPath: string, method: string, params: 
             resultType: message.resultType === "success" ? "success" : "error",
             ...(message.result !== undefined ? { result: message.result } : {}),
             ...(typeof message.error === "string" ? { error: message.error } : {}),
+            ...(typeof message.handledByClientId === "string" ? { handledByClientId: message.handledByClientId } : {}),
           });
           return;
         }

@@ -4,7 +4,9 @@ import { CodexDesktopIpcDelivery } from "../src/codex-desktop-ipc.js";
 
 describe("CodexDesktopIpcDelivery", () => {
   it("steers the desktop-owned active turn through the private IPC protocol", async () => {
-    const request = vi.fn(async () => ({ resultType: "success" as const, result: { turnId: "turn-active" } }));
+    const request = vi.fn()
+      .mockResolvedValueOnce({ resultType: "success" as const, result: {}, handledByClientId: "owner-1" })
+      .mockResolvedValueOnce({ resultType: "success" as const, result: { turnId: "turn-active" } });
     const delivery = new CodexDesktopIpcDelivery({ request });
 
     await expect(delivery.send({
@@ -16,8 +18,12 @@ describe("CodexDesktopIpcDelivery", () => {
       sandboxPolicy: { type: "workspaceWrite", writableRoots: ["/repo"], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
     })).resolves.toEqual({ status: "sent", turnId: "turn-active" });
 
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(request).toHaveBeenCalledWith("thread-follower-steer-turn", {
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenNthCalledWith(1, "thread-owner-discovery", {
+      hostId: "local",
+      conversationId: "thr-1",
+    });
+    expect(request).toHaveBeenNthCalledWith(2, "thread-follower-steer-turn", {
       conversationId: "thr-1",
       input: [{ type: "text", text: "来自飞书", text_elements: [] }],
       restoreMessage: {
@@ -34,11 +40,13 @@ describe("CodexDesktopIpcDelivery", () => {
       },
       attachments: [],
       clientUserMessageId: "feishu:om-1",
-    });
+    }, { targetClientId: "owner-1" });
   });
 
   it("accepts a successful active-turn steer while waiting for the real turn notification", async () => {
-    const request = vi.fn(async () => ({ resultType: "success" as const, result: {} }));
+    const request = vi.fn()
+      .mockResolvedValueOnce({ resultType: "success" as const, result: {}, handledByClientId: "owner-1" })
+      .mockResolvedValueOnce({ resultType: "success" as const, result: {} });
     const delivery = new CodexDesktopIpcDelivery({ request });
 
     await expect(delivery.send({
@@ -53,6 +61,7 @@ describe("CodexDesktopIpcDelivery", () => {
 
   it("starts a desktop-owned idle thread when steering is definitely rejected", async () => {
     const request = vi.fn()
+      .mockResolvedValueOnce({ resultType: "success", result: {}, handledByClientId: "owner-1" })
       .mockResolvedValueOnce({ resultType: "error", error: "Conversation thr-1 does not have an active turn." })
       .mockResolvedValueOnce({ resultType: "success", result: { result: { turn: { id: "turn-new" } } } });
     const delivery = new CodexDesktopIpcDelivery({ request });
@@ -66,7 +75,7 @@ describe("CodexDesktopIpcDelivery", () => {
       sandboxPolicy: { type: "readOnly", networkAccess: false },
     })).resolves.toEqual({ status: "sent", turnId: "turn-new" });
 
-    expect(request).toHaveBeenNthCalledWith(2, "thread-follower-start-turn", {
+    expect(request).toHaveBeenNthCalledWith(3, "thread-follower-start-turn", {
       conversationId: "thr-1",
       turnStartParams: {
         input: [{ type: "text", text: "继续", text_elements: [] }],
@@ -76,11 +85,13 @@ describe("CodexDesktopIpcDelivery", () => {
         sandboxPolicy: { type: "readOnly", networkAccess: false },
       },
       mcpAppModelContextAttachments: [],
-    });
+    }, { targetClientId: "owner-1" });
   });
 
   it("does not retry an issued request whose outcome is unknown", async () => {
-    const request = vi.fn(async () => { throw Object.assign(new Error("request timeout"), { issued: true }); });
+    const request = vi.fn()
+      .mockResolvedValueOnce({ resultType: "success" as const, result: {}, handledByClientId: "owner-1" })
+      .mockRejectedValueOnce(Object.assign(new Error("request timeout"), { issued: true }));
     const delivery = new CodexDesktopIpcDelivery({ request });
 
     await expect(delivery.send({
