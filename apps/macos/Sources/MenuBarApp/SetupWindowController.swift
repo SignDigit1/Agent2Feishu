@@ -1,6 +1,8 @@
 import AppKit
 import Foundation
 
+private let userAuthorizationRedirectURL = "http://127.0.0.1:48121/oauth/callback"
+
 @MainActor
 final class SetupWindowController: NSWindowController, NSWindowDelegate {
     private let client: ControlClient
@@ -15,6 +17,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
     private let backButton = NSButton(title: "返回修改", target: nil, action: nil)
     private var presentationState = SetupPresentationState()
     private var currentGuide: SetupGuide?
+    private var awaitingUserAuthorization = false
 
     init(client: ControlClient) {
         self.client = client
@@ -98,7 +101,8 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func primaryAction() {
-        if guideView.isHidden { checkCredentials() }
+        if awaitingUserAuthorization { authorizeUser() }
+        else if guideView.isHidden { checkCredentials() }
         else if currentGuide?.hasBlockingIssues == true { checkCredentials() }
         else { configureBot() }
     }
@@ -242,10 +246,98 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 try client.configureBot(payload)
-                await self?.finishSetup(succeeded: true, message: "")
+                await self?.showUserAuthorizationStep()
             } catch {
                 await self?.finishSetup(succeeded: false, message: SetupPresentationState.setupFailureMessage(for: error))
             }
+        }
+    }
+
+    private func showUserAuthorizationStep() {
+        presentationState.finishSubmission(succeeded: true)
+        awaitingUserAuthorization = true
+        currentGuide = nil
+        appSecretField.stringValue = ""
+        mobileField.stringValue = ""
+        guideView.arrangedSubviews.forEach {
+            guideView.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
+
+        let explanation = NSTextField(wrappingLabelWithString: "机器人已连接。先在飞书开放平台的“安全设置 → 重定向 URL”中添加以下地址，然后再开始授权。")
+        explanation.maximumNumberOfLines = 4
+        explanation.translatesAutoresizingMaskIntoConstraints = false
+        explanation.widthAnchor.constraint(equalToConstant: 594).isActive = true
+        guideView.addArrangedSubview(explanation)
+
+        let redirectField = NSTextField(string: userAuthorizationRedirectURL)
+        redirectField.isEditable = false
+        redirectField.isSelectable = true
+        redirectField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        redirectField.translatesAutoresizingMaskIntoConstraints = false
+        redirectField.widthAnchor.constraint(equalToConstant: 360).isActive = true
+        let copyButton = NSButton(title: "复制地址", target: self, action: #selector(copyUserAuthorizationRedirectURL))
+        let configureButton = NSButton(title: "打开飞书配置", target: self, action: #selector(openUserAuthorizationConfiguration))
+        let redirectRow = NSStackView(views: [redirectField, copyButton, configureButton])
+        redirectRow.orientation = .horizontal
+        redirectRow.alignment = .centerY
+        redirectRow.spacing = 8
+        guideView.addArrangedSubview(redirectRow)
+
+        let purpose = NSTextField(wrappingLabelWithString: "该授权用于设置群免打扰和按所选提醒方式发送通知。回调只监听本机 127.0.0.1。")
+        purpose.textColor = .secondaryLabelColor
+        purpose.maximumNumberOfLines = 3
+        purpose.translatesAutoresizingMaskIntoConstraints = false
+        purpose.widthAnchor.constraint(equalToConstant: 594).isActive = true
+        guideView.addArrangedSubview(purpose)
+
+        titleLabel.stringValue = "3. 授权飞书用户身份"
+        primaryButton.title = "已配置，开始授权"
+        primaryButton.isEnabled = true
+        backButton.isHidden = true
+        statusLabel.stringValue = "保存飞书后台配置后，点击“已配置，开始授权”。"
+        statusLabel.textColor = .secondaryLabelColor
+    }
+
+    @objc private func copyUserAuthorizationRedirectURL() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(userAuthorizationRedirectURL, forType: .string)
+        statusLabel.stringValue = "回调地址已复制。"
+        statusLabel.textColor = .secondaryLabelColor
+    }
+
+    @objc private func openUserAuthorizationConfiguration() {
+        let appId = appIdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !appId.isEmpty,
+              let encodedAppId = appId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "https://open.feishu.cn/app/\(encodedAppId)/security") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func authorizeUser() {
+        guard presentationState.beginSubmission() else { return }
+        primaryButton.isEnabled = false
+        statusLabel.stringValue = "正在打开飞书授权页面…"
+        statusLabel.textColor = .secondaryLabelColor
+        let client = self.client
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                _ = try client.perform(.authorizeUser)
+                await self?.finishUserAuthorization(succeeded: true)
+            } catch {
+                await self?.finishUserAuthorization(succeeded: false)
+            }
+        }
+    }
+
+    private func finishUserAuthorization(succeeded: Bool) {
+        presentationState.finishSubmission(succeeded: succeeded)
+        primaryButton.isEnabled = true
+        if succeeded {
+            close()
+        } else {
+            statusLabel.textColor = .systemRed
+            statusLabel.stringValue = "授权未完成。请确认飞书后台已开通所需用户权限后重试。"
         }
     }
 
@@ -262,6 +354,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func showCredentialsStep() {
+        awaitingUserAuthorization = false
         currentGuide = nil
         credentialsView.isHidden = false
         guideView.isHidden = true
