@@ -8,6 +8,7 @@ import {
   bridgeBundleArguments,
   bridgeLaunchArguments,
   createInstallPlan,
+  installedRuntimePath,
   main,
   publishStagedRuntime,
   renderLaunchAgent,
@@ -119,11 +120,12 @@ describe("macOS installer", () => {
 
   it("registers an identifiable native bridge launcher instead of Node as the background item", () => {
     // Break caught: macOS showing an unexplained generic `node` background item.
-    expect(bridgeLaunchArguments("/Support/current", "/Runtime/node")).toEqual([
+    expect(bridgeLaunchArguments("/Support/current")).toEqual([
       "/Support/current/bin/Codex Feishu Sync Bridge",
-      "/Runtime/node",
+      "/Support/current/bin/Codex Feishu Sync Runtime",
       "/Support/current/js/bridge.cjs",
     ]);
+    expect(path.basename(installedRuntimePath("/Support/current"))).not.toBe("node");
   });
 
   it("resolves the native SQLite addon included with the installed bridge", () => {

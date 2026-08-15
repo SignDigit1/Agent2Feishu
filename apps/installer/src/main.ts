@@ -75,11 +75,16 @@ export function runtimeArtifactPaths(workspaceRoot: string): {
   };
 }
 
-export function bridgeLaunchArguments(currentLink: string, nodePath: string): string[] {
-  if (!path.isAbsolute(currentLink) || !path.isAbsolute(nodePath)) throw new Error("Bridge launch paths must be absolute");
+export function installedRuntimePath(currentLink: string): string {
+  if (!path.isAbsolute(currentLink)) throw new Error("Runtime path must be absolute");
+  return path.join(currentLink, "bin", "Codex Feishu Sync Runtime");
+}
+
+export function bridgeLaunchArguments(currentLink: string): string[] {
+  if (!path.isAbsolute(currentLink)) throw new Error("Bridge launch paths must be absolute");
   return [
     path.join(currentLink, "bin", "Codex Feishu Sync Bridge"),
-    nodePath,
+    installedRuntimePath(currentLink),
     path.join(currentLink, "js", "bridge.cjs"),
   ];
 }
@@ -208,6 +213,7 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
   const artifacts = runtimeArtifactPaths(context.workspaceRoot);
   await copyRuntimeArtifact(artifacts.bridge, path.join(plan.stagingDirectory, "js", "bridge.cjs"));
   await copyRuntimeArtifact(artifacts.bridgeLauncher, path.join(plan.stagingDirectory, "bin", "Codex Feishu Sync Bridge"), 0o700);
+  await copyRuntimeArtifact(context.nodePath, path.join(plan.stagingDirectory, "bin", "Codex Feishu Sync Runtime"), 0o700);
   await copyRuntimeArtifact(artifacts.hook, path.join(plan.stagingDirectory, "js", "hook.js"));
   await copyRuntimeArtifact(artifacts.control, path.join(plan.stagingDirectory, "js", "control.js"));
   await copyRuntimeArtifact(artifacts.menu, path.join(plan.stagingDirectory, "bin", "CodexFeishuMenu"), 0o700);
@@ -219,14 +225,15 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
   const logsDirectory = path.join(plan.applicationSupportDirectory, "logs");
   await mkdir(binDirectory, { recursive: true, mode: 0o700 });
   await mkdir(logsDirectory, { recursive: true, mode: 0o700 });
-  await writeExecutable(path.join(binDirectory, "codex-feishu-bridge"), renderNodeWrapper(context.nodePath, path.join(plan.currentLink, "js", "bridge.cjs")));
-  await writeExecutable(path.join(binDirectory, "codex-feishu-hook"), renderNodeWrapper(context.nodePath, path.join(plan.currentLink, "js", "hook.js")));
-  await writeExecutable(path.join(binDirectory, "codex-feishu-ctl"), renderNodeWrapper(context.nodePath, path.join(plan.currentLink, "js", "control.js")));
+  const runtimePath = installedRuntimePath(plan.currentLink);
+  await writeExecutable(path.join(binDirectory, "codex-feishu-bridge"), renderNodeWrapper(runtimePath, path.join(plan.currentLink, "js", "bridge.cjs")));
+  await writeExecutable(path.join(binDirectory, "codex-feishu-hook"), renderNodeWrapper(runtimePath, path.join(plan.currentLink, "js", "hook.js")));
+  await writeExecutable(path.join(binDirectory, "codex-feishu-ctl"), renderNodeWrapper(runtimePath, path.join(plan.currentLink, "js", "control.js")));
   await copyRuntimeArtifact(artifacts.uiSender, path.join(binDirectory, "codex-feishu-ui-send"), 0o700);
 
   const bridgePlist = renderLaunchAgent({
     label: BRIDGE_LABEL,
-    programArguments: bridgeLaunchArguments(plan.currentLink, context.nodePath),
+    programArguments: bridgeLaunchArguments(plan.currentLink),
     stdoutPath: path.join(logsDirectory, "bridge.log"),
     stderrPath: path.join(logsDirectory, "bridge.error.log"),
     keepAlive: true,
