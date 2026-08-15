@@ -39,6 +39,7 @@ export interface InboundMediaFacade {
 
 type InboundStore = Pick<
   SyncStore,
+  | "bindUiInputTurn"
   | "bindInboundTurnAttempt"
   | "claimInboundFeishuAttempt"
   | "claimOutboundIntentAttempt"
@@ -79,7 +80,17 @@ export interface InboundRunnerOptions {
   heartbeatMs?: number;
   /** Only production after acquiring the Hook IPC singleton may revoke a live lease. */
   recoveryAuthority?: boolean;
-  uiDelivery?: { send(input: { threadId: string; text: string }): Promise<"sent" | "retryable" | "ambiguous"> };
+  uiDelivery?: { send(input: {
+    threadId: string;
+    text: string;
+    cwd: string;
+    clientUserMessageId: string;
+    approvalPolicy: "untrusted" | "on-request";
+    sandboxPolicy:
+      | { type: "readOnly"; networkAccess: boolean }
+      | { type: "workspaceWrite"; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean }
+      | { type: "dangerFullAccess" };
+  }): Promise<{ status: "sent"; turnId: string } | { status: "retryable" } | { status: "ambiguous" }> };
 }
 
 export type InboundMessageResult =
@@ -530,9 +541,16 @@ export class InboundRunner {
     return completed ? { accepted: true, state: "queued", threadId: mapping.threadId } : { accepted: false, reason: "duplicate" };
   }
 
-  async #queueClaimThenUi(intentKey: string, intent: TurnIntentPayload, mapping: { threadId: string }, message: InboundFeishuMessage): Promise<InboundMessageResult> {
+  async #queueClaimThenUi(
+    intentKey: string,
+    intent: TurnIntentPayload,
+    mapping: { threadId: string; chatId: string; projectKey: string; cwd?: string | null },
+    message: InboundFeishuMessage,
+  ): Promise<InboundMessageResult> {
     const queued = this.#queueClaim(intentKey, intent, mapping, message);
     if (!queued.accepted || this.#uiDelivery === undefined || message.attachments.length !== 0) return queued;
+    const policy = this.#store.findProjectPolicy(mapping.projectKey);
+    if (policy === null || typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return queued;
     const claimed = this.#store.claimPendingInputForUi({
       threadId: mapping.threadId,
       messageId: message.messageId,
@@ -540,14 +558,27 @@ export class InboundRunner {
       now: this.#now(),
     });
     if (claimed === null) return queued;
-    const result = await this.#uiDelivery.send({ threadId: mapping.threadId, text: claimed.text });
-    if (result === "sent") {
+    const result = await this.#uiDelivery.send({
+      threadId: mapping.threadId,
+      text: claimed.text,
+      cwd: mapping.cwd,
+      clientUserMessageId: intent.clientUserMessageId,
+      ...policyFor(policy.accessMode, mapping.cwd),
+    });
+    if (result.status === "sent") {
       if (!this.#store.markPendingInputUiIssued(message.messageId, this.#ownerToken, this.#now())) {
+        this.#store.markPendingInputUiNeedsConfirmation(message.messageId, this.#ownerToken);
+      } else if (this.#store.bindUiInputTurn({
+        threadId: mapping.threadId,
+        turnId: result.turnId,
+        prompt: claimed.text,
+        now: this.#now(),
+      }) === null) {
         this.#store.markPendingInputUiNeedsConfirmation(message.messageId, this.#ownerToken);
       }
       return queued;
     }
-    if (result === "retryable") this.#store.resetPendingInputFromUi(message.messageId, this.#ownerToken);
+    if (result.status === "retryable") this.#store.resetPendingInputFromUi(message.messageId, this.#ownerToken);
     else this.#store.markPendingInputUiNeedsConfirmation(message.messageId, this.#ownerToken);
     return queued;
   }

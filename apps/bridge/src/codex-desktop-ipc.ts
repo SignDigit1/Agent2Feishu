@@ -1,0 +1,228 @@
+import { randomUUID } from "node:crypto";
+import { lstat } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import net from "node:net";
+
+type SandboxPolicy =
+  | { type: "readOnly"; networkAccess: boolean }
+  | { type: "workspaceWrite"; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean }
+  | { type: "dangerFullAccess" };
+
+export interface DesktopIpcDeliveryRequest {
+  threadId: string;
+  text: string;
+  cwd: string;
+  clientUserMessageId: string;
+  approvalPolicy: "untrusted" | "on-request";
+  sandboxPolicy: SandboxPolicy;
+}
+
+export type DesktopIpcDeliveryResult =
+  | { status: "sent"; turnId: string }
+  | { status: "retryable" }
+  | { status: "ambiguous" };
+
+interface RouterResponse {
+  resultType: "success" | "error";
+  result?: unknown;
+  error?: string;
+}
+
+type DesktopIpcRequest = (method: string, params: unknown) => Promise<RouterResponse>;
+
+interface RecordValue { [key: string]: unknown }
+
+function isRecord(value: unknown): value is RecordValue {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nestedString(value: unknown, keys: string[]): string | null {
+  let current = value;
+  for (const key of keys) {
+    if (!isRecord(current)) return null;
+    current = current[key];
+  }
+  return typeof current === "string" && current.length > 0 ? current : null;
+}
+
+function noActiveTurn(error: string | undefined): boolean {
+  return typeof error === "string" && /(?:does not have|without|no) an? active turn|no active turn/i.test(error);
+}
+
+function definitelyNotIssued(error: string | undefined): boolean {
+  return error === "no-client-found" || error === "no-handler-for-request" || error === "request-version-mismatch";
+}
+
+function thrownAfterIssue(error: unknown): boolean {
+  return isRecord(error) && error.issued === true;
+}
+
+export class CodexDesktopIpcDelivery {
+  readonly #request: DesktopIpcRequest;
+
+  constructor(options: { request?: DesktopIpcRequest; socketPath?: string } = {}) {
+    const socketPath = options.socketPath ?? path.join(homedir(), ".codex", "ipc", "ipc.sock");
+    this.#request = options.request ?? ((method, params) => requestDesktopRouter(socketPath, method, params));
+  }
+
+  async send(input: DesktopIpcDeliveryRequest): Promise<DesktopIpcDeliveryResult> {
+    const userInput = [{ type: "text" as const, text: input.text, text_elements: [] as [] }];
+    try {
+      const steered = await this.#request("thread-follower-steer-turn", {
+        conversationId: input.threadId,
+        input: userInput,
+        restoreMessage: {
+          id: input.clientUserMessageId,
+          text: input.text,
+          cwd: input.cwd,
+          createdAt: Date.now(),
+          context: {
+            prompt: input.text,
+            workspaceRoots: [input.cwd],
+            collaborationMode: null,
+            commentAttachments: [],
+          },
+        },
+        attachments: [],
+        clientUserMessageId: input.clientUserMessageId,
+      });
+      if (steered.resultType === "success") {
+        const turnId = nestedString(steered.result, ["turnId"]);
+        return turnId === null ? { status: "ambiguous" } : { status: "sent", turnId };
+      }
+      if (!noActiveTurn(steered.error)) {
+        return definitelyNotIssued(steered.error) ? { status: "retryable" } : { status: "ambiguous" };
+      }
+
+      const started = await this.#request("thread-follower-start-turn", {
+        conversationId: input.threadId,
+        turnStartParams: {
+          input: userInput,
+          clientUserMessageId: input.clientUserMessageId,
+          cwd: input.cwd,
+          approvalPolicy: input.approvalPolicy,
+          sandboxPolicy: input.sandboxPolicy,
+        },
+        mcpAppModelContextAttachments: [],
+      });
+      if (started.resultType === "success") {
+        const turnId = nestedString(started.result, ["result", "turn", "id"])
+          ?? nestedString(started.result, ["turn", "id"]);
+        return turnId === null ? { status: "ambiguous" } : { status: "sent", turnId };
+      }
+      return definitelyNotIssued(started.error) ? { status: "retryable" } : { status: "ambiguous" };
+    } catch (error) {
+      return thrownAfterIssue(error) ? { status: "ambiguous" } : { status: "retryable" };
+    }
+  }
+}
+
+class DesktopIpcTransportError extends Error {
+  readonly issued: boolean;
+
+  constructor(message: string, issued: boolean) {
+    super(message);
+    this.name = "DesktopIpcTransportError";
+    this.issued = issued;
+  }
+}
+
+async function requestDesktopRouter(socketPath: string, method: string, params: unknown): Promise<RouterResponse> {
+  const metadata = await lstat(socketPath).catch(() => null);
+  if (metadata === null || !metadata.isSocket() || (typeof process.getuid === "function" && metadata.uid !== process.getuid())) {
+    throw new DesktopIpcTransportError("desktop IPC socket unavailable", false);
+  }
+  const parent = await lstat(path.dirname(socketPath)).catch(() => null);
+  if (parent === null || !parent.isDirectory() || (typeof process.getuid === "function" && parent.uid !== process.getuid()) || (parent.mode & 0o022) !== 0) {
+    throw new DesktopIpcTransportError("desktop IPC directory is not private", false);
+  }
+
+  return new Promise<RouterResponse>((resolve, reject) => {
+    const socket = net.createConnection(socketPath);
+    const initializeRequestId = randomUUID();
+    const requestId = randomUUID();
+    let buffer = Buffer.alloc(0);
+    let initializedClientId: string | null = null;
+    let issued = false;
+    let settled = false;
+    const timer = setTimeout(() => finishReject(new DesktopIpcTransportError("desktop IPC request timed out", issued)), 6_000);
+    timer.unref();
+
+    const finishResolve = (response: RouterResponse): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(response);
+    };
+    const finishReject = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      reject(error);
+    };
+    const write = (message: unknown): void => {
+      const body = Buffer.from(JSON.stringify(message));
+      const frame = Buffer.allocUnsafe(body.length + 4);
+      frame.writeUInt32LE(body.length, 0);
+      body.copy(frame, 4);
+      socket.write(frame);
+    };
+
+    socket.once("connect", () => {
+      write({ type: "request", requestId: initializeRequestId, version: 0, method: "initialize", params: { clientType: "codex-feishu-sync" } });
+    });
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, Buffer.from(chunk)]);
+      while (buffer.length >= 4) {
+        const frameLength = buffer.readUInt32LE(0);
+        if (frameLength === 0 || frameLength > 1_048_576) {
+          finishReject(new DesktopIpcTransportError("invalid desktop IPC frame", issued));
+          return;
+        }
+        if (buffer.length < frameLength + 4) return;
+        let message: unknown;
+        try {
+          message = JSON.parse(buffer.subarray(4, frameLength + 4).toString("utf8"));
+        } catch {
+          finishReject(new DesktopIpcTransportError("invalid desktop IPC JSON", issued));
+          return;
+        }
+        buffer = buffer.subarray(frameLength + 4);
+        if (!isRecord(message) || message.type !== "response" || typeof message.requestId !== "string") continue;
+        if (message.requestId === initializeRequestId) {
+          initializedClientId = nestedString(message, ["result", "clientId"]);
+          if (message.resultType !== "success" || initializedClientId === null) {
+            finishReject(new DesktopIpcTransportError("desktop IPC initialization failed", false));
+            return;
+          }
+          issued = true;
+          write({
+            type: "request",
+            requestId,
+            sourceClientId: initializedClientId,
+            version: 1,
+            method,
+            params,
+            timeoutMs: 5_000,
+          });
+          continue;
+        }
+        if (message.requestId === requestId) {
+          finishResolve({
+            resultType: message.resultType === "success" ? "success" : "error",
+            ...(message.result !== undefined ? { result: message.result } : {}),
+            ...(typeof message.error === "string" ? { error: message.error } : {}),
+          });
+          return;
+        }
+      }
+    });
+    socket.once("error", (error) => finishReject(new DesktopIpcTransportError(error.message, issued)));
+    socket.once("close", () => {
+      if (!settled) finishReject(new DesktopIpcTransportError("desktop IPC connection closed", issued));
+    });
+  });
+}

@@ -31,7 +31,7 @@ describe("startProductionBridge", () => {
     seed.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });
     seed.close();
     let messageHandler: ((message: { eventId: string; messageId: string; chatId: string; senderOpenId: string; text: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
-    const uiDelivery = { send: vi.fn(async () => "sent" as const) };
+    const uiDelivery = { send: vi.fn(async () => ({ status: "sent" as const, turnId: "turn-ui" })) };
     const appServer = {
       stop: vi.fn(),
       onNotification: vi.fn(() => vi.fn()),
@@ -63,7 +63,7 @@ describe("startProductionBridge", () => {
 
     await messageHandler?.({ eventId: "evt-ui", messageId: "om-ui", chatId: "oc-ui", senderOpenId: "ou-owner", text: "继续处理", mentionedBot: true, createdAt: 1, attachments: [] });
 
-    expect(uiDelivery.send).toHaveBeenCalledWith({ threadId: "thr-ui", text: "继续处理" });
+    expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr-ui", text: "继续处理" }));
     await bridge.close();
   });
 

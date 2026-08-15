@@ -154,7 +154,7 @@ describe("InboundRunner", () => {
       throw Object.assign(new Error("thread thr-1 already has an active writer"), { name: "JsonRpcError" });
     });
     const createReplyStream = vi.fn();
-    const uiDelivery = { send: vi.fn(async () => "sent" as const) };
+    const uiDelivery = { send: vi.fn(async () => ({ status: "sent" as const, turnId: "turn-desktop" })) };
     const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream }, uiDelivery });
 
     await expect(runner.onMessage({ ...message("om-active-writer", "run after desktop turn"), attachments: [] })).resolves.toEqual({
@@ -163,7 +163,13 @@ describe("InboundRunner", () => {
       threadId: "thr-1",
     });
 
-    expect(uiDelivery.send).toHaveBeenCalledWith({ threadId: "thr-1", text: "run after desktop turn" });
+    expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: "thr-1",
+      text: "run after desktop turn",
+      cwd: "/repo/project",
+      clientUserMessageId: "feishu:om-active-writer",
+    }));
+    expect(store.findOutboundIntent("feishu-origin:turn-desktop")).not.toBeNull();
     expect(store.claimNextInput("thr-1")).toBeNull();
     expect(codex.startTurn).not.toHaveBeenCalled();
     expect(createReplyStream).not.toHaveBeenCalled();
@@ -175,7 +181,7 @@ describe("InboundRunner", () => {
     codex.readThread = vi.fn(async () => {
       throw Object.assign(new Error("thread thr-1 already has an active writer"), { name: "JsonRpcError" });
     });
-    const uiDelivery = { send: vi.fn(async () => "sent" as const) };
+    const uiDelivery = { send: vi.fn(async () => ({ status: "sent" as const, turnId: "turn-desktop-read" })) };
     const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn() }, uiDelivery });
 
     await expect(runner.onMessage({ ...message("om-read-conflict", "send through UI"), attachments: [] })).resolves.toEqual({
@@ -184,7 +190,8 @@ describe("InboundRunner", () => {
       threadId: "thr-1",
     });
 
-    expect(uiDelivery.send).toHaveBeenCalledWith({ threadId: "thr-1", text: "send through UI" });
+    expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr-1", text: "send through UI" }));
+    expect(store.findOutboundIntent("feishu-origin:turn-desktop-read")).not.toBeNull();
   });
 
   it("persists an attachment-only active input as a non-empty normalized FIFO continuation", async () => {
