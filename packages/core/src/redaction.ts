@@ -15,6 +15,8 @@ const posixAbsolutePath = new RegExp(String.raw`(?<![:/\w])${posixPath}`, "g");
 const quotedWindowsAbsolutePath = /"([A-Za-z]:\\(?:[^"\\\r\n]+\\)*[^"\\\r\n]+)"/g;
 const windowsPathSegment = "(?:\\\\ |[^\\s\\\"'`<>()[\\]{}\\\\])+";
 const windowsAbsolutePath = new RegExp(String.raw`\b[A-Za-z]:\\(?:${windowsPathSegment}\\)*${windowsPathSegment}`, "g");
+const codexAnnotation = /:codex-annotation\{index="\d+"\}[ \t]*/g;
+const codexCitation = /\uE200(?:cite|filecite)\uE202[^\uE201\r\n]*\uE201/g;
 
 function decodedBasename(path: string): string {
   try {
@@ -26,6 +28,8 @@ function decodedBasename(path: string): string {
 
 export function redactForFeishu(value: string): string {
   return value
+    .replace(codexAnnotation, "")
+    .replace(codexCitation, "")
     .replace(localFileUrl, (_match, path: string) => decodedBasename(path))
     .replace(posixAbsolutePath, (path) => posix.basename(path))
     .replace(quotedWindowsAbsolutePath, (_match, path: string) => `"${win32.basename(path)}"`)

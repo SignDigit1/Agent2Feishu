@@ -54,4 +54,10 @@ describe("redactForFeishu", () => {
     // Break caught: one greedy Windows match discards text and an earlier basename between two local paths.
     expect(redactForFeishu("First C:\\a\\x and second C:\\b\\y")).toBe("First x and second y");
   });
+
+  it("removes Codex-only annotation and citation markers while preserving the reply text", () => {
+    expect(
+      redactForFeishu(':codex-annotation{index="1"} 这是引用后的回答。\n依据资料citeturn1search0，继续说明。'),
+    ).toBe("这是引用后的回答。\n依据资料，继续说明。");
+  });
 });
