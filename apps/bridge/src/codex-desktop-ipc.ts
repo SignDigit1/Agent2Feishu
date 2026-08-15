@@ -91,9 +91,7 @@ export class CodexDesktopIpcDelivery {
       if (steered.resultType === "success") {
         const turnId = nestedString(steered.result, ["turnId"]);
         if (turnId !== null) return { status: "sent", turnId };
-        return isRecord(steered.result) && steered.result.handled === true
-          ? { status: "accepted" }
-          : { status: "ambiguous" };
+        return { status: "accepted" };
       }
       if (!noActiveTurn(steered.error)) {
         return definitelyNotIssued(steered.error) ? { status: "retryable" } : { status: "ambiguous" };

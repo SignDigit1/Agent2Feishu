@@ -37,8 +37,8 @@ describe("CodexDesktopIpcDelivery", () => {
     });
   });
 
-  it("accepts a handled active-turn steer while waiting for the real turn notification", async () => {
-    const request = vi.fn(async () => ({ resultType: "success" as const, result: { handled: true } }));
+  it("accepts a successful active-turn steer while waiting for the real turn notification", async () => {
+    const request = vi.fn(async () => ({ resultType: "success" as const, result: {} }));
     const delivery = new CodexDesktopIpcDelivery({ request });
 
     await expect(delivery.send({
