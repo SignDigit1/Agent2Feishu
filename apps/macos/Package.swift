@@ -7,6 +7,7 @@ let package = Package(
     products: [
         .executable(name: "codex-feishu-keychain", targets: ["KeychainCLI"]),
         .executable(name: "CodexFeishuMenu", targets: ["MenuBarApp"]),
+        .executable(name: "CodexFeishuBridge", targets: ["BridgeLauncher"]),
         .library(name: "AccessibilityInput", targets: ["AccessibilityInput"]),
         .executable(name: "codex-feishu-ui-send", targets: ["AccessibilityInputCLI"]),
     ],
@@ -17,6 +18,7 @@ let package = Package(
         ),
         .testTarget(name: "KeychainCLITests", dependencies: ["KeychainCLI"]),
         .executableTarget(name: "MenuBarApp"),
+        .executableTarget(name: "BridgeLauncher"),
         .testTarget(name: "MenuBarAppTests", dependencies: ["MenuBarApp"]),
         .target(
             name: "AccessibilityInput",

@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   bridgeBundleArguments,
+  bridgeLaunchArguments,
   createInstallPlan,
   main,
   publishStagedRuntime,
@@ -112,7 +113,17 @@ describe("macOS installer", () => {
   it("copies the actual ESM bridge bundle emitted by tsup", () => {
     // Break caught: installation succeeding through build then copying nonexistent main.js instead of main.mjs.
     expect(runtimeArtifactPaths("/repo").bridge).toBe("/repo/apps/bridge/dist/main.js");
+    expect(runtimeArtifactPaths("/repo").bridgeLauncher).toBe("/repo/apps/macos/.build/release/CodexFeishuBridge");
     expect(runtimeArtifactPaths("/repo").uiSender).toBe("/repo/apps/macos/.build/release/codex-feishu-ui-send");
+  });
+
+  it("registers an identifiable native bridge launcher instead of Node as the background item", () => {
+    // Break caught: macOS showing an unexplained generic `node` background item.
+    expect(bridgeLaunchArguments("/Support/current", "/Runtime/node")).toEqual([
+      "/Support/current/bin/Codex Feishu Sync Bridge",
+      "/Runtime/node",
+      "/Support/current/js/bridge.cjs",
+    ]);
   });
 
   it("resolves the native SQLite addon included with the installed bridge", () => {

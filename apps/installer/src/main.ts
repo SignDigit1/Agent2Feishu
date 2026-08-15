@@ -57,6 +57,7 @@ export interface InstallPlan {
 
 export function runtimeArtifactPaths(workspaceRoot: string): {
   bridge: string;
+  bridgeLauncher: string;
   hook: string;
   control: string;
   menu: string;
@@ -65,12 +66,22 @@ export function runtimeArtifactPaths(workspaceRoot: string): {
 } {
   return {
     bridge: path.join(workspaceRoot, "apps", "bridge", "dist", "main.js"),
+    bridgeLauncher: path.join(workspaceRoot, "apps", "macos", ".build", "release", "CodexFeishuBridge"),
     hook: path.join(workspaceRoot, "apps", "hook-client", "dist", "main.js"),
     control: path.join(workspaceRoot, "apps", "control-cli", "dist", "main.js"),
     menu: path.join(workspaceRoot, "apps", "macos", ".build", "release", "CodexFeishuMenu"),
     keychain: path.join(workspaceRoot, "apps", "macos", ".build", "release", "codex-feishu-keychain"),
     uiSender: path.join(workspaceRoot, "apps", "macos", ".build", "release", "codex-feishu-ui-send"),
   };
+}
+
+export function bridgeLaunchArguments(currentLink: string, nodePath: string): string[] {
+  if (!path.isAbsolute(currentLink) || !path.isAbsolute(nodePath)) throw new Error("Bridge launch paths must be absolute");
+  return [
+    path.join(currentLink, "bin", "Codex Feishu Sync Bridge"),
+    nodePath,
+    path.join(currentLink, "js", "bridge.cjs"),
+  ];
 }
 
 export function resolveSqliteNativeArtifact(workspaceRoot: string): string {
@@ -196,6 +207,7 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
 
   const artifacts = runtimeArtifactPaths(context.workspaceRoot);
   await copyRuntimeArtifact(artifacts.bridge, path.join(plan.stagingDirectory, "js", "bridge.cjs"));
+  await copyRuntimeArtifact(artifacts.bridgeLauncher, path.join(plan.stagingDirectory, "bin", "Codex Feishu Sync Bridge"), 0o700);
   await copyRuntimeArtifact(artifacts.hook, path.join(plan.stagingDirectory, "js", "hook.js"));
   await copyRuntimeArtifact(artifacts.control, path.join(plan.stagingDirectory, "js", "control.js"));
   await copyRuntimeArtifact(artifacts.menu, path.join(plan.stagingDirectory, "bin", "CodexFeishuMenu"), 0o700);
@@ -214,7 +226,7 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
 
   const bridgePlist = renderLaunchAgent({
     label: BRIDGE_LABEL,
-    programArguments: [path.join(binDirectory, "codex-feishu-bridge")],
+    programArguments: bridgeLaunchArguments(plan.currentLink, context.nodePath),
     stdoutPath: path.join(logsDirectory, "bridge.log"),
     stderrPath: path.join(logsDirectory, "bridge.error.log"),
     keepAlive: true,
