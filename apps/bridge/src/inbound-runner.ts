@@ -91,6 +91,7 @@ export interface InboundRunnerOptions {
       | { type: "workspaceWrite"; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean }
       | { type: "dangerFullAccess" };
   }): Promise<{ status: "sent"; turnId: string } | { status: "accepted" } | { status: "retryable" } | { status: "ambiguous" }> };
+  onUiTurnBound?(input: { threadId: string; turnId: string; sourceMessageId: string }): void;
 }
 
 export type InboundMessageResult =
@@ -229,6 +230,7 @@ export class InboundRunner {
   readonly #media: InboundMediaFacade | undefined;
   readonly #notice: (notice: InboundRunnerNotice) => void;
   readonly #uiDelivery: InboundRunnerOptions["uiDelivery"];
+  readonly #onUiTurnBound: NonNullable<InboundRunnerOptions["onUiTurnBound"]>;
   readonly #now: () => number;
   readonly #leaseMs: number;
   readonly #heartbeatMs: number;
@@ -248,6 +250,7 @@ export class InboundRunner {
     this.#media = options.media;
     this.#notice = options.notice ?? (() => undefined);
     this.#uiDelivery = options.uiDelivery;
+    this.#onUiTurnBound = options.onUiTurnBound ?? (() => undefined);
     this.#now = options.now ?? (() => Date.now());
     this.#leaseMs = options.leaseMs ?? 30_000;
     this.#heartbeatMs = options.heartbeatMs ?? 10_000;
@@ -568,13 +571,18 @@ export class InboundRunner {
     if (result.status === "sent" || result.status === "accepted") {
       if (!this.#store.markPendingInputUiIssued(message.messageId, this.#ownerToken, this.#now())) {
         this.#store.markPendingInputUiNeedsConfirmation(message.messageId, this.#ownerToken);
-      } else if (result.status === "sent" && this.#store.bindUiInputTurn({
-        threadId: mapping.threadId,
-        turnId: result.turnId,
-        prompt: claimed.text,
-        now: this.#now(),
-      }) === null) {
-        this.#store.markPendingInputUiNeedsConfirmation(message.messageId, this.#ownerToken);
+      } else if (result.status === "sent") {
+        const binding = this.#store.bindUiInputTurn({
+          threadId: mapping.threadId,
+          turnId: result.turnId,
+          prompt: claimed.text,
+          now: this.#now(),
+        });
+        if (binding === null) {
+          this.#store.markPendingInputUiNeedsConfirmation(message.messageId, this.#ownerToken);
+        } else {
+          this.#onUiTurnBound({ threadId: mapping.threadId, turnId: result.turnId, sourceMessageId: message.messageId });
+        }
       }
       return queued;
     }

@@ -355,6 +355,14 @@ export class DesktopOutboundOrchestrator {
     await Promise.all([...this.#hooks, ...this.#reconciliations]);
   }
 
+  scheduleUiProcessing(input: { threadId: string; turnId: string; sourceMessageId: string }): void {
+    const processing = this.#startUiProcessing(input.threadId, input.turnId, input.sourceMessageId).catch((error) => {
+      this.#warn(`Codex UI processing state failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    });
+    this.#reconciliations.add(processing);
+    void processing.finally(() => this.#reconciliations.delete(processing));
+  }
+
   #scheduleReconciliation(): void {
     const reconciliation = this.reconcileMappedThreads().catch((error) => {
       this.#warn(`Codex desktop thread reconciliation failed: ${error instanceof Error ? error.message : "unknown error"}`);

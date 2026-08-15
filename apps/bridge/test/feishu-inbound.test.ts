@@ -155,7 +155,8 @@ describe("InboundRunner", () => {
     });
     const createReplyStream = vi.fn();
     const uiDelivery = { send: vi.fn(async () => ({ status: "sent" as const, turnId: "turn-desktop" })) };
-    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream }, uiDelivery });
+    const onUiTurnBound = vi.fn();
+    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream }, uiDelivery, onUiTurnBound });
 
     await expect(runner.onMessage({ ...message("om-active-writer", "run after desktop turn"), attachments: [] })).resolves.toEqual({
       accepted: true,
@@ -170,6 +171,7 @@ describe("InboundRunner", () => {
       clientUserMessageId: "feishu:om-active-writer",
     }));
     expect(store.findOutboundIntent("feishu-origin:turn-desktop")).not.toBeNull();
+    expect(onUiTurnBound).toHaveBeenCalledWith({ threadId: "thr-1", turnId: "turn-desktop", sourceMessageId: "om-active-writer" });
     expect(store.claimNextInput("thr-1")).toBeNull();
     expect(codex.startTurn).not.toHaveBeenCalled();
     expect(createReplyStream).not.toHaveBeenCalled();

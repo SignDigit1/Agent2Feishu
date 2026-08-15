@@ -131,6 +131,25 @@ afterEach(() => {
 });
 
 describe("DesktopOutboundOrchestrator", () => {
+  it("reuses the existing processing card immediately after an IPC turn is bound", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    orchestrator.scheduleUiProcessing({ threadId: "thr-1", turnId: "turn-ui", sourceMessageId: "om-ui" });
+
+    await vi.waitFor(() => expect(feishu.stages).toEqual([{ chatId: "oc-1", turnId: "turn-ui", label: "正在处理" }]));
+    expect(feishu.replyTargets).toEqual([{ chatId: "oc-1", sourceMessageId: "om-ui" }]);
+    await orchestrator.close();
+  });
+
   it("sends a mapped turn/started input immediately and opens a processing reply card", async () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });

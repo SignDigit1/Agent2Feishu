@@ -277,6 +277,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
     const inboundRunner = new InboundRunner({
       store, codex: appServer, compatibility, sender, media, recoveryAuthority: true,
       uiDelivery,
+      onUiTurnBound: (input) => running!.orchestrator.scheduleUiProcessing(input),
       notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`),
     });
     approvalManager = new ApprovalManager({

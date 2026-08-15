@@ -40,6 +40,7 @@ describe("startProductionBridge", () => {
       startTurn: vi.fn(),
       interruptTurn: vi.fn(),
     };
+    const scheduleUiProcessing = vi.fn();
     const bridge = await startProductionBridge({
       installationNonce: "0123456789abcdef0123456789abcdef",
       ownerOpenId: "ou-owner",
@@ -55,7 +56,7 @@ describe("startProductionBridge", () => {
       }) as never,
       createHistoryPoller: (() => ({ start: vi.fn(async () => undefined), close: vi.fn(async () => undefined) })) as never,
       startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
-        orchestrator: { onNotification: vi.fn(async () => undefined) },
+        orchestrator: { onNotification: vi.fn(async () => undefined), scheduleUiProcessing },
         close: async () => { await input.onClose?.(); },
       })) as never,
       uiDelivery,
@@ -64,6 +65,7 @@ describe("startProductionBridge", () => {
     await messageHandler?.({ eventId: "evt-ui", messageId: "om-ui", chatId: "oc-ui", senderOpenId: "ou-owner", text: "继续处理", mentionedBot: true, createdAt: 1, attachments: [] });
 
     expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr-ui", text: "继续处理" }));
+    expect(scheduleUiProcessing).toHaveBeenCalledWith({ threadId: "thr-ui", turnId: "turn-ui", sourceMessageId: "om-ui" });
     await bridge.close();
   });
 
