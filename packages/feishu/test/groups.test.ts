@@ -505,6 +505,28 @@ describe("FeishuGroups", () => {
     expect(api.sendMessage).not.toHaveBeenCalled();
   });
 
+  it("does not rename a long title again when Feishu already stores its canonical truncated name", async () => {
+    vi.useFakeTimers();
+    const store = openStore();
+    const api = createApi();
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+    const longThread = {
+      ...thread,
+      thread: "给VoiceApp/tool/debug_run运行脚本添加自动初始化audio_component的逻辑，如果能够正常工作就继续完成后续任务",
+      archived: true,
+    };
+    const canonicalName = "[已归档] harness | 给VoiceApp/tool/debug_run运行脚本添加自动初始化audio_comp...";
+    vi.mocked(api.getChat).mockResolvedValue({ name: canonicalName });
+    await groups.ensureChatForFirstReply(longThread);
+
+    const reconcile = groups.reconcileChatName(longThread);
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    await expect(reconcile).resolves.toBe("unchanged");
+    expect(api.updateChat).not.toHaveBeenCalled();
+    expect(store.findThreadChatMapping("thr-1")?.expectedName).toBe(canonicalName);
+  });
+
   it("freezes a bot-leave mapping and cancels pending name retries", async () => {
     // Break caught: a removed bot repeatedly updates or recreates the chat instead of requiring local intervention.
     vi.useFakeTimers();

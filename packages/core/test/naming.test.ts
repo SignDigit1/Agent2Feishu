@@ -16,4 +16,15 @@ describe("expectedChatName", () => {
   it("omits the project separator when Codex has no project group", () => {
     expect(expectedChatName({ project: null, thread: "修复蓝牙", archived: false })).toBe("修复蓝牙");
   });
+
+  it("matches Feishu's canonical truncation for long group names", () => {
+    const name = expectedChatName({
+      project: "harness",
+      thread: "给VoiceApp/tool/debug_run运行脚本添加自动初始化audio_component的逻辑，如果能够正常工作就继续完成后续任务",
+      archived: true,
+    });
+
+    expect(Array.from(name)).toHaveLength(64);
+    expect(name).toBe("[已归档] harness | 给VoiceApp/tool/debug_run运行脚本添加自动初始化audio_comp...");
+  });
 });
