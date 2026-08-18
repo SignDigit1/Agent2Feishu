@@ -69,9 +69,9 @@ describe("FeishuHistoryPoller", () => {
     } });
   });
 
-  it("forwards only new owner text mentions from active chats", async () => {
+  it("forwards new owner text messages from active chats without requiring a mention", async () => {
     // Break caught: the WebSocket is silent and the fallback either replays
-    // old history or admits a non-owner/non-mention message.
+    // old history, rejects a plain owner message, or admits a non-owner message.
     let now = 10_000;
     const timers = new ManualTimers();
     const onMessage = vi.fn(async () => undefined);
@@ -81,7 +81,7 @@ describe("FeishuHistoryPoller", () => {
         items: [
           textMessage({ messageId: "om-owner", createdAt: 12_000 }),
           textMessage({ messageId: "om-other", createdAt: 12_001, senderId: "ou-other" }),
-          textMessage({ messageId: "om-plain", createdAt: 12_002, mentionBot: false }),
+          textMessage({ messageId: "om-plain", createdAt: 12_002, mentionBot: false, text: "普通消息" }),
         ],
         hasMore: false,
       },
@@ -109,8 +109,8 @@ describe("FeishuHistoryPoller", () => {
     timers.tick();
     await poller.flush();
 
-    expect(onMessage).toHaveBeenCalledOnce();
-    expect(onMessage).toHaveBeenCalledWith({
+    expect(onMessage).toHaveBeenCalledTimes(2);
+    expect(onMessage).toHaveBeenNthCalledWith(1, {
       eventId: "poll:om-owner",
       messageId: "om-owner",
       chatId: "oc-active",
@@ -118,6 +118,16 @@ describe("FeishuHistoryPoller", () => {
       text: "测试",
       mentionedBot: true,
       createdAt: 12_000,
+      attachments: [],
+    });
+    expect(onMessage).toHaveBeenNthCalledWith(2, {
+      eventId: "poll:om-plain",
+      messageId: "om-plain",
+      chatId: "oc-active",
+      senderOpenId: "ou-owner",
+      text: "普通消息",
+      mentionedBot: false,
+      createdAt: 12_002,
       attachments: [],
     });
     await poller.close();

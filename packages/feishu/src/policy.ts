@@ -11,7 +11,6 @@ export interface ActiveChatMappingLookup {
 }
 
 export type MessageRejectionReason =
-  | "missing_mention"
   | "not_owner"
   | "self_message"
   | "unmapped_chat"
@@ -33,9 +32,6 @@ export function admitMessage(
   message: InboundFeishuMessage,
   context: MessageAdmissionContext,
 ): MessageAdmission {
-  if (!message.mentionedBot) {
-    return { accepted: false, reason: "missing_mention" };
-  }
   if (message.senderOpenId === context.botOpenId) {
     return { accepted: false, reason: "self_message" };
   }

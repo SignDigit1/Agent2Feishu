@@ -282,7 +282,7 @@ describe("FeishuChannelAdapter", () => {
     expect(messages).toEqual([]);
   });
 
-  it("keeps non-owner, unmentioned, self, unmapped, stale, and duplicate events out of the handler", async () => {
+  it("accepts plain owner messages while rejecting non-owner, self, unmapped, stale, and duplicate events", async () => {
     // Break caught: applying ingress policy only after the business handler has started work.
     const { adapter, transport, messages } = createHarness();
     await adapter.connect();
@@ -304,7 +304,12 @@ describe("FeishuChannelAdapter", () => {
         header: { ...recordedTextMention.header, event_id: "evt-unmentioned" },
         event: {
           ...recordedTextMention.event,
-          message: { ...recordedTextMention.event.message, mentions: [] },
+          message: {
+            ...recordedTextMention.event.message,
+            message_id: "om-unmentioned",
+            content: JSON.stringify({ text: "run tests without mention" }),
+            mentions: [],
+          },
         },
       },
       {
@@ -341,7 +346,8 @@ describe("FeishuChannelAdapter", () => {
       await transport.emit("message", payload);
     }
 
-    expect(messages).toHaveLength(1);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toMatchObject({ text: "run tests without mention", mentionedBot: false });
   });
 
   it("retains an event-ID dedup claim for exactly the 12-hour ingress window", async () => {

@@ -12,7 +12,6 @@
 - 更新应用所创建群的群信息（`im:chat:operate_as_owner`）
 - 获取群组中所有消息（`im:message`）
 - 以应用身份发消息（`im:message:send_as_bot`）
-- 接收群聊中 @ 机器人的消息（`im:message.group_at_msg:readonly`）
 - 获取消息中的资源文件（`im:resource`）
 - 创建与更新卡片实体（`cardkit:card:write`）
 - 通过手机号获取用户 ID（`contact:user.id:readonly`）
@@ -82,7 +81,7 @@ pnpm --filter @codex-feishu/installer start -- install
 
 ## 安全边界
 
-- 仅绑定账号在已映射群里 `@机器人` 的消息会进入 Codex。
-- 普通群消息不会启动回合。
+- 仅绑定账号在已映射任务群里发送的消息会进入 Codex，无需 `@机器人`；其他成员和未映射群的消息不会进入。
+- 未映射群中的普通消息不会启动回合。
 - 插件不上传源码；只发送允许的请求摘要、回复卡和受限附件。
 - App Secret、完整提示词/回复、diff、终端输出和绝对路径不进入 doctor 或后台 plist。

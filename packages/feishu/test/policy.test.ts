@@ -35,12 +35,9 @@ describe("admitMessage", () => {
     expect(admitMessage(ownerMention, context)).toEqual({ accepted: true });
   });
 
-  it("requires an explicit bot mention", () => {
-    // Break caught: processing all group messages instead of mention-only events.
-    expect(admitMessage({ ...ownerMention, mentionedBot: false }, context)).toEqual({
-      accepted: false,
-      reason: "missing_mention",
-    });
+  it("accepts a plain owner message without a bot mention", () => {
+    // Break caught: restoring the obsolete mention-only gate for mapped task chats.
+    expect(admitMessage({ ...ownerMention, mentionedBot: false }, context)).toEqual({ accepted: true });
   });
 
   it("accepts only the bound owner", () => {
