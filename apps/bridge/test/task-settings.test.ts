@@ -30,7 +30,8 @@ async function harness() {
     },
   ], nextCursor: null }));
   const sendCard = vi.fn(async () => undefined);
-  return { store, listModels, sendCard, manager: new TaskSettingsManager({ store, codex: { listModels }, sendCard }) };
+  const updateCard = vi.fn(async () => undefined);
+  return { store, listModels, sendCard, updateCard, manager: new TaskSettingsManager({ store, codex: { listModels }, sendCard, updateCard }) };
 }
 
 describe("TaskSettingsManager", () => {
@@ -47,17 +48,22 @@ describe("TaskSettingsManager", () => {
     store.close();
   });
 
-  it("accepts only a current catalog model and persists it for the task", async () => {
-    const { store, sendCard, manager } = await harness();
-    await manager.selectModel({ chatId: "oc-1", eventId: "evt-select", model: "made-up" });
+  it("previews model-dependent options and saves all settings by updating one card", async () => {
+    const { store, sendCard, updateCard, manager } = await harness();
+    await manager.previewModel({ chatId: "oc-1", messageId: "om-settings", model: "made-up" });
     expect(store.findThreadModelPreference("thr-1")).toBeNull();
     expect(sendCard).not.toHaveBeenCalled();
-    await manager.selectModel({ chatId: "oc-1", eventId: "evt-select-2", model: "gpt-fast" });
-    expect(store.findThreadModelPreference("thr-1")?.model).toBe("gpt-fast");
-    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).toContain("当前模型：Fast");
-    await manager.selectEffort({ chatId: "oc-1", eventId: "evt-effort", effort: "high" });
-    await manager.selectServiceTier({ chatId: "oc-1", eventId: "evt-speed", serviceTier: "fast" });
+    expect(updateCard).not.toHaveBeenCalled();
+
+    await manager.previewModel({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast" });
+    expect(store.findThreadModelPreference("thr-1")).toBeNull();
+    expect(updateCard).toHaveBeenCalledWith(expect.objectContaining({ messageId: "om-settings" }));
+    expect(JSON.stringify(updateCard.mock.calls[0]?.[0].card)).toContain("模型** · Fast");
+
+    await manager.save({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast", effort: "high", serviceTier: "fast" });
     expect(store.findThreadModelPreference("thr-1")).toMatchObject({ model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast" });
+    expect(JSON.stringify(updateCard.mock.calls[1]?.[0].card)).toContain("设置已保存");
+    expect(sendCard).not.toHaveBeenCalled();
     store.close();
   });
 });

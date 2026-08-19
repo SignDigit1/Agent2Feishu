@@ -1,9 +1,25 @@
 import { describe, expect, it, vi } from "vitest";
 import { SyncStore } from "@codex-feishu/core/store";
 
-import { createOfficialDesktopOutboundSender } from "../src/feishu-outbound.js";
+import { createOfficialApprovalCardUpdater, createOfficialDesktopOutboundSender } from "../src/feishu-outbound.js";
 
 describe("official desktop outbound sender", () => {
+  it("updates a settings card in place", async () => {
+    const patch = vi.fn(async () => ({ code: 0, data: {} }));
+    const update = createOfficialApprovalCardUpdater({ im: { v1: { message: { patch } } } } as never);
+    const card = {
+      schema: "2.0" as const,
+      config: { update_multi: true as const },
+      header: { template: "blue" as const, title: { tag: "plain_text" as const, content: "任务设置" } },
+      body: { elements: [] },
+    };
+    await update({ messageId: "om-settings", card });
+    expect(patch).toHaveBeenCalledWith({
+      path: { message_id: "om-settings" },
+      data: { content: JSON.stringify(card) },
+    });
+  });
+
   it("ensures an existing task chat is muted before sending a desktop request", async () => {
     // Break caught: a mapped historical chat receives another visible Codex
     // message without first applying the owner's mute setting.

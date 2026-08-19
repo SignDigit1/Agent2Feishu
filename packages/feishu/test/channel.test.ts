@@ -764,6 +764,29 @@ describe("FeishuChannelAdapter", () => {
     ]);
   });
 
+  it("keeps dropdown options and form values in normalized card actions", async () => {
+    const { adapter, transport, cardActions } = createHarness();
+    await adapter.connect();
+    await transport.emit("cardAction", {
+      schema: "2.0",
+      header: { event_id: "evt-form", create_time: "1900000" },
+      event: {
+        operator: { open_id: "ou-owner" },
+        context: { open_message_id: "om-settings", open_chat_id: "oc-mapped" },
+        action: {
+          tag: "button",
+          value: { action: "task-settings-save", model: "gpt-fast" },
+          option: "gpt-fast",
+          form_value: { effort: "high", serviceTier: "fast" },
+        },
+      },
+    });
+    expect(cardActions[0]).toMatchObject({
+      messageId: "om-settings",
+      action: { action: "task-settings-save", model: "gpt-fast", option: "gpt-fast", effort: "high", serviceTier: "fast" },
+    });
+  });
+
   it("stops transport acceptance before draining admitted work and ignores late callbacks", async () => {
     // Break caught: a closing WebSocket accepts another delivery after drain
     // starts, or omits the SDK stop call entirely.

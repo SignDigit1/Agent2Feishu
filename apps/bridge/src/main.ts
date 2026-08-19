@@ -17,7 +17,7 @@ import {
 } from "@codex-feishu/feishu/media";
 import { Client, type Logger } from "@larksuiteoapi/node-sdk";
 
-import { createOfficialApprovalCardSender, createOfficialDesktopOutboundSender, isDesktopMirrorText, markDesktopMirrorText } from "./feishu-outbound.js";
+import { createOfficialApprovalCardSender, createOfficialApprovalCardUpdater, createOfficialDesktopOutboundSender, isDesktopMirrorText, markDesktopMirrorText } from "./feishu-outbound.js";
 import { ApprovalManager } from "./approvals.js";
 import { InboundRunner } from "./inbound-runner.js";
 import { createHookIpcServer, type HookIpcServer } from "./ipc/server.js";
@@ -275,6 +275,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       onMuteError: () => options.warn?.("Unable to mute the Feishu task chat; message delivery continues"),
     });
     const sendApprovalCard = createOfficialApprovalCardSender(client);
+    const updateApprovalCard = createOfficialApprovalCardUpdater(client);
     const resolveQuotedMessage = createOfficialFeishuQuotedMessageResolver(client);
     // Acquire/start the process-singleton Hook IPC first. Inbound recovery
     // below then has the same lifetime boundary as the owning bridge process.
@@ -302,7 +303,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       inbound: inboundRunner,
       sendCard: sendApprovalCard,
     });
-    const taskSettings = new TaskSettingsManager({ store, codex: appServer, sendCard: sendApprovalCard });
+    const taskSettings = new TaskSettingsManager({ store, codex: appServer, sendCard: sendApprovalCard, updateCard: updateApprovalCard });
     approvalManager = new ApprovalManager({
       store,
       ownerOpenId: options.ownerOpenId,
@@ -366,6 +367,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
             requestRef?: unknown;
             projectRef?: unknown;
             model?: unknown;
+            option?: unknown;
             effort?: unknown;
             serviceTier?: unknown;
           };
@@ -378,19 +380,20 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
             await taskSettings.open({ chatId: action.chatId, eventId: action.eventId });
             return;
           }
-          if (value?.action === "task-model-select") {
+          if (value?.action === "task-model-preview") {
+            if (typeof value.option !== "string") return;
+            await taskSettings.previewModel({ chatId: action.chatId, messageId: action.messageId, model: value.option });
+            return;
+          }
+          if (value?.action === "task-settings-save") {
             if (typeof value.model !== "string") return;
-            await taskSettings.selectModel({ chatId: action.chatId, eventId: action.eventId, model: value.model });
-            return;
-          }
-          if (value?.action === "task-effort-select") {
-            if (typeof value.effort !== "string") return;
-            await taskSettings.selectEffort({ chatId: action.chatId, eventId: action.eventId, effort: value.effort });
-            return;
-          }
-          if (value?.action === "task-service-tier-select") {
-            if (typeof value.serviceTier !== "string") return;
-            await taskSettings.selectServiceTier({ chatId: action.chatId, eventId: action.eventId, serviceTier: value.serviceTier });
+            await taskSettings.save({
+              chatId: action.chatId,
+              messageId: action.messageId,
+              model: value.model,
+              effort: typeof value.effort === "string" ? value.effort : null,
+              serviceTier: typeof value.serviceTier === "string" ? value.serviceTier : null,
+            });
             return;
           }
           // Stop and approval cards have disjoint verbs. Never reinterpret an

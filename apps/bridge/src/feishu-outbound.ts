@@ -86,6 +86,20 @@ export function createOfficialApprovalCardSender(client: Pick<Client, "im" | "ca
   };
 }
 
+/** Replaces an existing interactive settings message instead of posting another card. */
+export function createOfficialApprovalCardUpdater(client: Pick<Client, "im">): (input: { messageId: string; card: ApprovalCard }) => Promise<void> {
+  return async (input) => {
+    const response = await client.im.v1.message.patch({
+      path: { message_id: input.messageId },
+      data: { content: JSON.stringify(input.card) },
+    });
+    const value = response as { code?: unknown; msg?: unknown };
+    if (typeof value.code === "number" && value.code !== 0) {
+      throw new Error(`im.v1.message.patch failed (${value.code}): ${typeof value.msg === "string" ? value.msg : "unknown error"}`);
+    }
+  };
+}
+
 /** SDK-backed outbound boundary. Every visible request/reply gets a stable Feishu UUID. */
 export function createOfficialDesktopOutboundSender(
   client: Pick<Client, "im" | "cardkit">,

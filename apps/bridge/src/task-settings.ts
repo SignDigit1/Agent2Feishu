@@ -26,90 +26,93 @@ export interface TaskSettingsManagerOptions {
   store: TaskSettingsStore;
   codex: TaskSettingsCodex;
   sendCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<void>;
+  updateCard(input: { messageId: string; card: ApprovalCard }): Promise<void>;
 }
 
 export class TaskSettingsManager {
   readonly #store: TaskSettingsStore;
   readonly #codex: TaskSettingsCodex;
   readonly #sendCard: TaskSettingsManagerOptions["sendCard"];
+  readonly #updateCard: TaskSettingsManagerOptions["updateCard"];
 
   constructor(options: TaskSettingsManagerOptions) {
     this.#store = options.store;
     this.#codex = options.codex;
     this.#sendCard = options.sendCard;
+    this.#updateCard = options.updateCard;
   }
 
   async open(input: { chatId: string; eventId: string }): Promise<void> {
     const mapping = this.#store.findActiveThreadByChatId(input.chatId);
     if (mapping === null) return;
     const models = await this.#models();
-    await this.#render(input, mapping.threadId, models);
+    const preference = this.#store.findThreadModelPreference(mapping.threadId);
+    await this.#sendCard({
+      chatId: input.chatId,
+      idempotencyKey: `task-settings:${input.eventId}`,
+      card: this.#card(models, preference?.model ?? null, preference?.reasoningEffort ?? null, preference?.serviceTier ?? null),
+    });
   }
 
-  async selectModel(input: { chatId: string; eventId: string; model: string }): Promise<void> {
+  async previewModel(input: { chatId: string; messageId: string; model: string }): Promise<void> {
     const mapping = this.#store.findActiveThreadByChatId(input.chatId);
     if (mapping === null) return;
     const models = await this.#models();
     const selected = models.find((model) => model.model === input.model);
     if (selected === undefined) return;
-    const current = this.#store.findThreadModelPreference(mapping.threadId);
-    this.#store.saveThreadModelPreference({
-      threadId: mapping.threadId,
-      model: input.model,
-      reasoningEffort: selected.supportedReasoningEfforts.some((option) => option.reasoningEffort === current?.reasoningEffort) ? current!.reasoningEffort : null,
-      serviceTier: selected.serviceTiers.some((tier) => tier.id === current?.serviceTier) ? current!.serviceTier : null,
+    const preference = this.#store.findThreadModelPreference(mapping.threadId);
+    const effort = selected.supportedReasoningEfforts.some((option) => option.reasoningEffort === preference?.reasoningEffort)
+      ? preference!.reasoningEffort
+      : null;
+    const serviceTier = selected.serviceTiers.some((tier) => tier.id === preference?.serviceTier)
+      ? preference!.serviceTier
+      : null;
+    await this.#updateCard({
+      messageId: input.messageId,
+      card: this.#card(models, selected.model, effort, serviceTier),
     });
-    await this.#render(input, mapping.threadId, models);
   }
 
-  async selectEffort(input: { chatId: string; eventId: string; effort: string }): Promise<void> {
+  async save(input: { chatId: string; messageId: string; model: string; effort: string | null; serviceTier: string | null }): Promise<void> {
     const mapping = this.#store.findActiveThreadByChatId(input.chatId);
     if (mapping === null) return;
     const models = await this.#models();
-    const current = this.#currentModel(mapping.threadId, models);
-    if (current === undefined || !current.model.supportedReasoningEfforts.some((option) => option.reasoningEffort === input.effort)) return;
+    const selected = models.find((model) => model.model === input.model);
+    if (selected === undefined) return;
+    const effort = selected.supportedReasoningEfforts.length === 0
+      ? null
+      : selected.supportedReasoningEfforts.some((option) => option.reasoningEffort === input.effort) ? input.effort : null;
+    const serviceTier = selected.serviceTiers.length === 0
+      ? null
+      : selected.serviceTiers.some((tier) => tier.id === input.serviceTier) ? input.serviceTier : null;
+    if (selected.supportedReasoningEfforts.length > 0 && effort === null) return;
+    if (selected.serviceTiers.length > 0 && serviceTier === null) return;
     this.#store.saveThreadModelPreference({
       threadId: mapping.threadId,
-      model: current.model.model,
-      reasoningEffort: input.effort,
-      serviceTier: current.preference?.serviceTier ?? null,
+      model: selected.model,
+      reasoningEffort: effort,
+      serviceTier,
     });
-    await this.#render(input, mapping.threadId, models);
-  }
-
-  async selectServiceTier(input: { chatId: string; eventId: string; serviceTier: string }): Promise<void> {
-    const mapping = this.#store.findActiveThreadByChatId(input.chatId);
-    if (mapping === null) return;
-    const models = await this.#models();
-    const current = this.#currentModel(mapping.threadId, models);
-    if (current === undefined || !current.model.serviceTiers.some((tier) => tier.id === input.serviceTier)) return;
-    this.#store.saveThreadModelPreference({
-      threadId: mapping.threadId,
-      model: current.model.model,
-      reasoningEffort: current.preference?.reasoningEffort ?? null,
-      serviceTier: input.serviceTier,
-    });
-    await this.#render(input, mapping.threadId, models);
-  }
-
-  async #render(input: { chatId: string; eventId: string }, threadId: string, models: TaskSettingsModelOption[]): Promise<void> {
-    const preference = this.#store.findThreadModelPreference(threadId);
-    await this.#sendCard({
-      chatId: input.chatId,
-      idempotencyKey: `task-settings:${input.eventId}`,
-      card: renderTaskSettingsCard({
-        currentModel: preference?.model ?? null,
-        currentEffort: preference?.reasoningEffort ?? null,
-        currentServiceTier: preference?.serviceTier ?? null,
-        models,
-      }),
+    await this.#updateCard({
+      messageId: input.messageId,
+      card: this.#card(models, selected.model, effort, serviceTier, true),
     });
   }
 
-  #currentModel(threadId: string, models: TaskSettingsModelOption[]): { model: TaskSettingsModelOption; preference: ReturnType<TaskSettingsStore["findThreadModelPreference"]> } | undefined {
-    const preference = this.#store.findThreadModelPreference(threadId);
-    const model = models.find((candidate) => candidate.model === preference?.model) ?? models.find((candidate) => candidate.isDefault) ?? models[0];
-    return model === undefined ? undefined : { model, preference };
+  #card(
+    models: TaskSettingsModelOption[],
+    model: string | null,
+    effort: string | null,
+    serviceTier: string | null,
+    saved = false,
+  ): ApprovalCard {
+    return renderTaskSettingsCard({
+      currentModel: model,
+      currentEffort: effort,
+      currentServiceTier: serviceTier,
+      models,
+      saved,
+    });
   }
 
   async #models(): Promise<TaskSettingsModelOption[]> {

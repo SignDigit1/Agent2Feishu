@@ -350,7 +350,17 @@ export class FeishuChannelAdapter {
     const eventId = eventIdOf(raw);
     const normalized = normalizeCardAction(raw);
     const createdAt = timestamp(raw.create_time);
-    const actionValue = normalized?.action.value;
+    const normalizedValue = normalized?.action.value;
+    const rawAction = isRecord(raw.action) ? raw.action : {};
+    const formValue = isRecord(rawAction.form_value) ? rawAction.form_value : null;
+    const option = requiredString(normalized?.action.option);
+    const actionValue = isRecord(normalizedValue)
+      ? {
+          ...normalizedValue,
+          ...(option === null ? {} : { option }),
+          ...(formValue === null ? {} : formValue),
+        }
+      : normalizedValue;
     const isManualTaskCreation = isRecord(actionValue) && actionValue.action === "manual-task-create";
     if (
       eventId === null ||
