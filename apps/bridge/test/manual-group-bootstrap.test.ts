@@ -32,7 +32,7 @@ describe("ManualGroupBootstrap", () => {
     await bootstrap.onMessage(message);
     expect(sendCard).toHaveBeenCalledOnce();
     const sent = sendCard.mock.calls[0]?.[0];
-    const actions = sent?.card.body.elements.flatMap((element) => "actions" in element ? element.actions as Array<{ value: { requestRef: string; projectRef: string } }> : []);
+    const actions = sent?.card.body.elements.flatMap((element) => element.tag === "button" && Array.isArray(element.behaviors) ? element.behaviors as Array<{ value: { requestRef: string; projectRef: string } }> : []);
     const projectAction = actions?.find((action) => action.value.projectRef !== "none")?.value;
     expect(projectAction).toBeDefined();
 
@@ -52,7 +52,7 @@ describe("ManualGroupBootstrap", () => {
     await bootstrap.onMessage({ ...message, eventId: "evt-later", messageId: "om-later", text: "later" });
     expect(sendCard).toHaveBeenCalledTimes(2);
     expect(sendCard.mock.calls[0]?.[0].idempotencyKey).toBe(sendCard.mock.calls[1]?.[0].idempotencyKey);
-    const actions = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element) => "actions" in element ? element.actions as Array<{ value: { requestRef: string; projectRef: string } }> : []);
+    const actions = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element) => element.tag === "button" && Array.isArray(element.behaviors) ? element.behaviors as Array<{ value: { requestRef: string; projectRef: string } }> : []);
     const noProject = actions?.find((action) => action.value.projectRef === "none")?.value;
 
     await bootstrap.onCardAction({ chatId: message.chatId, requestRef: noProject!.requestRef, projectRef: "none" });

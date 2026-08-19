@@ -156,11 +156,12 @@ export function renderNewTaskProjectCard(input: { requestRef: string; projects: 
     body: { elements: [
       { tag: "markdown", content: "请选择这个任务使用的项目。选择后会绑定当前群，并把你的第一条消息交给 Codex。" },
       ...choices.map((choice) => ({
-        tag: "action",
-        actions: [{
-          tag: "button",
-          type: choice.projectRef === "none" ? "default" : "primary",
-          text: { tag: "plain_text", content: choice.label },
+        tag: "button",
+        width: "fill",
+        type: choice.projectRef === "none" ? "default" : "primary",
+        text: { tag: "plain_text", content: choice.label },
+        behaviors: [{
+          type: "callback",
           value: { action: "manual-task-create", requestRef: input.requestRef, projectRef: choice.projectRef },
         }],
       })),

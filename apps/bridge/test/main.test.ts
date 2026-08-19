@@ -71,8 +71,8 @@ describe("startProductionBridge", () => {
     const firstMessage = { eventId: "evt-first", messageId: "om-first", chatId: "oc-manual", senderOpenId: "ou-owner", text: "实现登录页", mentionedBot: false, createdAt: 1, attachments: [] as const };
     await messageHandler?.(firstMessage);
     expect(cardCreate).toHaveBeenCalledOnce();
-    const card = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: { action: string; requestRef: string; projectRef: string } }> }> } };
-    const projectAction = card.body.elements.flatMap((element) => element.actions ?? []).find((button) => button.value.projectRef !== "none")?.value;
+    const card = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ tag: string; behaviors?: Array<{ value: { action: string; requestRef: string; projectRef: string } }> }> } };
+    const projectAction = card.body.elements.flatMap((element) => element.behaviors ?? []).find((behavior) => behavior.value.projectRef !== "none")?.value;
     expect(projectAction).toBeDefined();
 
     await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-manual", action: projectAction });

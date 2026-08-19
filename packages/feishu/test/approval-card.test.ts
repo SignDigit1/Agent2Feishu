@@ -55,6 +55,13 @@ describe("approval cards", () => {
       projects: [{ projectRef: "project:opaque", label: "VoiceApp" }],
     });
     const serialized = JSON.stringify(card);
+    const buttons = card.body.elements.filter((element) => element.tag === "button");
+    expect(card.body.elements.some((element) => element.tag === "action")).toBe(false);
+    expect(buttons).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        behaviors: [expect.objectContaining({ type: "callback", value: expect.objectContaining({ action: "manual-task-create", requestRef: "manual-group:opaque" }) })],
+      }),
+    ]));
     expect(serialized).toContain("VoiceApp");
     expect(serialized).toContain("不关联项目");
     expect(serialized).toContain("manual-task-create");
