@@ -38,6 +38,10 @@ describe("startProductionBridge", () => {
     const appServer = {
       stop: vi.fn(),
       onNotification: vi.fn(() => vi.fn()),
+      listThreads: vi.fn(async (input: { archived: boolean }) => ({
+        data: input.archived ? [] : [{ id: "thr-existing", cwd: "/workspace/VoiceApp", updatedAt: 1 }],
+        nextCursor: null,
+      })),
       startThread: vi.fn(async () => ({ thread: { id: "thr-created", cwd: "/workspace/VoiceApp" }, cwd: "/workspace/VoiceApp" })),
       readThread: vi.fn(async () => ({ thread: { id: "thr-created", cwd: "/workspace/VoiceApp", status: { type: "idle" } } })),
       resumeThread: vi.fn(async () => { throw Object.assign(new Error("thread thr-created already has an active writer"), { name: "JsonRpcError" }); }),
@@ -72,7 +76,7 @@ describe("startProductionBridge", () => {
     await messageHandler?.(firstMessage);
     expect(cardCreate).toHaveBeenCalledOnce();
     const card = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ tag: string; behaviors?: Array<{ value: { action: string; requestRef: string; projectRef: string } }> }> } };
-    const projectAction = card.body.elements.flatMap((element) => element.behaviors ?? []).find((behavior) => behavior.value.projectRef !== "none")?.value;
+    const projectAction = card.body.elements.flatMap((element) => element.behaviors ?? []).find((behavior) => behavior.value.projectRef !== "recent")?.value;
     expect(projectAction).toBeDefined();
 
     await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-manual", action: projectAction });

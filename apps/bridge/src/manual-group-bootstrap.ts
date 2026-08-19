@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { basename } from "node:path";
+import { basename, normalize } from "node:path";
 
 import type { InboundFeishuMessage } from "@codex-feishu/core/contracts";
 import type { OutboundIntent, SyncStore } from "@codex-feishu/core/store";
@@ -28,6 +28,15 @@ interface BootstrapCodex {
     sandbox: "workspace-write";
     threadSource: "vscode";
   }): Promise<{ thread: { id: string; cwd: string }; cwd: string }>;
+  listThreads(input: {
+    archived: boolean;
+    cursor: string | null;
+    limit: number;
+    sortKey: "updated_at";
+    sortDirection: "desc";
+    sourceKinds: ["vscode"];
+    useStateDbOnly: true;
+  }): Promise<{ data: Array<{ id: string; cwd: string; updatedAt?: number }>; nextCursor?: string | null }>;
 }
 
 interface ProjectChoice {
@@ -54,11 +63,16 @@ export interface ManualGroupBootstrapOptions {
 }
 
 function requestRef(chatId: string): string {
-  return `manual-group:${createHash("sha256").update(`manual-group:${chatId}`).digest("hex")}`;
+  return `manual-group:v2:${createHash("sha256").update(`manual-group:v2:${chatId}`).digest("hex")}`;
 }
 
 function projectRef(projectKey: string, cwd: string): string {
   return `project:${createHash("sha256").update(`manual-project:${projectKey}\0${cwd}`).digest("hex")}`;
+}
+
+function normalizedCwd(cwd: string): string {
+  const value = normalize(cwd);
+  return value.length > 1 ? value.replace(/[\\/]+$/u, "") : value;
 }
 
 function payloadOf(intent: OutboundIntent): BootstrapPayload | null {
@@ -89,7 +103,7 @@ export class ManualGroupBootstrap {
     if (this.#store.findActiveThreadByChatId(message.chatId) !== null) return;
     const id = requestRef(message.chatId);
     const existing = this.#store.findOutboundIntent(id);
-    const projects = existing === null ? this.#projects() : payloadOf(existing)?.projects;
+    const projects = existing === null ? await this.#projects() : payloadOf(existing)?.projects;
     const intent = existing ?? this.#store.recordOutboundIntent(
       {
         idempotencyKey: id,
@@ -125,7 +139,7 @@ export class ManualGroupBootstrap {
       this.#store.markOutboundIntentAttemptNeedsConfirmation(input.requestRef, this.#ownerToken);
       return;
     }
-    const project = input.projectRef === "none"
+    const project = input.projectRef === "recent"
       ? null
       : payload.projects.find((candidate) => candidate.projectRef === input.projectRef) ?? undefined;
     if (project === undefined) {
@@ -155,19 +169,45 @@ export class ManualGroupBootstrap {
     await this.#inbound.onMessage(payload.message);
   }
 
-  #projects(): ProjectChoice[] {
+  async #projects(): Promise<ProjectChoice[]> {
+    const projectKeys = new Map<string, string>();
+    for (const mapping of this.#store.listActiveThreadChatMappings()) {
+      if (typeof mapping.cwd !== "string" || mapping.cwd.trim() === "") continue;
+      projectKeys.set(normalizedCwd(mapping.cwd), mapping.projectKey);
+    }
     const seen = new Set<string>();
     const projects: ProjectChoice[] = [];
-    for (const mapping of this.#store.listActiveThreadChatMappings()) {
-      if (typeof mapping.cwd !== "string" || mapping.cwd.length === 0 || seen.has(mapping.projectKey)) continue;
-      seen.add(mapping.projectKey);
-      projects.push({
-        projectRef: projectRef(mapping.projectKey, mapping.cwd),
-        projectKey: mapping.projectKey,
-        cwd: mapping.cwd,
-        label: basename(mapping.cwd) || "未命名项目",
-      });
-      if (projects.length === 8) break;
+    for (const archived of [false, true]) {
+      let cursor: string | null = null;
+      const cursors = new Set<string>();
+      do {
+        const response = await this.#codex.listThreads({
+          archived,
+          cursor,
+          limit: 100,
+          sortKey: "updated_at",
+          sortDirection: "desc",
+          sourceKinds: ["vscode"],
+          useStateDbOnly: true,
+        });
+        for (const thread of response.data) {
+          if (typeof thread.cwd !== "string" || thread.cwd.trim() === "") continue;
+          const cwd = normalizedCwd(thread.cwd);
+          if (seen.has(cwd)) continue;
+          seen.add(cwd);
+          const projectKey = projectKeys.get(cwd) ?? `manual-project:${createHash("sha256").update(cwd).digest("hex")}`;
+          projects.push({
+            projectRef: projectRef(projectKey, cwd),
+            projectKey,
+            cwd,
+            label: basename(cwd) || "未命名项目",
+          });
+        }
+        const nextCursor = response.nextCursor ?? null;
+        if (nextCursor === null || cursors.has(nextCursor)) break;
+        cursors.add(nextCursor);
+        cursor = nextCursor;
+      } while (true);
     }
     return projects;
   }

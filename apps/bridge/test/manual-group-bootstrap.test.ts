@@ -20,20 +20,42 @@ async function harness() {
   store.bindThreadChat({ threadId: "thr-existing", chatId: "oc-existing", projectKey: "voice", cwd: "/workspace/VoiceApp" });
   const sendCard = vi.fn(async () => undefined);
   const startThread = vi.fn(async () => ({ thread: { id: "thr-new", cwd: "/workspace/VoiceApp" }, cwd: "/workspace/VoiceApp" }));
+  const listThreads = vi.fn(async (input: { archived: boolean; cursor?: string | null }) => {
+    if (input.archived) return { data: [{ id: "thr-archived", cwd: "/workspace/JZApp_WEB", updatedAt: 8_000 }], nextCursor: null };
+    if (input.cursor === "page-2") return {
+      data: [
+        { id: "thr-duplicate", cwd: "/workspace/VoiceApp/", updatedAt: 7_000 },
+        { id: "thr-harness", cwd: "/workspace/harness", updatedAt: 6_000 },
+      ],
+      nextCursor: null,
+    };
+    return {
+      data: [
+        { id: "thr-voice", cwd: "/workspace/VoiceApp", updatedAt: 10_000 },
+        { id: "thr-platform", cwd: "/workspace/IflvizManagementPlatformWeb", updatedAt: 9_000 },
+      ],
+      nextCursor: "page-2",
+    };
+  });
   const onMessage = vi.fn(async () => ({ accepted: true as const, state: "started" as const, threadId: "thr-new", turnId: "turn-new" }));
-  const bootstrap = new ManualGroupBootstrap({ store, codex: { startThread }, inbound: { onMessage }, sendCard, now: () => 10_000 });
+  const bootstrap = new ManualGroupBootstrap({ store, codex: { startThread, listThreads }, inbound: { onMessage }, sendCard, now: () => 10_000 });
   const message = { eventId: "evt-first", messageId: "om-first", chatId: "oc-manual", senderOpenId: "ou-owner", text: "实现登录页", mentionedBot: false, createdAt: 9_000, attachments: [] };
-  return { store, sendCard, startThread, onMessage, bootstrap, message };
+  return { store, sendCard, startThread, listThreads, onMessage, bootstrap, message };
 }
 
 describe("ManualGroupBootstrap", () => {
-  it("offers known projects and binds the existing group to one new Codex task", async () => {
-    const { store, sendCard, startThread, onMessage, bootstrap, message } = await harness();
+  it("offers every unique Codex task cwd and binds the existing group to one new Codex task", async () => {
+    const { store, sendCard, startThread, listThreads, onMessage, bootstrap, message } = await harness();
     await bootstrap.onMessage(message);
     expect(sendCard).toHaveBeenCalledOnce();
     const sent = sendCard.mock.calls[0]?.[0];
     const actions = sent?.card.body.elements.flatMap((element) => element.tag === "button" && Array.isArray(element.behaviors) ? element.behaviors as Array<{ value: { requestRef: string; projectRef: string } }> : []);
-    const projectAction = actions?.find((action) => action.value.projectRef !== "none")?.value;
+    expect(JSON.stringify(sent?.card)).toContain("JZApp_WEB");
+    expect(JSON.stringify(sent?.card)).toContain("IflvizManagementPlatformWeb");
+    expect(JSON.stringify(sent?.card).match(/VoiceApp/g)).toHaveLength(1);
+    expect(listThreads).toHaveBeenCalledWith(expect.objectContaining({ archived: false, cursor: null, sourceKinds: ["vscode"], useStateDbOnly: true }));
+    expect(listThreads).toHaveBeenCalledWith(expect.objectContaining({ archived: true, cursor: null, sourceKinds: ["vscode"], useStateDbOnly: true }));
+    const projectAction = actions?.find((action) => action.value.projectRef !== "recent" && JSON.stringify(sent?.card).includes("VoiceApp"))?.value;
     expect(projectAction).toBeDefined();
 
     await bootstrap.onCardAction({ chatId: message.chatId, requestRef: projectAction!.requestRef, projectRef: projectAction!.projectRef });
@@ -46,16 +68,18 @@ describe("ManualGroupBootstrap", () => {
     store.close();
   });
 
-  it("supports an ungrouped task and retries only the idempotent picker send", async () => {
+  it("creates a task in Recent and retries only the idempotent picker send", async () => {
     const { store, sendCard, startThread, bootstrap, message } = await harness();
     await bootstrap.onMessage(message);
     await bootstrap.onMessage({ ...message, eventId: "evt-later", messageId: "om-later", text: "later" });
     expect(sendCard).toHaveBeenCalledTimes(2);
     expect(sendCard.mock.calls[0]?.[0].idempotencyKey).toBe(sendCard.mock.calls[1]?.[0].idempotencyKey);
     const actions = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element) => element.tag === "button" && Array.isArray(element.behaviors) ? element.behaviors as Array<{ value: { requestRef: string; projectRef: string } }> : []);
-    const noProject = actions?.find((action) => action.value.projectRef === "none")?.value;
+    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).toContain("最近");
+    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).not.toContain("不关联项目");
+    const noProject = actions?.find((action) => action.value.projectRef === "recent")?.value;
 
-    await bootstrap.onCardAction({ chatId: message.chatId, requestRef: noProject!.requestRef, projectRef: "none" });
+    await bootstrap.onCardAction({ chatId: message.chatId, requestRef: noProject!.requestRef, projectRef: "recent" });
 
     expect(startThread).toHaveBeenCalledWith({ approvalPolicy: "on-request", sandbox: "workspace-write", threadSource: "vscode" });
     expect(store.findActiveThreadByChatId(message.chatId)).toMatchObject({ threadId: "thr-new", projectKey: "manual:thr-new" });
