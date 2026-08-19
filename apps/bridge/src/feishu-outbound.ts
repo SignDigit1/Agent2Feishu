@@ -76,7 +76,7 @@ export function createOfficialApprovalCardSender(client: Pick<Client, "im" | "ca
 /** SDK-backed outbound boundary. Every visible request/reply gets a stable Feishu UUID. */
 export function createOfficialDesktopOutboundSender(
   client: Pick<Client, "im" | "cardkit">,
-  store?: Pick<SyncStore, "claimReplyCardSequence" | "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
+  store?: Pick<SyncStore, "claimReplyCardSequence" | "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "recordDesktopMirrorMessage" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
   notificationPolicy?: DesktopNotificationPolicy,
 ): DesktopOutboundSender {
   const baseTransport = createOfficialReplyTransport(client);
@@ -86,11 +86,13 @@ export function createOfficialDesktopOutboundSender(
       await ensureChatMuted(notificationPolicy, input.chatId);
       const requestUuid = uuid(input.idempotencyKey);
       if (notificationPolicy?.sendDesktopRequestAsUser !== undefined) {
-        return notificationPolicy.sendDesktopRequestAsUser({
+        const sent = await notificationPolicy.sendDesktopRequestAsUser({
           chatId: input.chatId,
           text: input.text,
           uuid: requestUuid,
         });
+        store?.recordDesktopMirrorMessage(sent.messageId);
+        return sent;
       }
       const response = await client.im.v1.message.create({
         data: {

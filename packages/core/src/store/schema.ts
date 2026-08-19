@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 17;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -311,6 +311,13 @@ const SCHEMA_V16 = `
   ON ui_input_deliveries(thread_id, prompt_fingerprint, state, created_at);
 `;
 
+const SCHEMA_V17 = `
+  CREATE TABLE desktop_mirror_messages (
+    message_id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
+  );
+`;
+
 function hasTable(db: Database.Database, name: string): boolean {
   return (
     db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
@@ -479,6 +486,12 @@ export function migrateSchema(db: Database.Database): void {
     db.transaction(() => {
       if (hasTable(db, "pending_inputs") && !hasTable(db, "ui_input_deliveries")) db.exec(SCHEMA_V16);
       db.pragma("user_version = 16");
+    })();
+  }
+  if (version < 17) {
+    db.transaction(() => {
+      if (!hasTable(db, "desktop_mirror_messages")) db.exec(SCHEMA_V17);
+      db.pragma("user_version = 17");
     })();
   }
 }

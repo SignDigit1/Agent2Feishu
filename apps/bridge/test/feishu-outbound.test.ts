@@ -14,10 +14,11 @@ describe("official desktop outbound sender", () => {
       order.push("message");
       return { messageId: "om-user" };
     });
+    const recordDesktopMirrorMessage = vi.fn(() => { order.push("record"); });
     const sender = createOfficialDesktopOutboundSender({
       im: { v1: { message: { create } } },
       cardkit: { v1: { card: {}, cardElement: {} } },
-    } as never, undefined, {
+    } as never, { recordDesktopMirrorMessage } as never, {
       ownerOpenId: "ou-owner",
       shouldMentionOwner: async () => false,
       ensureChatMuted,
@@ -31,7 +32,8 @@ describe("official desktop outbound sender", () => {
       idempotencyKey: "desktop-request:thr-1:turn-1",
     })).resolves.toEqual({ messageId: "om-user" });
 
-    expect(order).toEqual(["mute:oc-existing", "message"]);
+    expect(order).toEqual(["mute:oc-existing", "message", "record"]);
+    expect(recordDesktopMirrorMessage).toHaveBeenCalledWith("om-user");
     expect(sendDesktopRequestAsUser).toHaveBeenCalledWith({
       chatId: "oc-existing",
       text: "继续",

@@ -146,7 +146,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const db = new Database(path, { readonly: true });
-    expect(schemaVersion(db)).toBe(16);
+    expect(schemaVersion(db)).toBe(17);
     expect(tableColumns(db, "approval_rule_commits")).toEqual(expect.arrayContaining([
       "request_ref",
       "approval_generation_ref",
@@ -218,7 +218,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(16);
+    expect(raw.pragma("user_version", { simple: true })).toBe(17);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -283,6 +283,24 @@ describe("SyncStore", () => {
     expect(raw.prepare("SELECT kind FROM outbound_intents WHERE idempotency_key = 'feishu-approval:legacy:0000000000000001'").get()).toEqual({ kind: "send-message" });
     expect(raw.prepare("SELECT state FROM outbound_intents WHERE idempotency_key = 'ordinary-pending'").get()).toEqual({ state: "pending" });
     raw.close();
+  });
+
+  it("persists exact user-authored Feishu message IDs across restarts", () => {
+    // Break caught: a desktop prompt mirrored through the owner's Feishu
+    // identity comes back through WebSocket/history and starts a second turn.
+    const directory = mkdtempSync(join(tmpdir(), "codex-feishu-owner-message-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "sync.sqlite");
+    const first = openStore(path);
+    expect(first.isDesktopMirrorMessage("om-desktop-1")).toBe(false);
+    first.recordDesktopMirrorMessage("om-desktop-1", 123);
+    expect(first.isDesktopMirrorMessage("om-desktop-1")).toBe(true);
+    first.close();
+    openStores.splice(openStores.indexOf(first), 1);
+
+    const restarted = openStore(path);
+    expect(restarted.isDesktopMirrorMessage("om-desktop-1")).toBe(true);
+    expect(restarted.isDesktopMirrorMessage("om-other")).toBe(false);
   });
 
   it("queries and transitions pending approval intents by exact generation reference", () => {

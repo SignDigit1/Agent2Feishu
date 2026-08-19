@@ -310,6 +310,10 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       recoverApprovalConnectionId: options.recoverApprovalConnectionId,
     });
     const handleInboundMessage = async (message: Parameters<InboundRunner["onMessage"]>[0]): Promise<void> => {
+      // Desktop prompts mirrored with the owner's user token are echoed back
+      // by both Feishu transports. Their exact remote message ID is persisted
+      // at send time so neither path can turn the echo into a second Codex input.
+      if (store.isDesktopMirrorMessage(message.messageId)) return;
       // The exact mobile control must not create a Codex turn. WebSocket and
       // history fallback deliberately share this single admission target.
       const mapping = store.findActiveThreadByChatId(message.chatId);

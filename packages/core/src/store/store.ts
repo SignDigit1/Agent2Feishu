@@ -499,6 +499,26 @@ export class SyncStore {
     return claim(input);
   }
 
+  recordDesktopMirrorMessage(messageId: string, createdAt = Date.now()): void {
+    if (messageId.length === 0) throw new Error("Desktop mirror message ID must not be empty");
+    this.#db
+      .prepare<[string, number]>(`
+        INSERT OR IGNORE INTO desktop_mirror_messages (message_id, created_at)
+        VALUES (?, ?)
+      `)
+      .run(messageId, createdAt);
+  }
+
+  isDesktopMirrorMessage(messageId: string): boolean {
+    return this.#db
+      .prepare<[string], { found: number }>(`
+        SELECT 1 AS found
+        FROM desktop_mirror_messages
+        WHERE message_id = ?
+      `)
+      .get(messageId) !== undefined;
+  }
+
   bindThreadChat(input: ThreadChatBinding): void {
     const bind = this.#db.transaction((binding: ThreadChatBinding) => {
       this.#db

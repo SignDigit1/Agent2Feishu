@@ -91,8 +91,10 @@ describe("startProductionBridge", () => {
     const seed = SyncStore.open(databasePath);
     seed.bindThreadChat({ threadId: "thr-ui", chatId: "oc-ui", projectKey: "/repo", cwd: "/repo" });
     seed.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });
+    seed.recordDesktopMirrorMessage("om-desktop-mirror");
     seed.close();
     let messageHandler: ((message: { eventId: string; messageId: string; chatId: string; senderOpenId: string; text: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
+    let historyDeliver: typeof messageHandler;
     const uiDelivery = { send: vi.fn(async () => ({ status: "sent" as const, turnId: "turn-ui" })) };
     const appServer = {
       stop: vi.fn(),
@@ -116,7 +118,10 @@ describe("startProductionBridge", () => {
         messageHandler = input.handlers.message;
         return { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
       }) as never,
-      createHistoryPoller: (() => ({ start: vi.fn(async () => undefined), close: vi.fn(async () => undefined) })) as never,
+      createHistoryPoller: ((input: { onMessage: NonNullable<typeof messageHandler> }) => {
+        historyDeliver = input.onMessage;
+        return { start: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
+      }) as never,
       startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
         orchestrator: { onNotification: vi.fn(async () => undefined), scheduleUiProcessing },
         close: async () => { await input.onClose?.(); },
@@ -124,7 +129,11 @@ describe("startProductionBridge", () => {
       uiDelivery,
     });
 
-    await messageHandler?.({ eventId: "evt-ui", messageId: "om-ui", chatId: "oc-ui", senderOpenId: "ou-owner", text: "继续处理", mentionedBot: true, createdAt: 1, attachments: [] });
+    await messageHandler?.({ eventId: "evt-mirror", messageId: "om-desktop-mirror", chatId: "oc-ui", senderOpenId: "ou-owner", text: "电脑原始输入", mentionedBot: false, createdAt: 1, attachments: [] });
+    await historyDeliver?.({ eventId: "poll:om-desktop-mirror", messageId: "om-desktop-mirror", chatId: "oc-ui", senderOpenId: "ou-owner", text: "电脑原始输入", mentionedBot: false, createdAt: 1, attachments: [] });
+    expect(uiDelivery.send).not.toHaveBeenCalled();
+
+    await messageHandler?.({ eventId: "evt-ui", messageId: "om-ui", chatId: "oc-ui", senderOpenId: "ou-owner", text: "继续处理", mentionedBot: true, createdAt: 2, attachments: [] });
 
     expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr-ui", text: "继续处理" }));
     expect(scheduleUiProcessing).toHaveBeenCalledWith({ threadId: "thr-ui", turnId: "turn-ui", sourceMessageId: "om-ui" });
