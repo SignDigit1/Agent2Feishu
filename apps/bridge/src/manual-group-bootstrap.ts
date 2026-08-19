@@ -1,0 +1,174 @@
+import { createHash, randomUUID } from "node:crypto";
+import { basename } from "node:path";
+
+import type { InboundFeishuMessage } from "@codex-feishu/core/contracts";
+import type { OutboundIntent, SyncStore } from "@codex-feishu/core/store";
+import { renderNewTaskProjectCard, type ApprovalCard } from "@codex-feishu/feishu/cards/approval-card";
+
+import type { InboundRunner } from "./inbound-runner.js";
+
+type BootstrapStore = Pick<
+  SyncStore,
+  | "bindThreadChat"
+  | "claimOutboundIntentAttempt"
+  | "completeOutboundIntent"
+  | "findActiveThreadByChatId"
+  | "findOutboundIntent"
+  | "listActiveThreadChatMappings"
+  | "markOutboundIntentAttemptNeedsConfirmation"
+  | "recordOutboundIntent"
+  | "saveProjectPolicy"
+  | "updatePendingOutboundIntentAttemptPayload"
+>;
+
+interface BootstrapCodex {
+  startThread(input: {
+    cwd?: string;
+    approvalPolicy: "on-request";
+    sandbox: "workspace-write";
+    threadSource: "vscode";
+  }): Promise<{ thread: { id: string; cwd: string }; cwd: string }>;
+}
+
+interface ProjectChoice {
+  projectRef: string;
+  projectKey: string;
+  cwd: string;
+  label: string;
+}
+
+interface BootstrapPayload {
+  phase: "selecting" | "issued";
+  chatId: string;
+  message: InboundFeishuMessage;
+  projects: ProjectChoice[];
+  selectedProjectRef?: string;
+}
+
+export interface ManualGroupBootstrapOptions {
+  store: BootstrapStore;
+  codex: BootstrapCodex;
+  inbound: Pick<InboundRunner, "onMessage">;
+  sendCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<void>;
+  now?(): number;
+}
+
+function requestRef(chatId: string): string {
+  return `manual-group:${createHash("sha256").update(`manual-group:${chatId}`).digest("hex")}`;
+}
+
+function projectRef(projectKey: string, cwd: string): string {
+  return `project:${createHash("sha256").update(`manual-project:${projectKey}\0${cwd}`).digest("hex")}`;
+}
+
+function payloadOf(intent: OutboundIntent): BootstrapPayload | null {
+  if (intent.kind !== "manual-group-bootstrap" || typeof intent.payload !== "object" || intent.payload === null) return null;
+  const payload = intent.payload as Partial<BootstrapPayload>;
+  return (payload.phase === "selecting" || payload.phase === "issued") && typeof payload.chatId === "string" && Array.isArray(payload.projects) && typeof payload.message === "object" && payload.message !== null
+    ? payload as BootstrapPayload
+    : null;
+}
+
+export class ManualGroupBootstrap {
+  readonly #store: BootstrapStore;
+  readonly #codex: BootstrapCodex;
+  readonly #inbound: Pick<InboundRunner, "onMessage">;
+  readonly #sendCard: ManualGroupBootstrapOptions["sendCard"];
+  readonly #now: () => number;
+  readonly #ownerToken = randomUUID();
+
+  constructor(options: ManualGroupBootstrapOptions) {
+    this.#store = options.store;
+    this.#codex = options.codex;
+    this.#inbound = options.inbound;
+    this.#sendCard = options.sendCard;
+    this.#now = options.now ?? Date.now;
+  }
+
+  async onMessage(message: InboundFeishuMessage): Promise<void> {
+    if (this.#store.findActiveThreadByChatId(message.chatId) !== null) return;
+    const id = requestRef(message.chatId);
+    const existing = this.#store.findOutboundIntent(id);
+    const projects = existing === null ? this.#projects() : payloadOf(existing)?.projects;
+    const intent = existing ?? this.#store.recordOutboundIntent(
+      {
+        idempotencyKey: id,
+        kind: "manual-group-bootstrap",
+        payload: { phase: "selecting", chatId: message.chatId, message, projects: projects ?? [] } satisfies BootstrapPayload,
+        createdAt: this.#now(),
+      },
+    );
+    if (intent.state !== "pending" || projects === undefined || payloadOf(intent)?.phase !== "selecting") return;
+    await this.#sendCard({
+      chatId: message.chatId,
+      idempotencyKey: `manual-task-picker:${id}`,
+      card: renderNewTaskProjectCard({
+        requestRef: id,
+        projects: projects.map(({ projectRef, label }) => ({ projectRef, label })),
+      }),
+    });
+  }
+
+  async onCardAction(input: { chatId: string; requestRef: string; projectRef: string }): Promise<void> {
+    const stored = this.#store.findOutboundIntent(input.requestRef);
+    const initial = stored === null ? null : payloadOf(stored);
+    if (stored === null || stored.state !== "pending" || initial === null || initial.chatId !== input.chatId) return;
+    const claim = this.#store.claimOutboundIntentAttempt({
+      intent: { idempotencyKey: input.requestRef, kind: stored.kind, payload: stored.payload, createdAt: stored.createdAt },
+      ownerToken: this.#ownerToken,
+      now: this.#now(),
+      leaseExpiresAt: this.#now() + 60_000,
+    });
+    if (!claim.acquired) return;
+    const payload = payloadOf(claim.intent);
+    if (payload === null || payload.phase !== "selecting") {
+      this.#store.markOutboundIntentAttemptNeedsConfirmation(input.requestRef, this.#ownerToken);
+      return;
+    }
+    const project = input.projectRef === "none"
+      ? null
+      : payload.projects.find((candidate) => candidate.projectRef === input.projectRef) ?? undefined;
+    if (project === undefined) {
+      this.#store.markOutboundIntentAttemptNeedsConfirmation(input.requestRef, this.#ownerToken);
+      return;
+    }
+    const issued: BootstrapPayload = { ...payload, phase: "issued", selectedProjectRef: input.projectRef };
+    if (!this.#store.updatePendingOutboundIntentAttemptPayload(input.requestRef, this.#ownerToken, issued)) return;
+    try {
+      const started = await this.#codex.startThread({
+        ...(project === null ? {} : { cwd: project.cwd }),
+        approvalPolicy: "on-request",
+        sandbox: "workspace-write",
+        threadSource: "vscode",
+      });
+      const threadId = started.thread.id;
+      const cwd = project?.cwd ?? started.thread.cwd ?? started.cwd;
+      if (typeof threadId !== "string" || threadId.length === 0 || typeof cwd !== "string" || cwd.length === 0) throw new Error("thread/start returned an invalid thread");
+      const projectKey = project?.projectKey ?? `manual:${threadId}`;
+      this.#store.bindThreadChat({ threadId, chatId: input.chatId, projectKey, cwd });
+      this.#store.saveProjectPolicy({ projectKey, accessMode: "workspace-write" });
+      this.#store.completeOutboundIntent(input.requestRef, { threadId, chatId: input.chatId });
+    } catch (error) {
+      this.#store.markOutboundIntentAttemptNeedsConfirmation(input.requestRef, this.#ownerToken);
+      throw error;
+    }
+    await this.#inbound.onMessage(payload.message);
+  }
+
+  #projects(): ProjectChoice[] {
+    const seen = new Set<string>();
+    const projects: ProjectChoice[] = [];
+    for (const mapping of this.#store.listActiveThreadChatMappings()) {
+      if (typeof mapping.cwd !== "string" || mapping.cwd.length === 0 || seen.has(mapping.projectKey)) continue;
+      seen.add(mapping.projectKey);
+      projects.push({
+        projectRef: projectRef(mapping.projectKey, mapping.cwd),
+        projectKey: mapping.projectKey,
+        cwd: mapping.cwd,
+        label: basename(mapping.cwd) || "未命名项目",
+      });
+      if (projects.length === 8) break;
+    }
+    return projects;
+  }
+}

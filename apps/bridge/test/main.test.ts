@@ -22,6 +22,68 @@ function aggregateLeaves(error: unknown): unknown[] {
 }
 
 describe("startProductionBridge", () => {
+  it("creates and binds a new Codex task from the first message in a manually created group", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-manual-group-production-"));
+    directories.push(root);
+    const databasePath = path.join(root, "sync.sqlite");
+    const seed = SyncStore.open(databasePath);
+    seed.bindThreadChat({ threadId: "thr-existing", chatId: "oc-existing", projectKey: "voice", cwd: "/workspace/VoiceApp" });
+    seed.close();
+    let messageHandler: ((message: { eventId: string; messageId: string; chatId: string; senderOpenId: string; text: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
+    let cardActionHandler: ((action: { operatorOpenId: string; chatId: string; action: unknown }) => Promise<void>) | undefined;
+    const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-project-picker" } }));
+    const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-project-picker" } }));
+    const uiDelivery = { send: vi.fn(async () => ({ status: "accepted" as const })) };
+    const appServer = {
+      stop: vi.fn(),
+      onNotification: vi.fn(() => vi.fn()),
+      startThread: vi.fn(async () => ({ thread: { id: "thr-created", cwd: "/workspace/VoiceApp" }, cwd: "/workspace/VoiceApp" })),
+      readThread: vi.fn(async () => ({ thread: { id: "thr-created", cwd: "/workspace/VoiceApp", status: { type: "idle" } } })),
+      resumeThread: vi.fn(async () => { throw Object.assign(new Error("thread thr-created already has an active writer"), { name: "JsonRpcError" }); }),
+      startTurn: vi.fn(),
+      interruptTurn: vi.fn(),
+    };
+    const bridge = await startProductionBridge({
+      installationNonce: "0123456789abcdef0123456789abcdef",
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      credentials: { appId: "app-id", appSecret: "app-secret" },
+      paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
+      startAppServer: async () => appServer as never,
+      probeCompatibility: async () => ({ mode: "full" }),
+      createClient: (() => ({
+        im: { v1: { message: { create: messageCreate }, messageResource: {} } },
+        cardkit: { v1: { card: { create: cardCreate }, cardElement: {} } },
+      })) as never,
+      createChannel: ((input: { handlers: { message(message: Parameters<NonNullable<typeof messageHandler>>[0]): Promise<void>; cardAction(action: Parameters<NonNullable<typeof cardActionHandler>>[0]): Promise<void> } }) => {
+        messageHandler = input.handlers.message;
+        cardActionHandler = input.handlers.cardAction;
+        return { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
+      }) as never,
+      createHistoryPoller: (() => ({ start: vi.fn(async () => undefined), close: vi.fn(async () => undefined) })) as never,
+      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
+        orchestrator: { onNotification: vi.fn(async () => undefined), scheduleUiProcessing: vi.fn() },
+        close: async () => { await input.onClose?.(); },
+      })) as never,
+      uiDelivery,
+    });
+    const firstMessage = { eventId: "evt-first", messageId: "om-first", chatId: "oc-manual", senderOpenId: "ou-owner", text: "实现登录页", mentionedBot: false, createdAt: 1, attachments: [] as const };
+    await messageHandler?.(firstMessage);
+    expect(cardCreate).toHaveBeenCalledOnce();
+    const card = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: { action: string; requestRef: string; projectRef: string } }> }> } };
+    const projectAction = card.body.elements.flatMap((element) => element.actions ?? []).find((button) => button.value.projectRef !== "none")?.value;
+    expect(projectAction).toBeDefined();
+
+    await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-manual", action: projectAction });
+
+    expect(appServer.startThread).toHaveBeenCalledWith({ cwd: "/workspace/VoiceApp", approvalPolicy: "on-request", sandbox: "workspace-write", threadSource: "vscode" });
+    expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr-created", text: "实现登录页", cwd: "/workspace/VoiceApp" }));
+    const peer = SyncStore.open(databasePath);
+    expect(peer.findActiveThreadByChatId("oc-manual")).toEqual({ threadId: "thr-created", chatId: "oc-manual", projectKey: "voice", cwd: "/workspace/VoiceApp" });
+    peer.close();
+    await bridge.close();
+  });
+
   it("wires the native UI delivery path for an existing desktop writer", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-ui-delivery-"));
     directories.push(root);
@@ -533,6 +595,7 @@ describe("startProductionBridge", () => {
         ownerOpenId: "ou-owner",
         botOpenId: "ou-bot",
         credentials: { appId: "app-id", appSecret: "app-secret" },
+        notificationMode: "never",
         paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
         startAppServer: async () => appServer as never,
         probeCompatibility: async () => ({ mode: "full" }),

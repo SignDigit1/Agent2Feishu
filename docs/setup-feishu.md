@@ -67,7 +67,7 @@ pnpm --filter @codex-feishu/installer start -- install
 "$HOME/Library/Application Support/Codex Feishu Sync/bin/codex-feishu-ctl" setup
 ```
 
-完成后新建一个 Codex 任务：首条回复出现前不会创建飞书群；首条有效回复产生后创建 `项目名 | 任务名` 群并发送富文本请求和流式回复卡。
+完成后既可以从 Codex 新建任务，也可以在飞书手动建群并加入机器人。手动群里的第一条本人消息会显示项目选择卡；选择后创建并绑定新的 Codex 任务，再处理这条首消息。
 
 ## 5. 更换机器人
 
@@ -81,7 +81,7 @@ pnpm --filter @codex-feishu/installer start -- install
 
 ## 安全边界
 
-- 仅绑定账号在已映射任务群里发送的消息会进入 Codex，无需 `@机器人`；其他成员和未映射群的消息不会进入。
+- 绑定账号在已映射任务群里发送的消息会进入 Codex，无需 `@机器人`；未映射群的首条本人消息只用于发起新任务绑定，其他成员消息不会进入。
 - 未映射群中的普通消息不会启动回合。
 - 插件不上传源码；只发送允许的请求摘要、回复卡和受限附件。
 - App Secret、完整提示词/回复、diff、终端输出和绝对路径不进入 doctor 或后台 plist。

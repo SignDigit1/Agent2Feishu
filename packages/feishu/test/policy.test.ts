@@ -56,12 +56,9 @@ describe("admitMessage", () => {
     });
   });
 
-  it("accepts only actively mapped chats", () => {
-    // Break caught: routing a group message without a unique active thread mapping.
-    expect(admitMessage({ ...ownerMention, chatId: "oc-unknown" }, context)).toEqual({
-      accepted: false,
-      reason: "unmapped_chat",
-    });
+  it("admits an owner message from an unmapped chat for manual task creation", () => {
+    // Break caught: rejecting the first message before the bridge can offer project selection.
+    expect(admitMessage({ ...ownerMention, chatId: "oc-unknown" }, context)).toEqual({ accepted: true });
   });
 
   it("rejects messages older than the 12-hour ingress window", () => {

@@ -38,6 +38,7 @@ import {
   createOfficialFeishuQuotedMessageResolver,
 } from "./feishu-history-poller.js";
 import { CodexDesktopIpcDelivery, type DesktopIpcDeliveryRequest, type DesktopIpcDeliveryResult } from "./codex-desktop-ipc.js";
+import { ManualGroupBootstrap } from "./manual-group-bootstrap.js";
 import {
   readNotificationMode,
   shouldMentionOwner,
@@ -285,6 +286,12 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       onUiTurnBound: (input) => running!.orchestrator.scheduleUiProcessing(input),
       notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`),
     });
+    const manualGroupBootstrap = new ManualGroupBootstrap({
+      store,
+      codex: appServer,
+      inbound: inboundRunner,
+      sendCard: sendApprovalCard,
+    });
     approvalManager = new ApprovalManager({
       store,
       ownerOpenId: options.ownerOpenId,
@@ -297,6 +304,10 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       // The exact mobile control must not create a Codex turn. WebSocket and
       // history fallback deliberately share this single admission target.
       const mapping = store.findActiveThreadByChatId(message.chatId);
+      if (mapping === null) {
+        if (compatibility.mode === "full") await manualGroupBootstrap.onMessage(message);
+        return;
+      }
       if (mapping !== null && store.findProjectPolicy(mapping.projectKey) === null) {
         store.saveProjectPolicy({ projectKey: mapping.projectKey, accessMode: "workspace-write" });
       }
@@ -333,7 +344,12 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       handlers: {
         message: handleInboundMessage,
         cardAction: async (action) => {
-          const value = action.action as { action?: unknown; turnId?: unknown; threadId?: unknown };
+          const value = action.action as { action?: unknown; turnId?: unknown; threadId?: unknown; requestRef?: unknown; projectRef?: unknown };
+          if (value?.action === "manual-task-create") {
+            if (typeof value.requestRef !== "string" || typeof value.projectRef !== "string") return;
+            await manualGroupBootstrap.onCardAction({ chatId: action.chatId, requestRef: value.requestRef, projectRef: value.projectRef });
+            return;
+          }
           // Stop and approval cards have disjoint verbs. Never reinterpret an
           // approval payload as a stop control (or vice versa).
           if (value?.action === "project-mode-open") {

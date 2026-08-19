@@ -139,6 +139,16 @@ describe("CodexAppServer", () => {
     fake.emitLine({ id: request?.id, result: { thread: makeThread() } });
     await expect(resume).resolves.toMatchObject({ thread: { id: "thr-1" } });
 
+    const startedThread = server.startThread({ cwd: "/repo", approvalPolicy: "on-request", sandbox: "workspace-write", threadSource: "vscode" });
+    request = fake.sentMessages().at(-1);
+    expect(request).toEqual({
+      id: 5,
+      method: "thread/start",
+      params: { cwd: "/repo", approvalPolicy: "on-request", sandbox: "workspace-write", threadSource: "vscode" },
+    });
+    fake.emitLine({ id: request?.id, result: { thread: makeThread(), cwd: "/repo" } });
+    await expect(startedThread).resolves.toMatchObject({ thread: { id: "thr-1" }, cwd: "/repo" });
+
     const turn = server.startTurn({
       threadId: "thr-1",
       clientUserMessageId: "feishu:message-1",
@@ -146,7 +156,7 @@ describe("CodexAppServer", () => {
     });
     request = fake.sentMessages().at(-1);
     expect(request).toEqual({
-      id: 5,
+      id: 6,
       method: "turn/start",
       params: {
         threadId: "thr-1",
@@ -174,14 +184,14 @@ describe("CodexAppServer", () => {
     const interrupt = server.interruptTurn("thr-1", "turn-1");
     request = fake.sentMessages().at(-1);
     expect(request).toEqual({
-      id: 6,
+      id: 7,
       method: "turn/interrupt",
       params: { threadId: "thr-1", turnId: "turn-1" },
     });
     fake.emitLine({ id: request?.id, result: {} });
     await expect(interrupt).resolves.toEqual({});
 
-    expect(fake.sentMessages()).toHaveLength(baseline + 5);
+    expect(fake.sentMessages()).toHaveLength(baseline + 6);
     server.stop();
   });
 

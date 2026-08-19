@@ -14,6 +14,8 @@ import type { ThreadListResponse } from "./generated/v2/ThreadListResponse.js";
 import type { ThreadReadResponse } from "./generated/v2/ThreadReadResponse.js";
 import type { ThreadResumeParams } from "./generated/v2/ThreadResumeParams.js";
 import type { ThreadResumeResponse } from "./generated/v2/ThreadResumeResponse.js";
+import type { ThreadStartParams } from "./generated/v2/ThreadStartParams.js";
+import type { ThreadStartResponse } from "./generated/v2/ThreadStartResponse.js";
 import type { TurnInterruptResponse } from "./generated/v2/TurnInterruptResponse.js";
 import type { TurnStartParams } from "./generated/v2/TurnStartParams.js";
 import type { TurnStartResponse } from "./generated/v2/TurnStartResponse.js";
@@ -129,6 +131,10 @@ export class CodexAppServer {
 
   resumeThread(params: ThreadResumeParams): Promise<ThreadResumeResponse> {
     return this.client.request("thread/resume", params);
+  }
+
+  startThread(params: ThreadStartParams): Promise<ThreadStartResponse> {
+    return this.client.request("thread/start", params);
   }
 
   startTurn(params: TurnStartParams): Promise<TurnStartResponse> {

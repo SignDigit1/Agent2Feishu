@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { decisionButtons, renderApprovalCard, renderProjectModeConfirmationCard, renderProjectModeCard } from "../src/cards/approval-card.js";
+import { decisionButtons, renderApprovalCard, renderNewTaskProjectCard, renderProjectModeConfirmationCard, renderProjectModeCard } from "../src/cards/approval-card.js";
 
 describe("approval cards", () => {
   it("only renders protocol decisions that this request supports", () => {
@@ -47,5 +47,17 @@ describe("approval cards", () => {
     expect(serialized).toContain("project:9f1c");
     expect(serialized).not.toContain("/Users/alice/private/repo");
     expect(serialized).not.toContain("projectKey");
+  });
+
+  it("renders manual task project choices without exposing local paths", () => {
+    const card = renderNewTaskProjectCard({
+      requestRef: "manual-group:opaque",
+      projects: [{ projectRef: "project:opaque", label: "VoiceApp" }],
+    });
+    const serialized = JSON.stringify(card);
+    expect(serialized).toContain("VoiceApp");
+    expect(serialized).toContain("不关联项目");
+    expect(serialized).toContain("manual-task-create");
+    expect(serialized).not.toContain("/Users/alice/private/VoiceApp");
   });
 });

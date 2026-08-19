@@ -282,7 +282,7 @@ describe("FeishuChannelAdapter", () => {
     expect(messages).toEqual([]);
   });
 
-  it("accepts plain owner messages while rejecting non-owner, self, unmapped, stale, and duplicate events", async () => {
+  it("accepts plain owner messages including unmapped groups while rejecting non-owner, self, stale, and duplicate events", async () => {
     // Break caught: applying ingress policy only after the business handler has started work.
     const { adapter, transport, messages } = createHarness();
     await adapter.connect();
@@ -328,7 +328,7 @@ describe("FeishuChannelAdapter", () => {
         header: { ...recordedTextMention.header, event_id: "evt-unmapped" },
         event: {
           ...recordedTextMention.event,
-          message: { ...recordedTextMention.event.message, chat_id: "oc-unmapped" },
+          message: { ...recordedTextMention.event.message, message_id: "om-unmapped", chat_id: "oc-unmapped" },
         },
       },
       {
@@ -346,8 +346,30 @@ describe("FeishuChannelAdapter", () => {
       await transport.emit("message", payload);
     }
 
-    expect(messages).toHaveLength(2);
+    expect(messages).toHaveLength(3);
     expect(messages[1]).toMatchObject({ text: "run tests without mention", mentionedBot: false });
+    expect(messages[2]).toMatchObject({ chatId: "oc-unmapped" });
+  });
+
+  it("admits only the manual-task callback from an unmapped chat", async () => {
+    const transport = new RecordedTransport();
+    const actions: unknown[] = [];
+    const adapter = createAdapterWithHandlers(transport, { cardAction: (action) => { actions.push(action.action); } });
+    await adapter.connect();
+    const card = (action: string) => ({
+      schema: "2.0",
+      header: { event_id: `evt-${action}`, create_time: "1900000" },
+      event: {
+        operator: { open_id: "ou-owner" },
+        context: { open_message_id: `om-${action}`, open_chat_id: "oc-unmapped" },
+        action: { tag: "button", value: { action, requestRef: "manual-group:opaque", projectRef: "none" } },
+      },
+    });
+
+    await transport.emit("cardAction", card("stop"));
+    await transport.emit("cardAction", card("manual-task-create"));
+
+    expect(actions).toEqual([{ action: "manual-task-create", requestRef: "manual-group:opaque", projectRef: "none" }]);
   });
 
   it("retains an event-ID dedup claim for exactly the 12-hour ingress window", async () => {

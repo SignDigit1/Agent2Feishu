@@ -29,7 +29,7 @@ export interface ApprovalCardInput extends ApprovalDecisionCapabilities {
 export interface ApprovalCard {
   schema: "2.0";
   config: { update_multi: true };
-  header: { template: "orange"; title: { tag: "plain_text"; content: string } };
+  header: { template: "orange" | "blue"; title: { tag: "plain_text"; content: string } };
   body: { elements: Array<Record<string, unknown>> };
 }
 
@@ -134,6 +134,36 @@ export function renderProjectModeCard(input: { threadId: string; projectRef: str
         text: { tag: "plain_text", content: targetMode },
         value: { action: "project-mode-request", threadId: input.threadId, projectRef: input.projectRef, targetMode },
       })) },
+    ] },
+  };
+}
+
+export interface NewTaskProjectOption {
+  projectRef: string;
+  label: string;
+}
+
+/** Project paths stay local; Feishu receives only display labels and opaque references. */
+export function renderNewTaskProjectCard(input: { requestRef: string; projects: NewTaskProjectOption[] }): ApprovalCard {
+  const choices = [
+    ...input.projects.map((project) => ({ label: project.label, projectRef: project.projectRef })),
+    { label: "不关联项目", projectRef: "none" },
+  ];
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: { template: "blue", title: { tag: "plain_text", content: "新建 Codex 任务" } },
+    body: { elements: [
+      { tag: "markdown", content: "请选择这个任务使用的项目。选择后会绑定当前群，并把你的第一条消息交给 Codex。" },
+      ...choices.map((choice) => ({
+        tag: "action",
+        actions: [{
+          tag: "button",
+          type: choice.projectRef === "none" ? "default" : "primary",
+          text: { tag: "plain_text", content: choice.label },
+          value: { action: "manual-task-create", requestRef: input.requestRef, projectRef: choice.projectRef },
+        }],
+      })),
     ] },
   };
 }

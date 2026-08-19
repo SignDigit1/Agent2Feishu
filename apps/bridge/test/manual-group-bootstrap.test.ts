@@ -1,0 +1,64 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SyncStore } from "@codex-feishu/core/store";
+
+import { ManualGroupBootstrap } from "../src/manual-group-bootstrap.js";
+
+const directories: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+});
+
+async function harness() {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-manual-group-"));
+  directories.push(root);
+  const store = SyncStore.open(path.join(root, "sync.sqlite"));
+  store.bindThreadChat({ threadId: "thr-existing", chatId: "oc-existing", projectKey: "voice", cwd: "/workspace/VoiceApp" });
+  const sendCard = vi.fn(async () => undefined);
+  const startThread = vi.fn(async () => ({ thread: { id: "thr-new", cwd: "/workspace/VoiceApp" }, cwd: "/workspace/VoiceApp" }));
+  const onMessage = vi.fn(async () => ({ accepted: true as const, state: "started" as const, threadId: "thr-new", turnId: "turn-new" }));
+  const bootstrap = new ManualGroupBootstrap({ store, codex: { startThread }, inbound: { onMessage }, sendCard, now: () => 10_000 });
+  const message = { eventId: "evt-first", messageId: "om-first", chatId: "oc-manual", senderOpenId: "ou-owner", text: "实现登录页", mentionedBot: false, createdAt: 9_000, attachments: [] };
+  return { store, sendCard, startThread, onMessage, bootstrap, message };
+}
+
+describe("ManualGroupBootstrap", () => {
+  it("offers known projects and binds the existing group to one new Codex task", async () => {
+    const { store, sendCard, startThread, onMessage, bootstrap, message } = await harness();
+    await bootstrap.onMessage(message);
+    expect(sendCard).toHaveBeenCalledOnce();
+    const sent = sendCard.mock.calls[0]?.[0];
+    const actions = sent?.card.body.elements.flatMap((element) => "actions" in element ? element.actions as Array<{ value: { requestRef: string; projectRef: string } }> : []);
+    const projectAction = actions?.find((action) => action.value.projectRef !== "none")?.value;
+    expect(projectAction).toBeDefined();
+
+    await bootstrap.onCardAction({ chatId: message.chatId, requestRef: projectAction!.requestRef, projectRef: projectAction!.projectRef });
+
+    expect(startThread).toHaveBeenCalledWith({ cwd: "/workspace/VoiceApp", approvalPolicy: "on-request", sandbox: "workspace-write", threadSource: "vscode" });
+    expect(store.findActiveThreadByChatId(message.chatId)).toEqual({ threadId: "thr-new", chatId: message.chatId, projectKey: "voice", cwd: "/workspace/VoiceApp" });
+    expect(onMessage).toHaveBeenCalledWith(message);
+    await bootstrap.onCardAction({ chatId: message.chatId, requestRef: projectAction!.requestRef, projectRef: projectAction!.projectRef });
+    expect(startThread).toHaveBeenCalledTimes(1);
+    store.close();
+  });
+
+  it("supports an ungrouped task and retries only the idempotent picker send", async () => {
+    const { store, sendCard, startThread, bootstrap, message } = await harness();
+    await bootstrap.onMessage(message);
+    await bootstrap.onMessage({ ...message, eventId: "evt-later", messageId: "om-later", text: "later" });
+    expect(sendCard).toHaveBeenCalledTimes(2);
+    expect(sendCard.mock.calls[0]?.[0].idempotencyKey).toBe(sendCard.mock.calls[1]?.[0].idempotencyKey);
+    const actions = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element) => "actions" in element ? element.actions as Array<{ value: { requestRef: string; projectRef: string } }> : []);
+    const noProject = actions?.find((action) => action.value.projectRef === "none")?.value;
+
+    await bootstrap.onCardAction({ chatId: message.chatId, requestRef: noProject!.requestRef, projectRef: "none" });
+
+    expect(startThread).toHaveBeenCalledWith({ approvalPolicy: "on-request", sandbox: "workspace-write", threadSource: "vscode" });
+    expect(store.findActiveThreadByChatId(message.chatId)).toMatchObject({ threadId: "thr-new", projectKey: "manual:thr-new" });
+    store.close();
+  });
+});

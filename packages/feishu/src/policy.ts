@@ -13,7 +13,6 @@ export interface ActiveChatMappingLookup {
 export type MessageRejectionReason =
   | "not_owner"
   | "self_message"
-  | "unmapped_chat"
   | "stale_message";
 
 export type MessageAdmission =
@@ -37,9 +36,6 @@ export function admitMessage(
   }
   if (message.senderOpenId !== context.ownerOpenId) {
     return { accepted: false, reason: "not_owner" };
-  }
-  if (context.mappingLookup.findActiveThreadByChatId(message.chatId) === null) {
-    return { accepted: false, reason: "unmapped_chat" };
   }
   if (
     !Number.isFinite(message.createdAt) ||

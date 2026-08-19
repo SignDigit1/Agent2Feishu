@@ -350,11 +350,13 @@ export class FeishuChannelAdapter {
     const eventId = eventIdOf(raw);
     const normalized = normalizeCardAction(raw);
     const createdAt = timestamp(raw.create_time);
+    const actionValue = normalized?.action.value;
+    const isManualTaskCreation = isRecord(actionValue) && actionValue.action === "manual-task-create";
     if (
       eventId === null ||
       normalized === null ||
       normalized.operator.openId !== this.#options.ownerOpenId ||
-      this.#options.mappingLookup.findActiveThreadByChatId(normalized.chatId) === null ||
+      (this.#options.mappingLookup.findActiveThreadByChatId(normalized.chatId) === null && !isManualTaskCreation) ||
       this.#isStale(createdAt)
     ) {
       return;
@@ -365,7 +367,7 @@ export class FeishuChannelAdapter {
         chatId: normalized.chatId,
         messageId: normalized.messageId,
         operatorOpenId: normalized.operator.openId,
-        action: normalized.action.value,
+        action: actionValue,
         createdAt,
       });
     });
