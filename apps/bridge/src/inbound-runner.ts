@@ -24,6 +24,8 @@ export interface InboundCodexFacade {
       | { type: "workspaceWrite"; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean }
       | { type: "dangerFullAccess" };
     model?: string;
+    effort?: string;
+    serviceTier?: string;
   }): Promise<{ turn: { id: string; status?: string } }>;
   interruptTurn(threadId: string, turnId: string): Promise<unknown>;
 }
@@ -93,6 +95,8 @@ export interface InboundRunnerOptions {
       | { type: "workspaceWrite"; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean }
       | { type: "dangerFullAccess" };
     model?: string;
+    effort?: string;
+    serviceTier?: string;
   }): Promise<{ status: "sent"; turnId: string } | { status: "accepted" } | { status: "retryable" } | { status: "ambiguous" }> };
   onUiTurnBound?(input: { threadId: string; turnId: string; sourceMessageId: string }): void;
 }
@@ -475,7 +479,7 @@ export class InboundRunner {
         return { accepted: false, reason: "duplicate" };
       }
       this.#provisionals.set(mapping.threadId, { intentKey, stream, threadId: mapping.threadId, ownerToken: this.#ownerToken, payload: reserved });
-      const preferredModel = this.#store.findThreadModelPreference(mapping.threadId)?.model;
+      const taskPreference = this.#store.findThreadModelPreference(mapping.threadId);
       let startIssued = false;
       try {
         startIssued = true;
@@ -484,7 +488,11 @@ export class InboundRunner {
           clientUserMessageId: reserved.clientUserMessageId,
           input: inputFor(message, downloadedAttachments),
           cwd: mapping.cwd,
-          ...(preferredModel === undefined ? {} : { model: preferredModel }),
+          ...(taskPreference === null ? {} : {
+            model: taskPreference.model,
+            ...(taskPreference.reasoningEffort === null ? {} : { effort: taskPreference.reasoningEffort }),
+            ...(taskPreference.serviceTier === null ? {} : { serviceTier: taskPreference.serviceTier }),
+          }),
           ...policyFor(policy.accessMode, mapping.cwd),
         });
         if (typeof started.turn.id !== "string" || started.turn.id.length === 0) {
@@ -566,13 +574,17 @@ export class InboundRunner {
       now: this.#now(),
     });
     if (claimed === null) return queued;
-    const preferredModel = this.#store.findThreadModelPreference(mapping.threadId)?.model;
+    const taskPreference = this.#store.findThreadModelPreference(mapping.threadId);
     const result = await this.#uiDelivery.send({
       threadId: mapping.threadId,
       text: claimed.text,
       cwd: mapping.cwd,
       clientUserMessageId: intent.clientUserMessageId,
-      ...(preferredModel === undefined ? {} : { model: preferredModel }),
+      ...(taskPreference === null ? {} : {
+        model: taskPreference.model,
+        ...(taskPreference.reasoningEffort === null ? {} : { effort: taskPreference.reasoningEffort }),
+        ...(taskPreference.serviceTier === null ? {} : { serviceTier: taskPreference.serviceTier }),
+      }),
       ...policyFor(policy.accessMode, mapping.cwd),
     });
     if (result.status === "sent" || result.status === "accepted") {

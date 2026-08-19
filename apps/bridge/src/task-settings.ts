@@ -43,25 +43,73 @@ export class TaskSettingsManager {
     const mapping = this.#store.findActiveThreadByChatId(input.chatId);
     if (mapping === null) return;
     const models = await this.#models();
-    const currentModel = this.#store.findThreadModelPreference(mapping.threadId)?.model ?? null;
-    await this.#sendCard({
-      chatId: input.chatId,
-      idempotencyKey: `task-settings:${input.eventId}`,
-      card: renderTaskSettingsCard({ currentModel, models }),
-    });
+    await this.#render(input, mapping.threadId, models);
   }
 
   async selectModel(input: { chatId: string; eventId: string; model: string }): Promise<void> {
     const mapping = this.#store.findActiveThreadByChatId(input.chatId);
     if (mapping === null) return;
     const models = await this.#models();
-    if (!models.some((model) => model.model === input.model)) return;
-    this.#store.saveThreadModelPreference({ threadId: mapping.threadId, model: input.model });
+    const selected = models.find((model) => model.model === input.model);
+    if (selected === undefined) return;
+    const current = this.#store.findThreadModelPreference(mapping.threadId);
+    this.#store.saveThreadModelPreference({
+      threadId: mapping.threadId,
+      model: input.model,
+      reasoningEffort: selected.supportedReasoningEfforts.some((option) => option.reasoningEffort === current?.reasoningEffort) ? current!.reasoningEffort : null,
+      serviceTier: selected.serviceTiers.some((tier) => tier.id === current?.serviceTier) ? current!.serviceTier : null,
+    });
+    await this.#render(input, mapping.threadId, models);
+  }
+
+  async selectEffort(input: { chatId: string; eventId: string; effort: string }): Promise<void> {
+    const mapping = this.#store.findActiveThreadByChatId(input.chatId);
+    if (mapping === null) return;
+    const models = await this.#models();
+    const current = this.#currentModel(mapping.threadId, models);
+    if (current === undefined || !current.model.supportedReasoningEfforts.some((option) => option.reasoningEffort === input.effort)) return;
+    this.#store.saveThreadModelPreference({
+      threadId: mapping.threadId,
+      model: current.model.model,
+      reasoningEffort: input.effort,
+      serviceTier: current.preference?.serviceTier ?? null,
+    });
+    await this.#render(input, mapping.threadId, models);
+  }
+
+  async selectServiceTier(input: { chatId: string; eventId: string; serviceTier: string }): Promise<void> {
+    const mapping = this.#store.findActiveThreadByChatId(input.chatId);
+    if (mapping === null) return;
+    const models = await this.#models();
+    const current = this.#currentModel(mapping.threadId, models);
+    if (current === undefined || !current.model.serviceTiers.some((tier) => tier.id === input.serviceTier)) return;
+    this.#store.saveThreadModelPreference({
+      threadId: mapping.threadId,
+      model: current.model.model,
+      reasoningEffort: current.preference?.reasoningEffort ?? null,
+      serviceTier: input.serviceTier,
+    });
+    await this.#render(input, mapping.threadId, models);
+  }
+
+  async #render(input: { chatId: string; eventId: string }, threadId: string, models: TaskSettingsModelOption[]): Promise<void> {
+    const preference = this.#store.findThreadModelPreference(threadId);
     await this.#sendCard({
       chatId: input.chatId,
       idempotencyKey: `task-settings:${input.eventId}`,
-      card: renderTaskSettingsCard({ currentModel: input.model, models }),
+      card: renderTaskSettingsCard({
+        currentModel: preference?.model ?? null,
+        currentEffort: preference?.reasoningEffort ?? null,
+        currentServiceTier: preference?.serviceTier ?? null,
+        models,
+      }),
     });
+  }
+
+  #currentModel(threadId: string, models: TaskSettingsModelOption[]): { model: TaskSettingsModelOption; preference: ReturnType<TaskSettingsStore["findThreadModelPreference"]> } | undefined {
+    const preference = this.#store.findThreadModelPreference(threadId);
+    const model = models.find((candidate) => candidate.model === preference?.model) ?? models.find((candidate) => candidate.isDefault) ?? models[0];
+    return model === undefined ? undefined : { model, preference };
   }
 
   async #models(): Promise<TaskSettingsModelOption[]> {
@@ -74,7 +122,15 @@ export class TaskSettingsManager {
       for (const model of response.data) {
         if (model.hidden || model.model.trim() === "" || seen.has(model.model)) continue;
         seen.add(model.model);
-        models.push({ model: model.model, displayName: model.displayName, isDefault: model.isDefault });
+        models.push({
+          model: model.model,
+          displayName: model.displayName,
+          isDefault: model.isDefault,
+          supportedReasoningEfforts: model.supportedReasoningEfforts,
+          defaultReasoningEffort: model.defaultReasoningEffort,
+          serviceTiers: model.serviceTiers,
+          defaultServiceTier: model.defaultServiceTier,
+        });
       }
       if (response.nextCursor === null || cursors.has(response.nextCursor)) break;
       cursors.add(response.nextCursor);

@@ -86,7 +86,7 @@ describe("InboundRunner", () => {
   it("resumes the exact mapped idle thread, starts one Feishu-origin turn, and opens its reply stream", async () => {
     // Break caught: routing an admitted request to a new/wrong thread, losing its source anchor, or using desktop policy.
     const store = openStore();
-    store.saveThreadModelPreference({ threadId: "thr-1", model: "gpt-fast" });
+    store.saveThreadModelPreference({ threadId: "thr-1", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast" });
     const codex = new FakeCodex();
     const createReplyStream = vi.fn(async () => ({ append: vi.fn(async () => undefined), finish: vi.fn(async () => undefined) }));
     const runner = new InboundRunner({
@@ -109,6 +109,8 @@ describe("InboundRunner", () => {
       clientUserMessageId: "feishu:om-1",
       cwd: "/repo/project",
       model: "gpt-fast",
+      effort: "high",
+      serviceTier: "fast",
       sandboxPolicy: expect.objectContaining({ type: "workspaceWrite", writableRoots: ["/repo/project"] }),
       input: [
         expect.objectContaining({ type: "text", text: expect.stringContaining("run tests") }),

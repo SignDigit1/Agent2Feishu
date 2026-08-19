@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 19;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -333,6 +333,13 @@ function hasTable(db: Database.Database, name: string): boolean {
   );
 }
 
+function hasColumn(db: Database.Database, table: string, column: string): boolean {
+  if (table !== "thread_preferences") return false;
+  return db.prepare<[string], { found: number }>(`
+    SELECT 1 AS found FROM pragma_table_info('thread_preferences') WHERE name = ?
+  `).get(column) !== undefined;
+}
+
 function rewriteLegacyApprovalKeys(db: Database.Database): void {
   const rows = db.prepare<[], { id: number; idempotency_key: string }>(`
     SELECT id, idempotency_key FROM outbound_intents
@@ -506,6 +513,15 @@ export function migrateSchema(db: Database.Database): void {
     db.transaction(() => {
       if (hasTable(db, "threads") && !hasTable(db, "thread_preferences")) db.exec(SCHEMA_V18);
       db.pragma("user_version = 18");
+    })();
+  }
+  if (version < 19) {
+    db.transaction(() => {
+      if (hasTable(db, "thread_preferences")) {
+        if (!hasColumn(db, "thread_preferences", "reasoning_effort")) db.exec("ALTER TABLE thread_preferences ADD COLUMN reasoning_effort TEXT");
+        if (!hasColumn(db, "thread_preferences", "service_tier")) db.exec("ALTER TABLE thread_preferences ADD COLUMN service_tier TEXT");
+      }
+      db.pragma("user_version = 19");
     })();
   }
 }

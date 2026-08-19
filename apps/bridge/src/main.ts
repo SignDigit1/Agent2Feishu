@@ -359,7 +359,16 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       handlers: {
         message: handleInboundMessage,
         cardAction: async (action) => {
-          const value = action.action as { action?: unknown; turnId?: unknown; threadId?: unknown; requestRef?: unknown; projectRef?: unknown; model?: unknown };
+          const value = action.action as {
+            action?: unknown;
+            turnId?: unknown;
+            threadId?: unknown;
+            requestRef?: unknown;
+            projectRef?: unknown;
+            model?: unknown;
+            effort?: unknown;
+            serviceTier?: unknown;
+          };
           if (value?.action === "manual-task-create") {
             if (typeof value.requestRef !== "string" || typeof value.projectRef !== "string") return;
             await manualGroupBootstrap.onCardAction({ chatId: action.chatId, requestRef: value.requestRef, projectRef: value.projectRef });
@@ -372,6 +381,16 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
           if (value?.action === "task-model-select") {
             if (typeof value.model !== "string") return;
             await taskSettings.selectModel({ chatId: action.chatId, eventId: action.eventId, model: value.model });
+            return;
+          }
+          if (value?.action === "task-effort-select") {
+            if (typeof value.effort !== "string") return;
+            await taskSettings.selectEffort({ chatId: action.chatId, eventId: action.eventId, effort: value.effort });
+            return;
+          }
+          if (value?.action === "task-service-tier-select") {
+            if (typeof value.serviceTier !== "string") return;
+            await taskSettings.selectServiceTier({ chatId: action.chatId, eventId: action.eventId, serviceTier: value.serviceTier });
             return;
           }
           // Stop and approval cards have disjoint verbs. Never reinterpret an

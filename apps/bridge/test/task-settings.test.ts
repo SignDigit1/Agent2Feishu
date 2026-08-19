@@ -14,9 +14,20 @@ async function harness() {
   const store = SyncStore.open(path.join(root, "sync.sqlite"));
   store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "p-1", cwd: "/repo" });
   const listModels = vi.fn(async () => ({ data: [
-    { model: "gpt-smart", displayName: "Smart", isDefault: true, hidden: false },
-    { model: "gpt-fast", displayName: "Fast", isDefault: false, hidden: false },
-    { model: "gpt-hidden", displayName: "Hidden", isDefault: false, hidden: true },
+    {
+      model: "gpt-smart", displayName: "Smart", isDefault: true, hidden: false,
+      supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "均衡" }], defaultReasoningEffort: "medium",
+      serviceTiers: [{ id: "standard", name: "标准", description: "标准速度" }], defaultServiceTier: "standard",
+    },
+    {
+      model: "gpt-fast", displayName: "Fast", isDefault: false, hidden: false,
+      supportedReasoningEfforts: [{ reasoningEffort: "low", description: "快速" }, { reasoningEffort: "high", description: "深入" }], defaultReasoningEffort: "low",
+      serviceTiers: [{ id: "standard", name: "标准", description: "标准速度" }, { id: "fast", name: "快速", description: "更快返回" }], defaultServiceTier: "standard",
+    },
+    {
+      model: "gpt-hidden", displayName: "Hidden", isDefault: false, hidden: true,
+      supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
+    },
   ], nextCursor: null }));
   const sendCard = vi.fn(async () => undefined);
   return { store, listModels, sendCard, manager: new TaskSettingsManager({ store, codex: { listModels }, sendCard }) };
@@ -30,6 +41,8 @@ describe("TaskSettingsManager", () => {
     const serialized = JSON.stringify(sendCard.mock.calls[0]?.[0].card);
     expect(serialized).toContain("Smart");
     expect(serialized).toContain("Fast");
+    expect(serialized).toContain("推理强度");
+    expect(serialized).toContain("推理速度");
     expect(serialized).not.toContain("Hidden");
     store.close();
   });
@@ -42,6 +55,9 @@ describe("TaskSettingsManager", () => {
     await manager.selectModel({ chatId: "oc-1", eventId: "evt-select-2", model: "gpt-fast" });
     expect(store.findThreadModelPreference("thr-1")?.model).toBe("gpt-fast");
     expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).toContain("当前模型：Fast");
+    await manager.selectEffort({ chatId: "oc-1", eventId: "evt-effort", effort: "high" });
+    await manager.selectServiceTier({ chatId: "oc-1", eventId: "evt-speed", serviceTier: "fast" });
+    expect(store.findThreadModelPreference("thr-1")).toMatchObject({ model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast" });
     store.close();
   });
 });

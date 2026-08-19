@@ -146,7 +146,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const db = new Database(path, { readonly: true });
-    expect(schemaVersion(db)).toBe(18);
+    expect(schemaVersion(db)).toBe(19);
     expect(tableColumns(db, "approval_rule_commits")).toEqual(expect.arrayContaining([
       "request_ref",
       "approval_generation_ref",
@@ -218,7 +218,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(18);
+    expect(raw.pragma("user_version", { simple: true })).toBe(19);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -1174,12 +1174,12 @@ describe("SyncStore", () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-model", chatId: "oc-model", projectKey: "p-model", cwd: "/repo" });
     expect(store.findThreadModelPreference("thr-model")).toBeNull();
-    expect(store.saveThreadModelPreference({ threadId: "thr-model", model: "gpt-fast", updatedAt: 10 })).toEqual({
-      threadId: "thr-model", model: "gpt-fast", updatedAt: 10,
+    expect(store.saveThreadModelPreference({ threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", updatedAt: 10 })).toEqual({
+      threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", updatedAt: 10,
     });
-    expect(store.findThreadModelPreference("thr-model")).toEqual({ threadId: "thr-model", model: "gpt-fast", updatedAt: 10 });
+    expect(store.findThreadModelPreference("thr-model")).toEqual({ threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", updatedAt: 10 });
     expect(store.saveThreadModelPreference({ threadId: "thr-model", model: "gpt-smart", updatedAt: 20 })).toEqual({
-      threadId: "thr-model", model: "gpt-smart", updatedAt: 20,
+      threadId: "thr-model", model: "gpt-smart", reasoningEffort: null, serviceTier: null, updatedAt: 20,
     });
   });
 

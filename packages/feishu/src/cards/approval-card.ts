@@ -147,14 +147,49 @@ export interface TaskSettingsModelOption {
   model: string;
   displayName: string;
   isDefault: boolean;
+  supportedReasoningEfforts: Array<{ reasoningEffort: string; description: string }>;
+  defaultReasoningEffort: string;
+  serviceTiers: Array<{ id: string; name: string; description: string }>;
+  defaultServiceTier: string | null;
+}
+
+const effortLabels: Record<string, string> = {
+  none: "无",
+  minimal: "最低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+};
+
+function effortLabel(effort: string): string {
+  return effortLabels[effort] ?? effort;
 }
 
 export function renderTaskSettingsCard(input: {
   currentModel: string | null;
+  currentEffort: string | null;
+  currentServiceTier: string | null;
   models: TaskSettingsModelOption[];
 }): ApprovalCard {
-  const current = input.models.find((model) => model.model === input.currentModel);
+  const current = input.models.find((model) => model.model === input.currentModel) ?? input.models.find((model) => model.isDefault) ?? input.models[0];
   const currentLabel = current?.displayName ?? "跟随 Codex 默认设置";
+  const effectiveEffort = input.currentEffort ?? current?.defaultReasoningEffort ?? null;
+  const effectiveServiceTier = input.currentServiceTier ?? current?.defaultServiceTier ?? null;
+  const effortButtons = current?.supportedReasoningEfforts.map((option) => ({
+    tag: "button",
+    width: "fill",
+    type: option.reasoningEffort === effectiveEffort ? "primary" : "default",
+    text: { tag: "plain_text", content: `${effortLabel(option.reasoningEffort)}${option.reasoningEffort === current.defaultReasoningEffort ? "（默认）" : ""}` },
+    behaviors: [{ type: "callback", value: { action: "task-effort-select", effort: option.reasoningEffort } }],
+  })) ?? [];
+  const serviceTierButtons = current?.serviceTiers.map((tier) => ({
+    tag: "button",
+    width: "fill",
+    type: tier.id === effectiveServiceTier ? "primary" : "default",
+    text: { tag: "plain_text", content: `${tier.name}${tier.id === current.defaultServiceTier ? "（默认）" : ""}` },
+    behaviors: [{ type: "callback", value: { action: "task-service-tier-select", serviceTier: tier.id } }],
+  })) ?? [];
   return {
     schema: "2.0",
     config: { update_multi: true },
@@ -168,6 +203,12 @@ export function renderTaskSettingsCard(input: {
         text: { tag: "plain_text", content: `${model.displayName}${model.isDefault ? "（默认）" : ""}` },
         behaviors: [{ type: "callback", value: { action: "task-model-select", model: model.model } }],
       })),
+      { tag: "hr" },
+      { tag: "markdown", content: `**推理强度**\n${effectiveEffort === null ? "当前模型没有可切换的推理强度。" : `当前：${effortLabel(effectiveEffort)}`}` },
+      ...effortButtons,
+      { tag: "hr" },
+      { tag: "markdown", content: `**推理速度**\n${effectiveServiceTier === null ? "当前模型没有可切换的速度档位。" : `当前：${current?.serviceTiers.find((tier) => tier.id === effectiveServiceTier)?.name ?? effectiveServiceTier}`}` },
+      ...serviceTierButtons,
     ] },
   };
 }

@@ -17,6 +17,8 @@ export interface DesktopIpcDeliveryRequest {
   approvalPolicy: "untrusted" | "on-request";
   sandboxPolicy: SandboxPolicy;
   model?: string;
+  effort?: string;
+  serviceTier?: string;
 }
 
 export type DesktopIpcDeliveryResult =
@@ -123,6 +125,8 @@ export class CodexDesktopIpcDelivery {
           approvalPolicy: input.approvalPolicy,
           sandboxPolicy: input.sandboxPolicy,
           ...(input.model === undefined ? {} : { model: input.model }),
+          ...(input.effort === undefined ? {} : { effort: input.effort }),
+          ...(input.serviceTier === undefined ? {} : { serviceTier: input.serviceTier }),
         },
         mcpAppModelContextAttachments: [],
       }, { targetClientId });

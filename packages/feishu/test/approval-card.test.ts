@@ -71,15 +71,33 @@ describe("approval cards", () => {
   it("renders the current model and dynamic model choices", () => {
     const card = renderTaskSettingsCard({
       currentModel: "gpt-fast",
+      currentEffort: "high",
+      currentServiceTier: "fast",
       models: [
-        { model: "gpt-smart", displayName: "Smart", isDefault: true },
-        { model: "gpt-fast", displayName: "Fast", isDefault: false },
+        { model: "gpt-smart", displayName: "Smart", isDefault: true, supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null },
+        {
+          model: "gpt-fast", displayName: "Fast", isDefault: false,
+          supportedReasoningEfforts: [
+            { reasoningEffort: "medium", description: "均衡" },
+            { reasoningEffort: "high", description: "深入" },
+          ],
+          defaultReasoningEffort: "medium",
+          serviceTiers: [
+            { id: "standard", name: "标准", description: "标准速度" },
+            { id: "fast", name: "快速", description: "更快返回" },
+          ],
+          defaultServiceTier: "standard",
+        },
       ],
     });
     const serialized = JSON.stringify(card);
     expect(serialized).toContain("任务设置");
     expect(serialized).toContain("当前模型：Fast");
     expect(serialized).toContain("task-model-select");
+    expect(serialized).toContain("推理强度");
+    expect(serialized).toContain("task-effort-select");
+    expect(serialized).toContain("推理速度");
+    expect(serialized).toContain("task-service-tier-select");
     expect(serialized).toContain("gpt-smart");
   });
 });

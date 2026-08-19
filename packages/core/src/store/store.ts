@@ -217,12 +217,16 @@ export interface ProjectPolicy {
 export interface ThreadModelPreferenceInput {
   threadId: string;
   model: string;
+  reasoningEffort?: string | null;
+  serviceTier?: string | null;
   updatedAt?: number;
 }
 
 export interface ThreadModelPreference {
   threadId: string;
   model: string;
+  reasoningEffort: string | null;
+  serviceTier: string | null;
   updatedAt: number;
 }
 
@@ -2180,20 +2184,34 @@ export class SyncStore {
 
   saveThreadModelPreference(input: ThreadModelPreferenceInput): ThreadModelPreference {
     if (input.threadId.trim() === "" || input.model.trim() === "") throw new Error("Thread model preference requires a thread and model");
+    if (input.reasoningEffort !== undefined && input.reasoningEffort !== null && input.reasoningEffort.trim() === "") throw new Error("Reasoning effort must be non-empty");
+    if (input.serviceTier !== undefined && input.serviceTier !== null && input.serviceTier.trim() === "") throw new Error("Service tier must be non-empty");
     const updatedAt = input.updatedAt ?? Date.now();
-    this.#db.prepare<[string, string, number]>(`
-      INSERT INTO thread_preferences (thread_id, model, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(thread_id) DO UPDATE SET model = excluded.model, updated_at = excluded.updated_at
-    `).run(input.threadId, input.model, updatedAt);
-    return { threadId: input.threadId, model: input.model, updatedAt };
+    const reasoningEffort = input.reasoningEffort ?? null;
+    const serviceTier = input.serviceTier ?? null;
+    this.#db.prepare<[string, string, string | null, string | null, number]>(`
+      INSERT INTO thread_preferences (thread_id, model, reasoning_effort, service_tier, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(thread_id) DO UPDATE SET
+        model = excluded.model,
+        reasoning_effort = excluded.reasoning_effort,
+        service_tier = excluded.service_tier,
+        updated_at = excluded.updated_at
+    `).run(input.threadId, input.model, reasoningEffort, serviceTier, updatedAt);
+    return { threadId: input.threadId, model: input.model, reasoningEffort, serviceTier, updatedAt };
   }
 
   findThreadModelPreference(threadId: string): ThreadModelPreference | null {
-    const row = this.#db.prepare<[string], { thread_id: string; model: string; updated_at: number }>(`
-      SELECT thread_id, model, updated_at FROM thread_preferences WHERE thread_id = ?
+    const row = this.#db.prepare<[string], { thread_id: string; model: string; reasoning_effort: string | null; service_tier: string | null; updated_at: number }>(`
+      SELECT thread_id, model, reasoning_effort, service_tier, updated_at FROM thread_preferences WHERE thread_id = ?
     `).get(threadId);
-    return row === undefined ? null : { threadId: row.thread_id, model: row.model, updatedAt: row.updated_at };
+    return row === undefined ? null : {
+      threadId: row.thread_id,
+      model: row.model,
+      reasoningEffort: row.reasoning_effort,
+      serviceTier: row.service_tier,
+      updatedAt: row.updated_at,
+    };
   }
 
   saveApprovalRule(input: ApprovalRuleInput): ApprovalRule {

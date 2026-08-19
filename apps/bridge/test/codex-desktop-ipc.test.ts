@@ -74,6 +74,8 @@ describe("CodexDesktopIpcDelivery", () => {
       approvalPolicy: "untrusted",
       sandboxPolicy: { type: "readOnly", networkAccess: false },
       model: "gpt-fast",
+      effort: "high",
+      serviceTier: "fast",
     })).resolves.toEqual({ status: "sent", turnId: "turn-new" });
 
     expect(request).toHaveBeenNthCalledWith(3, "thread-follower-start-turn", {
@@ -85,6 +87,8 @@ describe("CodexDesktopIpcDelivery", () => {
         approvalPolicy: "untrusted",
         sandboxPolicy: { type: "readOnly", networkAccess: false },
         model: "gpt-fast",
+        effort: "high",
+        serviceTier: "fast",
       },
       mcpAppModelContextAttachments: [],
     }, { targetClientId: "owner-1" });
