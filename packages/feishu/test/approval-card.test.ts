@@ -63,7 +63,7 @@ describe("approval cards", () => {
       }),
     ]));
     expect(serialized).toContain("VoiceApp");
-    expect(serialized).toContain("不关联");
+    expect(serialized).toContain("不关联项目");
     expect(serialized).toContain("manual-task-create");
     expect(serialized).not.toContain("/Users/alice/private/VoiceApp");
   });

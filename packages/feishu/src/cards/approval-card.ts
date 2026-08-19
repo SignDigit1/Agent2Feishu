@@ -147,7 +147,7 @@ export interface NewTaskProjectOption {
 export function renderNewTaskProjectCard(input: { requestRef: string; projects: NewTaskProjectOption[] }): ApprovalCard {
   const choices = [
     ...input.projects.map((project) => ({ label: project.label, projectRef: project.projectRef })),
-    { label: "不关联", projectRef: "recent" },
+    { label: "不关联项目", projectRef: "recent" },
   ];
   return {
     schema: "2.0",

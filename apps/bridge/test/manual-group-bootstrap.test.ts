@@ -75,7 +75,7 @@ describe("ManualGroupBootstrap", () => {
     expect(sendCard).toHaveBeenCalledTimes(2);
     expect(sendCard.mock.calls[0]?.[0].idempotencyKey).toBe(sendCard.mock.calls[1]?.[0].idempotencyKey);
     const actions = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element) => element.tag === "button" && Array.isArray(element.behaviors) ? element.behaviors as Array<{ value: { requestRef: string; projectRef: string } }> : []);
-    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).toContain("不关联");
+    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).toContain("不关联项目");
     const noProject = actions?.find((action) => action.value.projectRef === "recent")?.value;
 
     await bootstrap.onCardAction({ chatId: message.chatId, requestRef: noProject!.requestRef, projectRef: "recent" });
