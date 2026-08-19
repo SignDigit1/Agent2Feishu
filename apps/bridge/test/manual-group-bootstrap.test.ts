@@ -68,15 +68,14 @@ describe("ManualGroupBootstrap", () => {
     store.close();
   });
 
-  it("creates a task in Recent and retries only the idempotent picker send", async () => {
+  it("creates an unassociated task and retries only the idempotent picker send", async () => {
     const { store, sendCard, startThread, bootstrap, message } = await harness();
     await bootstrap.onMessage(message);
     await bootstrap.onMessage({ ...message, eventId: "evt-later", messageId: "om-later", text: "later" });
     expect(sendCard).toHaveBeenCalledTimes(2);
     expect(sendCard.mock.calls[0]?.[0].idempotencyKey).toBe(sendCard.mock.calls[1]?.[0].idempotencyKey);
     const actions = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element) => element.tag === "button" && Array.isArray(element.behaviors) ? element.behaviors as Array<{ value: { requestRef: string; projectRef: string } }> : []);
-    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).toContain("最近");
-    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).not.toContain("不关联项目");
+    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).toContain("不关联");
     const noProject = actions?.find((action) => action.value.projectRef === "recent")?.value;
 
     await bootstrap.onCardAction({ chatId: message.chatId, requestRef: noProject!.requestRef, projectRef: "recent" });
