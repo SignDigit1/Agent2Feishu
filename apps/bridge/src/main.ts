@@ -15,7 +15,7 @@ import {
   downloadAttachments,
   preflightAttachments,
 } from "@codex-feishu/feishu/media";
-import { Client } from "@larksuiteoapi/node-sdk";
+import { Client, type Logger } from "@larksuiteoapi/node-sdk";
 
 import { createOfficialApprovalCardSender, createOfficialDesktopOutboundSender } from "./feishu-outbound.js";
 import { ApprovalManager } from "./approvals.js";
@@ -44,6 +44,15 @@ import {
   shouldMentionOwner,
   type NotificationMode,
 } from "./notification-policy.js";
+
+const ignoreSdkLog = (): void => undefined;
+const SILENT_SDK_LOGGER: Logger = Object.freeze({
+  error: ignoreSdkLog,
+  warn: ignoreSdkLog,
+  info: ignoreSdkLog,
+  debug: ignoreSdkLog,
+  trace: ignoreSdkLog,
+});
 
 export interface StartBridgeOptions extends DesktopOutboundOrchestratorOptions {
   installationNonce: string;
@@ -240,7 +249,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
             },
           }
         : null;
-    const client = (options.createClient ?? ((credentials) => new Client(credentials)))(options.credentials);
+    const client = (options.createClient ?? ((credentials) => new Client({ ...credentials, logger: SILENT_SDK_LOGGER })))(options.credentials);
     const attachmentRoot = path.join(paths.applicationSupportDirectory, "attachments");
     const fetchAttachment = createOfficialAttachmentResourceFetcher(client);
     await cleanupAbandonedAttachments(attachmentRoot);
