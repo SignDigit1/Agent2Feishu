@@ -131,6 +131,18 @@ export function renderReplyCard(input: RenderReplyCardInput): ReplyCard {
       { tag: "column_set", flex_mode: "none", horizontal_spacing: "8px", columns },
     );
   }
+  if (terminal(input.state)) {
+    elements.push(
+      { tag: "hr" },
+      {
+        tag: "button",
+        width: "fill",
+        type: "default",
+        text: { tag: "plain_text", content: "任务设置" },
+        behaviors: [{ type: "callback", value: { action: "task-settings-open" } }],
+      },
+    );
+  }
 
   return {
     schema: "2.0",

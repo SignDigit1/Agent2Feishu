@@ -8,6 +8,8 @@ import type { ServerNotification } from "./generated/ServerNotification.js";
 import type { ServerRequest } from "./generated/ServerRequest.js";
 import type { CommandExecutionRequestApprovalResponse } from "./generated/v2/CommandExecutionRequestApprovalResponse.js";
 import type { FileChangeRequestApprovalResponse } from "./generated/v2/FileChangeRequestApprovalResponse.js";
+import type { ModelListParams } from "./generated/v2/ModelListParams.js";
+import type { ModelListResponse } from "./generated/v2/ModelListResponse.js";
 import type { PermissionsRequestApprovalResponse } from "./generated/v2/PermissionsRequestApprovalResponse.js";
 import type { ThreadListParams } from "./generated/v2/ThreadListParams.js";
 import type { ThreadListResponse } from "./generated/v2/ThreadListResponse.js";
@@ -139,6 +141,10 @@ export class CodexAppServer {
 
   startTurn(params: TurnStartParams): Promise<TurnStartResponse> {
     return this.client.request("turn/start", params);
+  }
+
+  listModels(params: ModelListParams = {}): Promise<ModelListResponse> {
+    return this.client.request("model/list", params);
   }
 
   interruptTurn(threadId: string, turnId: string): Promise<TurnInterruptResponse> {

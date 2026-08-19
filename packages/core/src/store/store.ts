@@ -214,6 +214,18 @@ export interface ProjectPolicy {
   updatedAt: number;
 }
 
+export interface ThreadModelPreferenceInput {
+  threadId: string;
+  model: string;
+  updatedAt?: number;
+}
+
+export interface ThreadModelPreference {
+  threadId: string;
+  model: string;
+  updatedAt: number;
+}
+
 export interface ApprovalRuleInput {
   /** Opaque SHA-256 project reference; raw project keys/cwds are never stored here. */
   projectRef: string;
@@ -2164,6 +2176,24 @@ export class SyncStore {
     return row === undefined
       ? null
       : { projectKey: row.project_key, accessMode: row.access_mode, updatedAt: row.updated_at };
+  }
+
+  saveThreadModelPreference(input: ThreadModelPreferenceInput): ThreadModelPreference {
+    if (input.threadId.trim() === "" || input.model.trim() === "") throw new Error("Thread model preference requires a thread and model");
+    const updatedAt = input.updatedAt ?? Date.now();
+    this.#db.prepare<[string, string, number]>(`
+      INSERT INTO thread_preferences (thread_id, model, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(thread_id) DO UPDATE SET model = excluded.model, updated_at = excluded.updated_at
+    `).run(input.threadId, input.model, updatedAt);
+    return { threadId: input.threadId, model: input.model, updatedAt };
+  }
+
+  findThreadModelPreference(threadId: string): ThreadModelPreference | null {
+    const row = this.#db.prepare<[string], { thread_id: string; model: string; updated_at: number }>(`
+      SELECT thread_id, model, updated_at FROM thread_preferences WHERE thread_id = ?
+    `).get(threadId);
+    return row === undefined ? null : { threadId: row.thread_id, model: row.model, updatedAt: row.updated_at };
   }
 
   saveApprovalRule(input: ApprovalRuleInput): ApprovalRule {

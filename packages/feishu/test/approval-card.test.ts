@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { decisionButtons, renderApprovalCard, renderNewTaskProjectCard, renderProjectModeConfirmationCard, renderProjectModeCard } from "../src/cards/approval-card.js";
+import { decisionButtons, renderApprovalCard, renderNewTaskProjectCard, renderProjectModeConfirmationCard, renderProjectModeCard, renderTaskSettingsCard } from "../src/cards/approval-card.js";
 
 describe("approval cards", () => {
   it("only renders protocol decisions that this request supports", () => {
@@ -66,5 +66,20 @@ describe("approval cards", () => {
     expect(serialized).toContain("不关联项目");
     expect(serialized).toContain("manual-task-create");
     expect(serialized).not.toContain("/Users/alice/private/VoiceApp");
+  });
+
+  it("renders the current model and dynamic model choices", () => {
+    const card = renderTaskSettingsCard({
+      currentModel: "gpt-fast",
+      models: [
+        { model: "gpt-smart", displayName: "Smart", isDefault: true },
+        { model: "gpt-fast", displayName: "Fast", isDefault: false },
+      ],
+    });
+    const serialized = JSON.stringify(card);
+    expect(serialized).toContain("任务设置");
+    expect(serialized).toContain("当前模型：Fast");
+    expect(serialized).toContain("task-model-select");
+    expect(serialized).toContain("gpt-smart");
   });
 });

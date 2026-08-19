@@ -181,17 +181,23 @@ describe("CodexAppServer", () => {
     });
     await expect(turn).resolves.toMatchObject({ turn: { id: "turn-1" } });
 
+    const models = server.listModels({ includeHidden: false });
+    request = fake.sentMessages().at(-1);
+    expect(request).toEqual({ id: 7, method: "model/list", params: { includeHidden: false } });
+    fake.emitLine({ id: request?.id, result: { data: [], nextCursor: null } });
+    await expect(models).resolves.toEqual({ data: [], nextCursor: null });
+
     const interrupt = server.interruptTurn("thr-1", "turn-1");
     request = fake.sentMessages().at(-1);
     expect(request).toEqual({
-      id: 7,
+      id: 8,
       method: "turn/interrupt",
       params: { threadId: "thr-1", turnId: "turn-1" },
     });
     fake.emitLine({ id: request?.id, result: {} });
     await expect(interrupt).resolves.toEqual({});
 
-    expect(fake.sentMessages()).toHaveLength(baseline + 6);
+    expect(fake.sentMessages()).toHaveLength(baseline + 7);
     server.stop();
   });
 

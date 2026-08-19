@@ -73,6 +73,7 @@ describe("CodexDesktopIpcDelivery", () => {
       clientUserMessageId: "feishu:om-2",
       approvalPolicy: "untrusted",
       sandboxPolicy: { type: "readOnly", networkAccess: false },
+      model: "gpt-fast",
     })).resolves.toEqual({ status: "sent", turnId: "turn-new" });
 
     expect(request).toHaveBeenNthCalledWith(3, "thread-follower-start-turn", {
@@ -83,6 +84,7 @@ describe("CodexDesktopIpcDelivery", () => {
         cwd: "/repo",
         approvalPolicy: "untrusted",
         sandboxPolicy: { type: "readOnly", networkAccess: false },
+        model: "gpt-fast",
       },
       mcpAppModelContextAttachments: [],
     }, { targetClientId: "owner-1" });

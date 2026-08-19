@@ -143,6 +143,35 @@ export interface NewTaskProjectOption {
   label: string;
 }
 
+export interface TaskSettingsModelOption {
+  model: string;
+  displayName: string;
+  isDefault: boolean;
+}
+
+export function renderTaskSettingsCard(input: {
+  currentModel: string | null;
+  models: TaskSettingsModelOption[];
+}): ApprovalCard {
+  const current = input.models.find((model) => model.model === input.currentModel);
+  const currentLabel = current?.displayName ?? "跟随 Codex 默认设置";
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: { template: "blue", title: { tag: "plain_text", content: "任务设置" } },
+    body: { elements: [
+      { tag: "markdown", content: `**模型**\n当前模型：${currentLabel}\n选择后从下一条飞书输入开始生效。` },
+      ...input.models.map((model) => ({
+        tag: "button",
+        width: "fill",
+        type: model.model === input.currentModel ? "primary" : "default",
+        text: { tag: "plain_text", content: `${model.displayName}${model.isDefault ? "（默认）" : ""}` },
+        behaviors: [{ type: "callback", value: { action: "task-model-select", model: model.model } }],
+      })),
+    ] },
+  };
+}
+
 /** Project paths stay local; Feishu receives only display labels and opaque references. */
 export function renderNewTaskProjectCard(input: { requestRef: string; projects: NewTaskProjectOption[] }): ApprovalCard {
   const choices = [

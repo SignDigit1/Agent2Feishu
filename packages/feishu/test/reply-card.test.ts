@@ -120,6 +120,15 @@ describe("renderReplyCard", () => {
     expect(card.config.streaming_mode).toBe(false);
     expect(Array.from(card.config.summary.content)).toHaveLength(120);
     expect(card.config.summary.content).toBe(`结果${"😀".repeat(118)}`);
+    expect(JSON.stringify(card)).toContain("任务设置");
+    expect(JSON.stringify(card)).toContain("task-settings-open");
+  });
+
+  it("shows task settings only after the reply becomes terminal", () => {
+    const processing = renderReplyCard({ state: "processing", body: "处理中", footer: {} });
+    const completed = renderReplyCard({ state: "completed", body: "完成", footer: {} });
+    expect(JSON.stringify(processing)).not.toContain("task-settings-open");
+    expect(JSON.stringify(completed)).toContain("task-settings-open");
   });
 
   it("ends a summary at adjacent CJK sentence punctuation without requiring whitespace", () => {

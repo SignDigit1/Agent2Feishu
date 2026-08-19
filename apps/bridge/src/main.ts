@@ -39,6 +39,7 @@ import {
 } from "./feishu-history-poller.js";
 import { CodexDesktopIpcDelivery, type DesktopIpcDeliveryRequest, type DesktopIpcDeliveryResult } from "./codex-desktop-ipc.js";
 import { ManualGroupBootstrap } from "./manual-group-bootstrap.js";
+import { TaskSettingsManager } from "./task-settings.js";
 import {
   readNotificationMode,
   shouldMentionOwner,
@@ -301,6 +302,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       inbound: inboundRunner,
       sendCard: sendApprovalCard,
     });
+    const taskSettings = new TaskSettingsManager({ store, codex: appServer, sendCard: sendApprovalCard });
     approvalManager = new ApprovalManager({
       store,
       ownerOpenId: options.ownerOpenId,
@@ -357,10 +359,19 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       handlers: {
         message: handleInboundMessage,
         cardAction: async (action) => {
-          const value = action.action as { action?: unknown; turnId?: unknown; threadId?: unknown; requestRef?: unknown; projectRef?: unknown };
+          const value = action.action as { action?: unknown; turnId?: unknown; threadId?: unknown; requestRef?: unknown; projectRef?: unknown; model?: unknown };
           if (value?.action === "manual-task-create") {
             if (typeof value.requestRef !== "string" || typeof value.projectRef !== "string") return;
             await manualGroupBootstrap.onCardAction({ chatId: action.chatId, requestRef: value.requestRef, projectRef: value.projectRef });
+            return;
+          }
+          if (value?.action === "task-settings-open") {
+            await taskSettings.open({ chatId: action.chatId, eventId: action.eventId });
+            return;
+          }
+          if (value?.action === "task-model-select") {
+            if (typeof value.model !== "string") return;
+            await taskSettings.selectModel({ chatId: action.chatId, eventId: action.eventId, model: value.model });
             return;
           }
           // Stop and approval cards have disjoint verbs. Never reinterpret an
