@@ -8,6 +8,7 @@ import { sendHookWithin } from "../../hook-client/src/main.js";
 
 import { InboundRunner } from "../src/inbound-runner.js";
 import { approvalGenerationRef } from "../src/approvals.js";
+import { isDesktopMirrorText, markDesktopMirrorText } from "../src/feishu-outbound.js";
 import { startBridge, startProductionBridge } from "../src/main.js";
 
 const directories: string[] = [];
@@ -131,6 +132,7 @@ describe("startProductionBridge", () => {
 
     await messageHandler?.({ eventId: "evt-mirror", messageId: "om-desktop-mirror", chatId: "oc-ui", senderOpenId: "ou-owner", text: "电脑原始输入", mentionedBot: false, createdAt: 1, attachments: [] });
     await historyDeliver?.({ eventId: "poll:om-desktop-mirror", messageId: "om-desktop-mirror", chatId: "oc-ui", senderOpenId: "ou-owner", text: "电脑原始输入", mentionedBot: false, createdAt: 1, attachments: [] });
+    await messageHandler?.({ eventId: "evt-marked-mirror", messageId: "om-event-before-response", chatId: "oc-ui", senderOpenId: "ou-owner", text: markDesktopMirrorText("电脑原始输入"), mentionedBot: false, createdAt: 1, attachments: [] });
     expect(uiDelivery.send).not.toHaveBeenCalled();
 
     await messageHandler?.({ eventId: "evt-ui", messageId: "om-ui", chatId: "oc-ui", senderOpenId: "ou-owner", text: "继续处理", mentionedBot: true, createdAt: 2, attachments: [] });
@@ -273,9 +275,10 @@ describe("startProductionBridge", () => {
     expect(muteChat).toHaveBeenCalledWith("oc-existing");
     expect(sendTextMessage).toHaveBeenCalledWith(
       "oc-existing",
-      "继续",
+      expect.any(String),
       expect.stringMatching(/^[a-f0-9]{50}$/u),
     );
+    expect(isDesktopMirrorText(sendTextMessage.mock.calls[0]![1])).toBe(true);
     expect(messageCreate).not.toHaveBeenCalled();
     await bridge.close();
   });

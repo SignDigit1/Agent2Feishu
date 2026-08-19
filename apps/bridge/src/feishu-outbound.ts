@@ -11,6 +11,19 @@ import type { Client } from "@larksuiteoapi/node-sdk";
 
 import type { DesktopOutboundSender } from "./orchestrator.js";
 
+// Feishu does not expose a caller-defined UUID on receive events. This
+// invisible marker identifies owner-authored desktop mirrors even when the
+// receive event arrives before the send API returns its message ID.
+const DESKTOP_MIRROR_MARKER = "\u2063\u200b\u2063\u200c\u2063\u200d\u2063";
+
+export function markDesktopMirrorText(text: string): string {
+  return text.includes(DESKTOP_MIRROR_MARKER) ? text : `${text}${DESKTOP_MIRROR_MARKER}`;
+}
+
+export function isDesktopMirrorText(text: string): boolean {
+  return text.includes(DESKTOP_MIRROR_MARKER);
+}
+
 export interface DesktopNotificationPolicy {
   ownerOpenId: string;
   shouldMentionOwner(): Promise<boolean>;
