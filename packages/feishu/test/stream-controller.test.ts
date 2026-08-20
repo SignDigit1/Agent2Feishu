@@ -533,6 +533,22 @@ describe("ReplyStream", () => {
     expect(transport.sequences()).toEqual([1, 2, 3]);
   });
 
+  it("terminates with diagnostic details while redacting only secrets", async () => {
+    const transport = new FakeTransport();
+    const stream = new ReplyStream({ transport, sourceMessageId: "om-source" });
+    await stream.start();
+    await stream.terminate("failed", "[ERROR] /Users/alice/project/test.log\napi_key=secret-value");
+
+    const terminal = transport.requests
+      .filter((request) => request.operation === "card.update")
+      .map((request) => JSON.parse(request.envelope.data.card.data) as Record<string, any>)
+      .at(-1);
+    const serialized = JSON.stringify(terminal);
+    expect(serialized).toContain("[ERROR] /Users/alice/project/test.log");
+    expect(serialized).toContain("api_key=[REDACTED]");
+    expect(terminal?.header.template).toBe("red");
+  });
+
   it("allows exactly one terminal transition while start is pending", async () => {
     // Break caught: concurrent finish/fail both pass the pre-await guard, overwrite state, and emit two settings updates.
     const transport = new FakeTransport();

@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { redactForFeishu } from "../src/redaction.js";
+import { redactForFeishu, redactSecretsForFeishu } from "../src/redaction.js";
 
 describe("redactForFeishu", () => {
+  it("can redact only secrets while preserving diagnostic paths and logs", () => {
+    expect(redactSecretsForFeishu("[ERROR] /Users/alice/work/a.ts\napi_key=sk-live\nAuthorization: Bearer abc123")).toBe(
+      "[ERROR] /Users/alice/work/a.ts\napi_key=[REDACTED]\nAuthorization: [REDACTED]",
+    );
+  });
   it("removes an absolute local path and a token value from outbound text", () => {
     // Break caught: leaking a local absolute path or token value to Feishu.
     expect(redactForFeishu("see /Users/alice/work/a.ts and token=secret")).toBe("see a.ts and token=[REDACTED]");

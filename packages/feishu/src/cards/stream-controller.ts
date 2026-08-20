@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 
 import type { ReplyState } from "@codex-feishu/core/contracts";
-import { redactForFeishu } from "@codex-feishu/core/redaction";
+import { redactForFeishu, redactSecretsForFeishu } from "@codex-feishu/core/redaction";
 import { splitMarkdownByBudget } from "@codex-feishu/core/split-markdown";
 import type { Client } from "@larksuiteoapi/node-sdk";
 
@@ -442,6 +442,7 @@ export class ReplyStream {
   #terminalPromise: Promise<void> | undefined;
   #lastMutationAt: number | undefined;
   #terminalMentionOpenId: string | undefined;
+  #redactionMode: "default" | "secrets-only" = "default";
 
   constructor(options: ReplyStreamOptions) {
     this.#transport = options.transport;
@@ -466,7 +467,7 @@ export class ReplyStream {
   start(): Promise<void> {
     this.#startPromise ??= this.#enqueue(async () => {
       if (this.#cards.length > 0) return;
-      const card = renderReplyCard({ state: this.#state, body: "", footer: this.#footer, streamingMode: true });
+      const card = renderReplyCard({ state: this.#state, body: "", footer: this.#footer, streamingMode: true, redactionMode: this.#redactionMode });
       try {
         await this.#createAndReply(card);
       } catch (error) {
@@ -509,6 +510,12 @@ export class ReplyStream {
     await this.#finish("completed");
   }
 
+  async terminate(state: "failed" | "interrupted", body: string): Promise<void> {
+    this.#redactionMode = "secrets-only";
+    await this.append(body);
+    await this.#finish(state);
+  }
+
   async fail(): Promise<void> {
     await this.#finish("failed");
   }
@@ -534,7 +541,7 @@ export class ReplyStream {
       }
       try {
         await this.#replaceCards();
-        const safeBody = sanitizeReplyMarkdown(redactForFeishu(this.#rawBody));
+        const safeBody = this.#safeBody(this.#rawBody);
         for (let index = 0; index < this.#cards.length; index += 1) {
           const fallbackSummary =
             state === "completed" ? "Codex 回复" : state === "failed" ? "执行失败" : "执行已中断";
@@ -569,6 +576,13 @@ export class ReplyStream {
     return sequence;
   }
 
+  #safeBody(value: string): string {
+    const redacted = this.#redactionMode === "secrets-only"
+      ? redactSecretsForFeishu(value)
+      : redactForFeishu(value);
+    return sanitizeReplyMarkdown(redacted);
+  }
+
   async #send(request: ReplyTransportRequest): Promise<ReplyTransportResponse> {
     const bytes = envelopeBytes(request.envelope);
     if (bytes > REPLY_TRANSPORT_BUDGET_BYTES) throw new ReplyTransportBudgetError(bytes);
@@ -590,6 +604,7 @@ export class ReplyStream {
       if (total < this.#cards.length) return false;
       const cardId = this.#cards[index]?.cardId ?? "card-id-conservative-placeholder".padEnd(256, "x");
       const card = renderReplyCard({
+        redactionMode: this.#redactionMode,
         state: this.#state,
         body: chunk,
         footer: this.#footer,
@@ -610,7 +625,7 @@ export class ReplyStream {
 
   async #flushBody(): Promise<void> {
     if (!this.#dirty || this.#fallback) return;
-    const chunks = this.#cardChunks(sanitizeReplyMarkdown(redactForFeishu(this.#rawBody)));
+    const chunks = this.#cardChunks(this.#safeBody(this.#rawBody));
     const countChanged = chunks.length !== this.#chunks.length;
     this.#chunks = chunks;
     this.#dirty = false;
@@ -618,6 +633,7 @@ export class ReplyStream {
       if (countChanged || chunks.length > this.#cards.length) {
         for (let index = 0; index < Math.min(this.#cards.length, chunks.length); index += 1) {
           const card = renderReplyCard({
+            redactionMode: this.#redactionMode,
             state: this.#state,
             body: chunks[index]!,
             footer: this.#footer,
@@ -633,6 +649,7 @@ export class ReplyStream {
         }
         for (let index = this.#cards.length; index < chunks.length; index += 1) {
           const card = renderReplyCard({
+            redactionMode: this.#redactionMode,
             state: this.#state,
             body: chunks[index]!,
             footer: this.#footer,
@@ -659,10 +676,11 @@ export class ReplyStream {
   }
 
   async #replaceCards(): Promise<void> {
-    const safeBody = sanitizeReplyMarkdown(redactForFeishu(this.#rawBody));
+    const safeBody = this.#safeBody(this.#rawBody);
     this.#chunks = this.#cardChunks(safeBody);
     for (let index = 0; index < this.#cards.length; index += 1) {
       const card = renderReplyCard({
+        redactionMode: this.#redactionMode,
         state: this.#state,
         body: this.#chunks[index] ?? "",
         footer: this.#footer,
@@ -678,6 +696,7 @@ export class ReplyStream {
     }
     for (let index = this.#cards.length; index < this.#chunks.length; index += 1) {
       const card = renderReplyCard({
+        redactionMode: this.#redactionMode,
         state: this.#state,
         body: this.#chunks[index]!,
         footer: this.#footer,
@@ -711,7 +730,7 @@ export class ReplyStream {
   async #sendPostFallback(): Promise<void> {
     if (this.#fallbackPosted) return;
     this.#fallbackPosted = true;
-    const body = sanitizeReplyMarkdown(redactForFeishu(this.#rawBody)) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
+    const body = this.#safeBody(this.#rawBody) || (this.#state === "failed" ? "执行失败，请查看本机 Codex。" : "Codex 回复为空。");
     const safeBody = this.#terminalMentionOpenId === undefined
       ? body
       : `<at id="${this.#terminalMentionOpenId}"></at>\n${body}`;

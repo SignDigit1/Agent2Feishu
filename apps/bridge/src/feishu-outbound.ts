@@ -198,6 +198,7 @@ export function createOfficialDesktopOutboundSender(
       if (typeof stage?.label === "string") await stream.setStatus("processing", { step: stage.label });
       return {
         append: (text) => stream.append(text),
+        terminate: (state, body) => stream.terminate(state, body),
         finish: async () => {
           let mentionOpenId: string | undefined;
           try {

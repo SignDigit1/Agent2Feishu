@@ -1,5 +1,5 @@
 import type { ReplyState } from "@codex-feishu/core/contracts";
-import { redactForFeishu } from "@codex-feishu/core/redaction";
+import { redactForFeishu, redactSecretsForFeishu } from "@codex-feishu/core/redaction";
 
 export const REPLY_BODY_ELEMENT_ID = "reply_body";
 
@@ -18,6 +18,7 @@ export interface RenderReplyCardInput {
   streamingMode?: boolean;
   summary?: string;
   mentionOpenId?: string;
+  redactionMode?: "default" | "secrets-only";
 }
 
 export interface ReplyCard {
@@ -105,7 +106,8 @@ export function replySummary(body: string, fallback: string): string {
 export function renderReplyCard(input: RenderReplyCardInput): ReplyCard {
   const statePresentation = presentation[input.state];
   const title = input.title ?? statePresentation.title;
-  const body = sanitizeReplyMarkdown(redactForFeishu(input.body));
+  const redact = input.redactionMode === "secrets-only" ? redactSecretsForFeishu : redactForFeishu;
+  const body = sanitizeReplyMarkdown(redact(input.body));
   const streamingMode = input.streamingMode ?? !terminal(input.state);
   const mention = terminal(input.state) && input.mentionOpenId !== undefined && /^[A-Za-z0-9_-]+$/u.test(input.mentionOpenId)
     ? `<at id="${input.mentionOpenId}"></at>\n`
@@ -118,7 +120,7 @@ export function renderReplyCard(input: RenderReplyCardInput): ReplyCard {
         tag: "column",
         width: "weighted",
         weight: 1,
-        elements: [{ tag: "markdown", content: `**${label}**\n${redactForFeishu(value)}` }],
+        elements: [{ tag: "markdown", content: `**${label}**\n${redact(value)}` }],
       },
     ];
   });

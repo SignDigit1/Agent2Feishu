@@ -83,6 +83,7 @@ class FakeFeishu implements DesktopOutboundSender {
   readonly requests: Array<{ chatId: string; turnId: string; text: string }> = [];
   readonly replyTargets: Array<{ chatId: string; sourceMessageId: string | null }> = [];
   readonly stages: Array<{ chatId: string; turnId: string; label: string }> = [];
+  readonly terminals: Array<{ state: "failed" | "interrupted"; body: string }> = [];
   #replyCount = 0;
 
   async sendDesktopRequest(input: { chatId: string; turnId: string; text: string }): Promise<{ messageId: string }> {
@@ -96,6 +97,7 @@ class FakeFeishu implements DesktopOutboundSender {
     return {
       append: vi.fn(async () => undefined),
       finish: vi.fn(async () => undefined),
+      terminate: vi.fn(async (state, body) => { this.terminals.push({ state, body }); }),
     };
   }
 
@@ -131,6 +133,61 @@ afterEach(() => {
 });
 
 describe("DesktopOutboundOrchestrator", () => {
+  it("turns a processing card into a detailed secret-redacted failure card", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+    await orchestrator.onNotification(startedNotification("thr-1", "run test"));
+
+    await orchestrator.onNotification({
+      method: "turn/completed",
+      params: {
+        threadId: "thr-1",
+        turn: {
+          id: "turn-1",
+          status: "failed",
+          error: {
+            message: "Command failed in /Users/alice/project",
+            additionalDetails: "api_key=secret-value",
+            codexErrorInfo: "sandboxError",
+          },
+        },
+      },
+    });
+
+    expect(feishu.terminals).toEqual([{
+      state: "failed",
+      body: "Command failed in /Users/alice/project\n\napi_key=[REDACTED]\n\n错误类型：sandboxError",
+    }]);
+  });
+
+  it("turns a processing card into an interrupted card", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+    await orchestrator.onNotification(startedNotification("thr-1", "run test"));
+
+    await orchestrator.onNotification({
+      method: "turn/completed",
+      params: { threadId: "thr-1", turn: { id: "turn-1", status: "interrupted", error: null } },
+    });
+
+    expect(feishu.terminals).toEqual([{ state: "interrupted", body: "任务已中断。" }]);
+  });
   it("reuses the existing processing card immediately after an IPC turn is bound", async () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });

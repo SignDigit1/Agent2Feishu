@@ -92,3 +92,10 @@ export function redactForFeishu(value: string): string {
     .replace(windowsAbsolutePath, (path) => win32.basename(path))
     .replace(secretAssignment, (_match, key: string, separator: string) => `${key}${separator === ":" ? ": " : "="}[REDACTED]`);
 }
+
+export function redactSecretsForFeishu(value: string): string {
+  return value.replace(
+    secretAssignment,
+    (_match, key: string, separator: string) => `${key}${separator === ":" ? ": " : "="}[REDACTED]`,
+  );
+}

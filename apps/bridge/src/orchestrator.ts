@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { HookEnvelope } from "@codex-feishu/core/contracts";
-import { redactForFeishu } from "@codex-feishu/core/redaction";
+import { redactForFeishu, redactSecretsForFeishu } from "@codex-feishu/core/redaction";
 import type { OutboundIntent, SyncStore } from "@codex-feishu/core/store";
 import type { ThreadGroupSummary } from "@codex-feishu/feishu/groups";
 
@@ -57,6 +57,7 @@ export interface DesktopGroupManager {
 export interface DesktopReplyStream {
   append(text: string): Promise<void>;
   finish(): Promise<void>;
+  terminate?(state: "failed" | "interrupted", body: string): Promise<void>;
 }
 
 export interface DesktopOutboundSender {
@@ -217,6 +218,24 @@ function safeOutboundText(value: string): string {
   return isRestrictedTranscript(redacted) ? "详细内容仅保留在本机 Codex 任务中。" : redacted;
 }
 
+function terminalFailureBody(state: "failed" | "interrupted", error: unknown): string {
+  if (state === "interrupted") return "任务已中断。";
+  const details: string[] = [];
+  if (isRecord(error)) {
+    if (typeof error.message === "string" && error.message.trim().length > 0) details.push(error.message.trim());
+    if (typeof error.additionalDetails === "string" && error.additionalDetails.trim().length > 0) {
+      details.push(error.additionalDetails.trim());
+    }
+    if (error.codexErrorInfo !== null && error.codexErrorInfo !== undefined) {
+      const info = typeof error.codexErrorInfo === "string" ? error.codexErrorInfo : JSON.stringify(error.codexErrorInfo);
+      details.push(`错误类型：${info}`);
+    }
+  } else if (typeof error === "string" && error.trim().length > 0) {
+    details.push(error.trim());
+  }
+  return redactSecretsForFeishu(details.length === 0 ? "执行失败。" : details.join("\n\n"));
+}
+
 function threadSummary(thread: DesktopThread, archived: boolean): ThreadGroupSummary {
   const project = thread.gitInfo === null || thread.gitInfo === undefined ? null : basename(thread.cwd) || null;
   const title = thread.name?.trim() || thread.preview.trim() || "Codex 任务";
@@ -269,9 +288,16 @@ export class DesktopOutboundOrchestrator {
   }
 
   async onNotification(notification: unknown): Promise<void> {
-    if (!isRecord(notification) || notification.method !== "turn/started" || !isRecord(notification.params)) return;
+    if (!isRecord(notification) || !isRecord(notification.params)) return;
     const { threadId, turn } = notification.params;
     if (typeof threadId !== "string" || !isRecord(turn) || typeof turn.id !== "string") return;
+    if (notification.method === "turn/completed") {
+      if (turn.status === "failed" || turn.status === "interrupted") {
+        await this.#completeTerminalFailure(threadId, turn.id, turn.status, turn.error);
+      }
+      return;
+    }
+    if (notification.method !== "turn/started") return;
     const prompt = textPromptFromItems(turn.items);
     if (prompt === null) return;
     this.#store.bindUiInputTurn({ threadId, turnId: turn.id, prompt });
@@ -286,6 +312,32 @@ export class DesktopOutboundOrchestrator {
       turnId: turn.id,
       cwd: mapping?.cwd ?? mapping?.projectKey ?? "",
       prompt,
+    });
+  }
+
+  async #completeTerminalFailure(
+    threadId: string,
+    turnId: string,
+    state: "failed" | "interrupted",
+    error: unknown,
+  ): Promise<void> {
+    const mapping = this.#store.findThreadChatMapping(threadId);
+    if (mapping?.state !== "active") return;
+    const processingKey = `desktop-processing:${threadId}:${turnId}`;
+    await (this.#outbound.get(processingKey) ?? Promise.resolve()).catch(() => undefined);
+    const origin = uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turnId}`));
+    const sourceMessageId = origin?.messageId ?? messageIdFrom(this.#store.findOutboundIntent(`desktop-request:${threadId}:${turnId}`));
+    const terminalKey = `desktop-terminal:${threadId}:${turnId}:${state}`;
+    await this.#runOutbound(terminalKey, "desktop-terminal", { chatId: mapping.chatId, state }, async () => {
+      const stream = await this.#sender.createReplyStream({
+        chatId: mapping.chatId,
+        turnId,
+        sourceMessageId,
+        idempotencyKey: `desktop-reply:${threadId}:${turnId}`,
+      });
+      if (stream.terminate === undefined) throw new Error("Desktop reply stream cannot render terminal failures");
+      await stream.terminate(state, terminalFailureBody(state, error));
+      return {};
     });
   }
 

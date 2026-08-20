@@ -155,6 +155,18 @@ describe("renderReplyCard", () => {
     expect(card.header.template).toBe("red");
   });
 
+  it("preserves diagnostic details in secret-only error cards", () => {
+    const card = renderReplyCard({
+      state: "failed",
+      body: "[ERROR] /Users/alice/project/result.txt token=secret-value",
+      footer: {},
+      redactionMode: "secrets-only",
+    });
+    const serialized = JSON.stringify(card);
+
+    expect(serialized).toContain("[ERROR] /Users/alice/project/result.txt token=[REDACTED]");
+  });
+
   it("mentions the owner only in a terminal reply body", () => {
     // Break caught: processing updates notify the owner, or the chosen terminal mention is omitted.
     const processing = renderReplyCard({
