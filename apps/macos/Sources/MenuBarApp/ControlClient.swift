@@ -194,6 +194,8 @@ struct FolderPermissionPreflight: Codable, Equatable, Sendable {
     var deniedNames: [String] {
         folders.filter { $0.status == "denied" || $0.status == "error" }.map(\.name)
     }
+
+    var shouldNotifyOnLaunch: Bool { !allGranted }
 }
 
 enum MenuAction: Sendable {

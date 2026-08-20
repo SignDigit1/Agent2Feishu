@@ -32,6 +32,7 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         statusItem.button?.title = "Codex ↔ 飞书"
         refreshStatus()
         setupWindowController.presentIfNeeded()
+        runFolderPermissionCheck(showSuccess: false)
         timer = Timer(timeInterval: 2, target: self, selector: #selector(refreshStatus), userInfo: nil, repeats: true)
         RunLoop.main.add(timer!, forMode: .common)
     }
@@ -89,15 +90,21 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
     }
     @objc private func authorizeUser() { invoke(.authorizeUser) }
     @objc private func checkFolderPermissions() {
+        runFolderPermissionCheck(showSuccess: true)
+    }
+
+    private func runFolderPermissionCheck(showSuccess: Bool) {
         let client = self.client
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let result = try client.preflightFolderPermissions()
+                guard showSuccess || result.shouldNotifyOnLaunch else { return }
                 let text = result.allGranted
                     ? "桌面、文稿和下载目录均可访问。"
                     : "尚未授权：\(result.deniedNames.joined(separator: "、"))。请在系统设置 → 隐私与安全性 → 文件与文件夹中允许 Codex Feishu Sync Runtime。"
                 await MainActor.run { self?.showMessage(title: "本机目录权限", text: text) }
             } catch {
+                guard showSuccess else { return }
                 await MainActor.run { self?.showMessage(title: "无法检查目录权限", text: "请确认本机桥接已正确安装。") }
             }
         }

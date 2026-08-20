@@ -35,6 +35,10 @@ final class ControlClientTests: XCTestCase {
         let result = try FolderPermissionPreflight.parse(Data(#"{"folders":[{"id":"desktop","name":"桌面","status":"granted"},{"id":"documents","name":"文稿","status":"denied"}],"allGranted":false}"#.utf8))
         XCTAssertFalse(result.allGranted)
         XCTAssertEqual(result.deniedNames, ["文稿"])
+        XCTAssertTrue(result.shouldNotifyOnLaunch)
+
+        let granted = try FolderPermissionPreflight.parse(Data(#"{"folders":[{"id":"desktop","name":"桌面","status":"granted"}],"allGranted":true}"#.utf8))
+        XCTAssertFalse(granted.shouldNotifyOnLaunch)
     }
 
     func testParsesTheThreeUserSelectableNotificationModes() throws {
