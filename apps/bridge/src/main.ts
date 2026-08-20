@@ -47,6 +47,12 @@ import {
   createOfficialFeishuQuotedMessageResolver,
 } from "./feishu-history-poller.js";
 import { CodexDesktopIpcDelivery, type DesktopIpcDeliveryRequest, type DesktopIpcDeliveryResult } from "./codex-desktop-ipc.js";
+import {
+  CodexDesktopApprovalIpc,
+  CodexDesktopApprovalResponder,
+  CodexDesktopApprovalWatcher,
+  type DesktopApprovalIpc,
+} from "./codex-desktop-approvals.js";
 import { ManualGroupBootstrap } from "./manual-group-bootstrap.js";
 import { TaskSettingsManager } from "./task-settings.js";
 import {
@@ -133,6 +139,8 @@ export interface ProductionBridgeOptions {
   createChannel?(input: ConstructorParameters<typeof FeishuChannelAdapter>[0]): Pick<FeishuChannelAdapter, "connect" | "close">;
   createHistoryPoller?(input: ConstructorParameters<typeof FeishuHistoryPoller>[0]): Pick<FeishuHistoryPoller, "start" | "close">;
   uiDelivery?: { send(input: DesktopIpcDeliveryRequest): Promise<DesktopIpcDeliveryResult> };
+  desktopApprovalIpc?: DesktopApprovalIpc;
+  desktopApprovalPollIntervalMs?: number;
   startBridge?(options: StartBridgeOptions): Promise<RunningBridge>;
 }
 
@@ -206,6 +214,8 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   let running: RunningBridge | undefined;
   let acceptingNotifications = true;
   let approvalManager: ApprovalManager | undefined;
+  let desktopApprovalWatcher: CodexDesktopApprovalWatcher | undefined;
+  const desktopApprovalManagers = new Map<string, { manager: ApprovalManager; responder: CodexDesktopApprovalResponder }>();
   let taskSettings: TaskSettingsManager | undefined;
   const notificationHandlers = new Set<Promise<void>>();
   const notificationFailures: unknown[] = [];
@@ -220,11 +230,13 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       // Keep App Server/Store teardown deterministic even if the official
       // WebSocket close reports an error after it has stopped acceptance.
       await collect(() => historyPoller?.close());
+      await collect(() => desktopApprovalWatcher?.close());
       await collect(() => channel?.close());
       acceptingNotifications = false;
       await collect(() => unsubscribe?.());
       await Promise.allSettled([...notificationHandlers]);
       await collect(() => taskSettings?.close());
+      for (const desktop of desktopApprovalManagers.values()) await collect(() => desktop.manager.close());
       await collect(() => approvalManager?.close());
       failures.push(...notificationFailures);
       databaseMaintenance.close();
@@ -334,6 +346,46 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       approvalConnectionId,
       recoverApprovalConnectionId: options.recoverApprovalConnectionId,
     });
+    const desktopApprovalIpc = options.desktopApprovalIpc ?? new CodexDesktopApprovalIpc();
+    const desktopApprovalManagerFor = (ownerClientId: string) => {
+      const existing = desktopApprovalManagers.get(ownerClientId);
+      if (existing !== undefined) return existing;
+      const responder = new CodexDesktopApprovalResponder({ ownerClientId, ipc: desktopApprovalIpc });
+      const created = {
+        responder,
+        manager: new ApprovalManager({
+          store,
+          ownerOpenId: options.ownerOpenId,
+          codex: responder,
+          sendCard: sendApprovalCard,
+          approvalConnectionId: `desktop-${approvalConnectionId}-${desktopApprovalManagers.size}`,
+        }),
+      };
+      desktopApprovalManagers.set(ownerClientId, created);
+      return created;
+    };
+    desktopApprovalWatcher = new CodexDesktopApprovalWatcher({
+      listMappings: () => store.listActiveThreadChatMappings(),
+      // A separate App Server reports desktop-owned tasks as `notLoaded` even
+      // while the desktop client is waiting on approval. Owner discovery is
+      // the authoritative, content-free filter; only an owning client returns
+      // a snapshot.
+      shouldInspect: async () => true,
+      ipc: desktopApprovalIpc,
+      intervalMs: options.desktopApprovalPollIntervalMs,
+      warn: options.warn,
+      onRequest: async (ownerClientId, request) => {
+        const desktop = desktopApprovalManagerFor(ownerClientId);
+        desktop.responder.register(request);
+        await desktop.manager.onNotification(request);
+      },
+      onResolved: async (ownerClientId, requestId) => {
+        const desktop = desktopApprovalManagers.get(ownerClientId);
+        if (desktop === undefined) return;
+        await desktop.manager.onNotification({ method: "serverRequest/resolved", params: { requestId } });
+        desktop.responder.resolve(requestId);
+      },
+    });
     const handleInboundMessage = async (message: Parameters<InboundRunner["onMessage"]>[0]): Promise<void> => {
       // Desktop prompts mirrored with the owner's user token are echoed back
       // by both Feishu transports. The pre-send marker closes the response
@@ -434,6 +486,12 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
             return;
           }
           if (value?.action === "approval" || value?.action === "project-mode-request" || value?.action === "project-mode-confirm") {
+            if (value.action === "approval") {
+              for (const desktop of desktopApprovalManagers.values()) {
+                const result = await desktop.manager.onCardAction({ operatorOpenId: action.operatorOpenId, chatId: action.chatId, action: action.action });
+                if (result.accepted) return;
+              }
+            }
             await approvalManager!.onCardAction({ operatorOpenId: action.operatorOpenId, chatId: action.chatId, action: action.action });
             return;
           }
@@ -444,6 +502,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
         botLeave: async (event) => { await groups.freezeChatMapping(event.chatId); },
       },
     });
+    if (compatibility.mode === "full") await desktopApprovalWatcher.start();
     const historyApi = createOfficialFeishuHistoryApi(client);
     historyPoller = (options.createHistoryPoller ?? ((input) => new FeishuHistoryPoller(input)))({
       ownerOpenId: options.ownerOpenId,

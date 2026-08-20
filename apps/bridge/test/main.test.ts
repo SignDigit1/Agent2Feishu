@@ -398,6 +398,76 @@ describe("startProductionBridge", () => {
     await bridge.close();
   });
 
+  it("mirrors a desktop-owned approval to Feishu and returns the card decision through desktop IPC", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-desktop-approval-"));
+    directories.push(root);
+    const databasePath = path.join(root, "sync.sqlite");
+    const seed = SyncStore.open(databasePath);
+    seed.bindThreadChat({ threadId: "thr-desktop", chatId: "oc-desktop", projectKey: root, cwd: root });
+    seed.saveProjectPolicy({ projectKey: root, accessMode: "workspace-write" });
+    seed.close();
+    let cardActionHandler: ((action: { operatorOpenId: string; chatId: string; action: unknown }) => Promise<void>) | undefined;
+    const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-desktop-approval" } }));
+    const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-desktop-approval" } }));
+    const desktopApprovalIpc = {
+      snapshot: vi.fn(async () => ({ ownerClientId: "desktop-owner", requests: [{
+        id: 29,
+        method: "item/commandExecution/requestApproval" as const,
+        params: {
+          threadId: "thr-desktop", turnId: "turn-desktop", itemId: "item-desktop", startedAtMs: 1,
+          command: "pnpm test", cwd: root, availableDecisions: ["accept", "decline"],
+        },
+      }] })),
+      respond: vi.fn(async () => undefined),
+    };
+    const appServer = {
+      stop: vi.fn(),
+      onNotification: vi.fn(() => vi.fn()),
+      respondToApproval: vi.fn(),
+      readThread: vi.fn(async () => ({ thread: {
+        id: "thr-desktop", cwd: root, name: null, preview: "", source: "vscode", turns: [],
+        status: { type: "active", activeFlags: ["waitingOnApproval"] },
+      } })),
+      listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
+    };
+    const bridge = await startProductionBridge({
+      installationNonce: "0123456789abcdef0123456789abcdef", ownerOpenId: "ou-owner", botOpenId: "ou-bot",
+      credentials: { appId: "app-id", appSecret: "app-secret" },
+      paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
+      startAppServer: async () => appServer as never,
+      probeCompatibility: async () => ({ mode: "full" }),
+      desktopApprovalIpc,
+      createClient: (() => ({
+        im: { v1: { message: { create: messageCreate } } },
+        cardkit: { v1: { card: { create: cardCreate }, cardElement: {} } },
+      })) as never,
+      createChannel: ((input: { handlers: { cardAction(action: { operatorOpenId: string; chatId: string; action: unknown }): Promise<void> } }) => {
+        cardActionHandler = input.handlers.cardAction;
+        return { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
+      }) as never,
+      createHistoryPoller: (() => ({ start: vi.fn(async () => undefined), close: vi.fn(async () => undefined) })) as never,
+      startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({
+        orchestrator: { onNotification: vi.fn(async () => undefined) },
+        close: async () => { await input.onClose?.(); },
+      })) as never,
+    });
+
+    expect(desktopApprovalIpc.snapshot).toHaveBeenCalledWith("thr-desktop");
+    expect(appServer.readThread).not.toHaveBeenCalled();
+    expect(cardCreate).toHaveBeenCalledOnce();
+    const card = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: unknown }> }> } };
+    const action = card.body.elements.flatMap((element) => element.actions ?? []).find((button) => (button.value as { decision?: string }).decision === "allow-once")?.value;
+    await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-desktop", action });
+
+    expect(desktopApprovalIpc.respond).toHaveBeenCalledWith({
+      ownerClientId: "desktop-owner",
+      method: "thread-follower-command-approval-decision",
+      params: { conversationId: "thr-desktop", requestId: 29, decision: "accept" },
+    });
+    expect(appServer.respondToApproval).not.toHaveBeenCalled();
+    await bridge.close();
+  });
+
   it("creates a fresh approval generation for each App Server start with the same request id", async () => {
     // Break caught: production composition reusing process-local JSON-RPC ids
     // across App Server restarts, suppressing the new card or letting the old

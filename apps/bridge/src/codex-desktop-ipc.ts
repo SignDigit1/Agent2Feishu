@@ -27,14 +27,14 @@ export type DesktopIpcDeliveryResult =
   | { status: "retryable" }
   | { status: "ambiguous" };
 
-interface RouterResponse {
+export interface DesktopRouterResponse {
   resultType: "success" | "error";
   result?: unknown;
   error?: string;
   handledByClientId?: string;
 }
 
-type DesktopIpcRequest = (method: string, params: unknown, options?: { targetClientId?: string }) => Promise<RouterResponse>;
+export type DesktopIpcRequest = (method: string, params: unknown, options?: { targetClientId?: string }) => Promise<DesktopRouterResponse>;
 
 interface RecordValue { [key: string]: unknown }
 
@@ -142,7 +142,7 @@ export class CodexDesktopIpcDelivery {
   }
 }
 
-class DesktopIpcTransportError extends Error {
+export class DesktopIpcTransportError extends Error {
   readonly issued: boolean;
 
   constructor(message: string, issued: boolean) {
@@ -152,12 +152,12 @@ class DesktopIpcTransportError extends Error {
   }
 }
 
-async function requestDesktopRouter(
+export async function requestDesktopRouter(
   socketPath: string,
   method: string,
   params: unknown,
   options: { targetClientId?: string } = {},
-): Promise<RouterResponse> {
+): Promise<DesktopRouterResponse> {
   const metadata = await lstat(socketPath).catch(() => null);
   if (metadata === null || !metadata.isSocket() || (typeof process.getuid === "function" && metadata.uid !== process.getuid())) {
     throw new DesktopIpcTransportError("desktop IPC socket unavailable", false);
@@ -167,7 +167,7 @@ async function requestDesktopRouter(
     throw new DesktopIpcTransportError("desktop IPC directory is not private", false);
   }
 
-  return new Promise<RouterResponse>((resolve, reject) => {
+  return new Promise<DesktopRouterResponse>((resolve, reject) => {
     const socket = net.createConnection(socketPath);
     const initializeRequestId = randomUUID();
     const requestId = randomUUID();
@@ -178,7 +178,7 @@ async function requestDesktopRouter(
     const timer = setTimeout(() => finishReject(new DesktopIpcTransportError("desktop IPC request timed out", issued)), 6_000);
     timer.unref();
 
-    const finishResolve = (response: RouterResponse): void => {
+    const finishResolve = (response: DesktopRouterResponse): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
