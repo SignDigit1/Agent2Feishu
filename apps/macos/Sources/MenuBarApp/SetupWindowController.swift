@@ -246,14 +246,15 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 try client.configureBot(payload)
-                await self?.showUserAuthorizationStep()
+                let folderPermissions = try? client.preflightFolderPermissions()
+                await self?.showUserAuthorizationStep(folderPermissions: folderPermissions)
             } catch {
                 await self?.finishSetup(succeeded: false, message: SetupPresentationState.setupFailureMessage(for: error))
             }
         }
     }
 
-    private func showUserAuthorizationStep() {
+    private func showUserAuthorizationStep(folderPermissions: FolderPermissionPreflight?) {
         presentationState.finishSubmission(succeeded: true)
         awaitingUserAuthorization = true
         currentGuide = nil
@@ -284,7 +285,15 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         redirectRow.spacing = 8
         guideView.addArrangedSubview(redirectRow)
 
-        let purpose = NSTextField(wrappingLabelWithString: "该授权用于设置群免打扰和按所选提醒方式发送通知。回调只监听本机 127.0.0.1。")
+        let folderNotice: String
+        if folderPermissions?.allGranted == true {
+            folderNotice = "本机桌面、文稿和下载目录权限已提前检查。"
+        } else if let denied = folderPermissions?.deniedNames, !denied.isEmpty {
+            folderNotice = "尚未授权：\(denied.joined(separator: "、"))；可从菜单栏“检查本机目录权限…”重新检查。"
+        } else {
+            folderNotice = "可从菜单栏“检查本机目录权限…”提前检查目录访问。"
+        }
+        let purpose = NSTextField(wrappingLabelWithString: "该授权用于设置群免打扰和按所选提醒方式发送通知。回调只监听本机 127.0.0.1。\n\(folderNotice)")
         purpose.textColor = .secondaryLabelColor
         purpose.maximumNumberOfLines = 3
         purpose.translatesAutoresizingMaskIntoConstraints = false

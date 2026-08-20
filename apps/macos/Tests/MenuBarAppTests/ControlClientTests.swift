@@ -28,6 +28,13 @@ final class ControlClientTests: XCTestCase {
         XCTAssertEqual(ControlClient.arguments(for: .notification(.always)), ["notification", "always", "--json"])
         XCTAssertEqual(ControlClient.arguments(for: .notification(.never)), ["notification", "never", "--json"])
         XCTAssertEqual(ControlClient.arguments(for: .authorizeUser), ["authorize-user", "--json"])
+        XCTAssertEqual(ControlClient.arguments(for: .folderPermissions), ["preflight-folders", "--json"])
+    }
+
+    func testParsesFolderPermissionPreflightWithoutDirectoryContents() throws {
+        let result = try FolderPermissionPreflight.parse(Data(#"{"folders":[{"id":"desktop","name":"桌面","status":"granted"},{"id":"documents","name":"文稿","status":"denied"}],"allGranted":false}"#.utf8))
+        XCTAssertFalse(result.allGranted)
+        XCTAssertEqual(result.deniedNames, ["文稿"])
     }
 
     func testParsesTheThreeUserSelectableNotificationModes() throws {

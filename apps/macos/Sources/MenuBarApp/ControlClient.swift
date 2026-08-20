@@ -177,12 +177,32 @@ struct NotificationPreference: Codable, Equatable {
     }
 }
 
+struct FolderPermissionPreflight: Codable, Equatable, Sendable {
+    struct Folder: Codable, Equatable, Sendable {
+        let id: String
+        let name: String
+        let status: String
+    }
+
+    let folders: [Folder]
+    let allGranted: Bool
+
+    static func parse(_ data: Data) throws -> FolderPermissionPreflight {
+        try JSONDecoder().decode(FolderPermissionPreflight.self, from: data)
+    }
+
+    var deniedNames: [String] {
+        folders.filter { $0.status == "denied" || $0.status == "error" }.map(\.name)
+    }
+}
+
 enum MenuAction: Sendable {
     case pause
     case resume
     case redactedLogs
     case notification(NotificationMode)
     case authorizeUser
+    case folderPermissions
 }
 
 enum ControlClientError: Error {
@@ -205,6 +225,7 @@ final class ControlClient: @unchecked Sendable {
         case .redactedLogs: return ["doctor", "--logs", "--redacted"]
         case .notification(let mode): return ["notification", mode.rawValue, "--json"]
         case .authorizeUser: return ["authorize-user", "--json"]
+        case .folderPermissions: return ["preflight-folders", "--json"]
         }
     }
 
@@ -238,6 +259,10 @@ final class ControlClient: @unchecked Sendable {
 
     func notificationPreference() throws -> NotificationPreference {
         try NotificationPreference.parse(run(arguments: ["notification", "--json"]))
+    }
+
+    func preflightFolderPermissions() throws -> FolderPermissionPreflight {
+        try FolderPermissionPreflight.parse(run(arguments: Self.arguments(for: .folderPermissions)))
     }
 
     func projects() throws -> [ProjectSummary] {

@@ -4,7 +4,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import net from "node:net";
 import { realpathSync } from "node:fs";
-import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -30,7 +30,7 @@ import {
 import { normalizeFeishuMobile, parseOwnerLookupResponse, requestOfficialOwnerLookup } from "./owner-lookup.js";
 import { SILENT_SDK_LOGGER } from "./sdk-privacy.js";
 
-export const CONTROL_COMMANDS = ["setup", "replace-bot", "notification", "authorize-user", "status", "pause", "resume", "project", "doctor"] as const;
+export const CONTROL_COMMANDS = ["setup", "replace-bot", "notification", "authorize-user", "preflight-folders", "status", "pause", "resume", "project", "doctor"] as const;
 export type ControlCommand = (typeof CONTROL_COMMANDS)[number];
 
 const ACTIVE_KEYCHAIN_SERVICES = [
@@ -867,6 +867,45 @@ export async function runInstalledProject(argv: string[], options: InstalledCont
   }
 }
 
+export interface MacOSFolderPermissionPreflight {
+  folders: Array<{
+    id: "desktop" | "documents" | "downloads";
+    name: "桌面" | "文稿" | "下载";
+    status: "granted" | "denied" | "unavailable" | "error";
+  }>;
+  allGranted: boolean;
+}
+
+export async function preflightMacOSFolderPermissions(options: {
+  homeDirectory?: string;
+  readDirectory?(directory: string): Promise<unknown>;
+} = {}): Promise<MacOSFolderPermissionPreflight> {
+  const home = options.homeDirectory ?? homedir();
+  const readDirectory = options.readDirectory ?? readdir;
+  const targets = [
+    { id: "desktop" as const, name: "桌面" as const, directory: path.join(home, "Desktop") },
+    { id: "documents" as const, name: "文稿" as const, directory: path.join(home, "Documents") },
+    { id: "downloads" as const, name: "下载" as const, directory: path.join(home, "Downloads") },
+  ];
+  const folders: MacOSFolderPermissionPreflight["folders"] = [];
+  for (const target of targets) {
+    try {
+      await readDirectory(target.directory);
+      folders.push({ id: target.id, name: target.name, status: "granted" });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const status = code === "EPERM" || code === "EACCES"
+        ? "denied"
+        : code === "ENOENT" ? "unavailable" : "error";
+      folders.push({ id: target.id, name: target.name, status });
+    }
+  }
+  return {
+    folders,
+    allGranted: folders.every((folder) => folder.status === "granted" || folder.status === "unavailable"),
+  };
+}
+
 export async function main(argv = process.argv.slice(2), runtime?: ControlRuntime): Promise<void> {
   const command = argv[0];
   if (!CONTROL_COMMANDS.includes(command as ControlCommand)) {
@@ -910,6 +949,10 @@ export async function main(argv = process.argv.slice(2), runtime?: ControlRuntim
   }
   if (command === "authorize-user") {
     process.stdout.write(`${JSON.stringify(await runInstalledUserAuthorization())}\n`);
+    return;
+  }
+  if (command === "preflight-folders") {
+    process.stdout.write(`${JSON.stringify(await preflightMacOSFolderPermissions())}\n`);
     return;
   }
   if (!runtime && command === "status") {
