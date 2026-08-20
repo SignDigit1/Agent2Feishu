@@ -166,6 +166,8 @@ function effortLabel(effort: string): string {
   return effortLabels[effort] ?? effort;
 }
 
+export const STANDARD_SERVICE_TIER_OPTION = "__standard__";
+
 export function renderTaskSettingsCard(input: {
   currentModel: string | null;
   currentEffort: string | null;
@@ -181,6 +183,16 @@ export function renderTaskSettingsCard(input: {
   const effectiveServiceTier = current?.serviceTiers.some((tier) => tier.id === input.currentServiceTier)
     ? input.currentServiceTier
     : current?.defaultServiceTier ?? null;
+  const includesImplicitStandardTier = current !== undefined && current.defaultServiceTier === null && !current.serviceTiers.some((tier) => tier.id === "standard");
+  const serviceTierOptions = current === undefined
+    ? []
+    : [
+        ...(includesImplicitStandardTier ? [{ id: STANDARD_SERVICE_TIER_OPTION, name: "标准", description: "标准速度" }] : []),
+        ...current.serviceTiers,
+      ];
+  const selectedServiceTier = effectiveServiceTier === null && includesImplicitStandardTier
+    ? STANDARD_SERVICE_TIER_OPTION
+    : effectiveServiceTier;
   const formElements: Array<Record<string, unknown>> = [];
   if (current !== undefined && current.supportedReasoningEfforts.length > 0) {
     formElements.push({
@@ -196,15 +208,15 @@ export function renderTaskSettingsCard(input: {
       })),
     });
   }
-  if (current !== undefined && current.serviceTiers.length > 0) {
+  if (current !== undefined && serviceTierOptions.length > 0) {
     formElements.push({
       tag: "select_static",
       name: "serviceTier",
       width: "fill",
       required: true,
       placeholder: { tag: "plain_text", content: "选择推理速度" },
-      ...(effectiveServiceTier === null ? {} : { initial_option: effectiveServiceTier }),
-      options: current.serviceTiers.map((tier) => ({
+      ...(selectedServiceTier === null ? {} : { initial_option: selectedServiceTier }),
+      options: serviceTierOptions.map((tier) => ({
         text: { tag: "plain_text", content: tier.name },
         value: tier.id,
       })),

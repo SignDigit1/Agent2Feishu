@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +13,12 @@ async function harness() {
   roots.push(root);
   const store = SyncStore.open(path.join(root, "sync.sqlite"));
   store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "p-1", cwd: "/repo" });
+  const rolloutPath = path.join(root, "rollout.jsonl");
+  await writeFile(rolloutPath, [
+    JSON.stringify({ type: "session_meta", payload: { id: "thr-1" } }),
+    JSON.stringify({ type: "turn_context", payload: { model: "gpt-smart", effort: "medium", service_tier: "standard" } }),
+    JSON.stringify({ type: "turn_context", payload: { model: "gpt-fast", effort: "high", service_tier: "fast" } }),
+  ].join("\n"));
   const listModels = vi.fn(async () => ({ data: [
     {
       model: "gpt-smart", displayName: "Smart", isDefault: true, hidden: false,
@@ -29,12 +35,7 @@ async function harness() {
       supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
     },
   ], nextCursor: null }));
-  const resumeThread = vi.fn(async () => ({
-    thread: { id: "thr-1" },
-    model: "gpt-fast",
-    reasoningEffort: "high",
-    serviceTier: "fast",
-  }));
+  const readThread = vi.fn(async () => ({ thread: { id: "thr-1", path: rolloutPath } }));
   const sendPersistentCard = vi.fn(async () => ({ messageId: "om-settings" }));
   const messageExists = vi.fn(async () => true);
   const pinCard = vi.fn(async () => undefined);
@@ -42,14 +43,14 @@ async function harness() {
   return {
     store,
     listModels,
-    resumeThread,
+    readThread,
     sendPersistentCard,
     messageExists,
     pinCard,
     updateCard,
     manager: new TaskSettingsManager({
       store,
-      codex: { listModels, resumeThread },
+      codex: { listModels, readThread },
       sendPersistentCard,
       messageExists,
       pinCard,
@@ -60,10 +61,10 @@ async function harness() {
 
 describe("TaskSettingsManager", () => {
   it("opens a dynamic model picker for the mapped task", async () => {
-    const { store, listModels, resumeThread, sendPersistentCard, updateCard, manager } = await harness();
+    const { store, listModels, readThread, sendPersistentCard, updateCard, manager } = await harness();
     await manager.open({ chatId: "oc-1", eventId: "evt-open" });
     expect(listModels).toHaveBeenCalledWith({ cursor: null, limit: 100, includeHidden: false });
-    expect(resumeThread).toHaveBeenCalledWith({ threadId: "thr-1" });
+    expect(readThread).toHaveBeenCalledWith("thr-1", false);
     expect(sendPersistentCard).toHaveBeenCalledOnce();
     const serialized = JSON.stringify(sendPersistentCard.mock.calls[0]?.[0].card);
     expect(serialized).toContain("Smart");
@@ -97,6 +98,20 @@ describe("TaskSettingsManager", () => {
     store.close();
   });
 
+  it("saves the visible standard speed as Codex's null service tier", async () => {
+    const state = await harness();
+    state.listModels.mockResolvedValueOnce({ data: [{
+      model: "gpt-fast", displayName: "Fast", isDefault: true, hidden: false,
+      supportedReasoningEfforts: [{ reasoningEffort: "high", description: "深入" }], defaultReasoningEffort: "high",
+      serviceTiers: [{ id: "priority", name: "Priority", description: "更快返回" }], defaultServiceTier: null,
+    }], nextCursor: null });
+
+    await state.manager.save({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast", effort: "high", serviceTier: "__standard__" });
+
+    expect(state.store.findThreadModelPreference("thr-1")).toMatchObject({ serviceTier: null });
+    state.store.close();
+  });
+
   it("creates and pins one persistent settings card before the first reply", async () => {
     const { store, sendPersistentCard, messageExists, pinCard, manager } = await harness();
 
@@ -114,14 +129,11 @@ describe("TaskSettingsManager", () => {
   });
 
   it("refreshes the existing card from the task's current Codex settings", async () => {
-    const { store, resumeThread, updateCard, manager } = await harness();
+    const { store, readThread, updateCard, manager } = await harness();
     await manager.ensureForReply({ chatId: "oc-1" });
-    resumeThread.mockResolvedValueOnce({
-      thread: { id: "thr-1" },
-      model: "gpt-smart",
-      reasoningEffort: "medium",
-      serviceTier: "standard",
-    });
+    const changedPath = path.join(roots.at(-1)!, "changed-rollout.jsonl");
+    await writeFile(changedPath, JSON.stringify({ type: "turn_context", payload: { model: "gpt-smart", effort: "medium", service_tier: "standard" } }));
+    readThread.mockResolvedValueOnce({ thread: { id: "thr-1", path: changedPath } });
 
     await manager.ensureForReply({ chatId: "oc-1" });
 
@@ -151,7 +163,7 @@ describe("TaskSettingsManager", () => {
     const state = await harness();
     const manager = new TaskSettingsManager({
       store: state.store,
-      codex: { listModels: state.listModels, resumeThread: state.resumeThread },
+      codex: { listModels: state.listModels, readThread: state.readThread },
       sendPersistentCard: state.sendPersistentCard,
       messageExists: vi.fn(async () => { throw new Error("temporary Feishu failure"); }),
       pinCard: state.pinCard,
@@ -172,7 +184,7 @@ describe("TaskSettingsManager", () => {
     const warn = vi.fn();
     const manager = new TaskSettingsManager({
       store: state.store,
-      codex: { listModels: state.listModels, resumeThread: state.resumeThread },
+      codex: { listModels: state.listModels, readThread: state.readThread },
       sendPersistentCard: state.sendPersistentCard,
       messageExists: state.messageExists,
       pinCard: state.pinCard,

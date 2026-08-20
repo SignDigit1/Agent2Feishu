@@ -359,7 +359,7 @@ describe("startProductionBridge", () => {
       respondToApproval: vi.fn(),
       readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", name: null, preview: "", source: "vscode", status: { type: "idle" } } })),
       listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
-      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } }, model: "gpt-default", reasoningEffort: "medium", serviceTier: null })),
+      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
       startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
       interruptTurn: vi.fn(async () => ({})),
     };
@@ -597,7 +597,7 @@ describe("startProductionBridge", () => {
         model: "gpt-default", displayName: "Default", isDefault: true, hidden: false,
         supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
       }], nextCursor: null })),
-      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } }, model: "gpt-default", reasoningEffort: "medium", serviceTier: null })),
+      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
       startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
       interruptTurn: vi.fn(async () => ({})),
     };
@@ -721,7 +721,7 @@ describe("startProductionBridge", () => {
         model: "gpt-default", displayName: "Default", isDefault: true, hidden: false,
         supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
       }], nextCursor: null })),
-      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } }, model: "gpt-default", reasoningEffort: "medium", serviceTier: null })),
+      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
       startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
       interruptTurn: vi.fn(async () => ({})),
     };
@@ -949,7 +949,7 @@ describe("startProductionBridge", () => {
         model: "gpt-default", displayName: "Default", isDefault: true, hidden: false,
         supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
       }], nextCursor: null })),
-      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } }, model: "gpt-default", reasoningEffort: "medium", serviceTier: null })),
+      resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
       startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
       interruptTurn: vi.fn(async () => ({})),
     };

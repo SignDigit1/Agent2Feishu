@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { open } from "node:fs/promises";
 
 import type { SyncStore } from "@codex-feishu/core/store";
 import {
   renderTaskSettingsCard,
+  STANDARD_SERVICE_TIER_OPTION,
   type ApprovalCard,
   type TaskSettingsModelOption,
 } from "@codex-feishu/feishu/cards/approval-card";
@@ -17,12 +19,7 @@ interface TaskSettingsCodex {
     limit: number;
     includeHidden: false;
   }): Promise<{ data: ModelEntry[]; nextCursor: string | null }>;
-  resumeThread(input: { threadId: string }): Promise<{
-    thread: { id: string };
-    model: string;
-    reasoningEffort: string | null;
-    serviceTier: string | null;
-  }>;
+  readThread(threadId: string, includeTurns: false): Promise<{ thread: { id: string; path: string | null } }>;
 }
 
 interface CurrentTaskSettings {
@@ -113,11 +110,14 @@ export class TaskSettingsManager {
     const effort = selected.supportedReasoningEfforts.length === 0
       ? null
       : selected.supportedReasoningEfforts.some((option) => option.reasoningEffort === input.effort) ? input.effort : null;
-    const serviceTier = selected.serviceTiers.length === 0
+    const requestedStandardTier = input.serviceTier === STANDARD_SERVICE_TIER_OPTION && selected.defaultServiceTier === null;
+    const serviceTier = requestedStandardTier
       ? null
-      : selected.serviceTiers.some((tier) => tier.id === input.serviceTier) ? input.serviceTier : null;
+      : selected.serviceTiers.length === 0
+        ? null
+        : selected.serviceTiers.some((tier) => tier.id === input.serviceTier) ? input.serviceTier : null;
     if (selected.supportedReasoningEfforts.length > 0 && effort === null) return;
-    if (selected.serviceTiers.length > 0 && serviceTier === null) return;
+    if (selected.serviceTiers.length > 0 && serviceTier === null && !requestedStandardTier) return;
     this.#store.saveThreadModelPreference({
       threadId: mapping.threadId,
       model: selected.model,
@@ -216,13 +216,9 @@ export class TaskSettingsManager {
 
   async #currentSettings(threadId: string): Promise<CurrentTaskSettings | null> {
     try {
-      const resumed = await this.#codex.resumeThread({ threadId });
-      const current = {
-        model: resumed.model,
-        reasoningEffort: resumed.reasoningEffort,
-        serviceTier: resumed.serviceTier,
-      };
-      return current;
+      const response = await this.#codex.readThread(threadId, false);
+      if (typeof response.thread.path !== "string" || response.thread.path === "") return null;
+      return await readLatestTurnSettings(response.thread.path);
     } catch (error) {
       this.#warn(`Unable to read the current Codex task settings: ${errorMessage(error)}`);
       return null;
@@ -249,4 +245,61 @@ function persistentCardResult(value: unknown): { messageId: string; pinned: bool
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "unknown error";
+}
+
+const MAX_ROLLOUT_TAIL_BYTES = 8 * 1024 * 1024;
+
+async function readLatestTurnSettings(filePath: string): Promise<CurrentTaskSettings | null> {
+  const file = await open(filePath, "r");
+  try {
+    const { size } = await file.stat();
+    const length = Math.min(size, MAX_ROLLOUT_TAIL_BYTES);
+    const start = size - length;
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await file.read(buffer, 0, length, start);
+    const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
+    if (start > 0) lines.shift();
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const line = lines[index]?.trim();
+      if (!line) continue;
+      let value: unknown;
+      try {
+        value = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const settings = turnContextSettings(value);
+      if (settings !== null) return settings;
+    }
+    return null;
+  } finally {
+    await file.close();
+  }
+}
+
+function turnContextSettings(value: unknown): CurrentTaskSettings | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as { type?: unknown; payload?: unknown };
+  if (record.type !== "turn_context" || typeof record.payload !== "object" || record.payload === null || Array.isArray(record.payload)) return null;
+  const payload = record.payload as {
+    model?: unknown;
+    effort?: unknown;
+    service_tier?: unknown;
+    collaboration_mode?: unknown;
+  };
+  if (typeof payload.model !== "string" || payload.model.trim() === "") return null;
+  const collaborationSettings = typeof payload.collaboration_mode === "object" && payload.collaboration_mode !== null && !Array.isArray(payload.collaboration_mode)
+    ? (payload.collaboration_mode as { settings?: unknown }).settings
+    : null;
+  const collaborationEffort = typeof collaborationSettings === "object" && collaborationSettings !== null && !Array.isArray(collaborationSettings)
+    ? (collaborationSettings as { reasoning_effort?: unknown }).reasoning_effort
+    : null;
+  const effort = typeof payload.effort === "string"
+    ? payload.effort
+    : typeof collaborationEffort === "string" ? collaborationEffort : null;
+  return {
+    model: payload.model,
+    reasoningEffort: effort,
+    serviceTier: typeof payload.service_tier === "string" ? payload.service_tier : null,
+  };
 }

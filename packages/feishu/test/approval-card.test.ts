@@ -109,4 +109,24 @@ describe("approval cards", () => {
     expect(serialized).toContain("gpt-smart");
     expect(serialized).not.toContain("默认");
   });
+
+  it("renders Codex standard speed alongside additional service tiers", () => {
+    const card = renderTaskSettingsCard({
+      currentModel: "gpt-5.6-sol",
+      currentEffort: "high",
+      currentServiceTier: null,
+      models: [{
+        model: "gpt-5.6-sol", displayName: "GPT-5.6-Codex", isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: "high", description: "深入" }],
+        defaultReasoningEffort: "low",
+        serviceTiers: [{ id: "priority", name: "Priority", description: "更快返回" }],
+        defaultServiceTier: null,
+      }],
+    });
+    const serialized = JSON.stringify(card);
+    expect(serialized).toContain("推理速度：标准");
+    expect(serialized).toContain('"initial_option":"__standard__"');
+    expect(serialized).toContain('"content":"标准"');
+    expect(serialized).toContain('"content":"Priority"');
+  });
 });
