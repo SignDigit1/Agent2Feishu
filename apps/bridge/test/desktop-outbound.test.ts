@@ -263,22 +263,28 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(feishu.stages).toHaveLength(1);
   });
 
-  it("does not create a group or send processing state for an unmapped turn/started input", async () => {
+  it("creates a group and sends processing state immediately for an unmapped turn/started input", async () => {
     const store = openStore();
     const feishu = new FakeFeishu();
+    const ensureChatForFirstReply = vi.fn(async (summary: { threadId: string; projectKey: string }) => {
+      const created = await feishu.createChat();
+      store.bindThreadChat({ threadId: summary.threadId, chatId: created.chatId, projectKey: summary.projectKey });
+      return created;
+    });
     const orchestrator = new DesktopOutboundOrchestrator({
       store,
       threadReader: threadReader(),
       compatibility: { mode: "full" },
-      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      groups: { ensureChatForFirstReply, reconcileChatName: vi.fn(async () => "unchanged") },
       sender: feishu,
     });
 
     await orchestrator.onNotification(startedNotification("thr-1", "Fix Bluetooth"));
 
-    expect(feishu.createChat).not.toHaveBeenCalled();
-    expect(feishu.requests).toEqual([]);
-    expect(feishu.replyTargets).toEqual([]);
+    expect(ensureChatForFirstReply).toHaveBeenCalledTimes(1);
+    expect(feishu.requests).toEqual([expect.objectContaining({ chatId: "oc-1", turnId: "turn-1", text: "Fix Bluetooth" })]);
+    expect(feishu.replyTargets).toEqual([{ chatId: "oc-1", sourceMessageId: "om-1" }]);
+    expect(feishu.stages).toEqual([{ chatId: "oc-1", turnId: "turn-1", label: "正在处理" }]);
   });
 
   it("does not mirror a Feishu-origin turn/started before its durable turn binding completes", async () => {
@@ -622,7 +628,7 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("turn-bad"));
   });
 
-  it("defers a desktop request until the first reply creates exactly one group and reply card", async () => {
+  it("creates one group on the first desktop prompt and reuses it for the final reply", async () => {
     const store = openStore();
     const feishu = new FakeFeishu();
     const orchestrator = new DesktopOutboundOrchestrator({
@@ -641,7 +647,8 @@ describe("DesktopOutboundOrchestrator", () => {
     });
 
     await orchestrator.onHook(promptHook("thr-1", "Fix Bluetooth"));
-    expect(feishu.createChat).not.toHaveBeenCalled();
+    expect(feishu.createChat).toHaveBeenCalledTimes(1);
+    expect(feishu.requests).toEqual([expect.objectContaining({ chatId: "oc-1", turnId: "turn-1", text: "Fix Bluetooth" })]);
 
     await orchestrator.onHook(stopHook("thr-1", "Fixed and tested"));
     expect(feishu.createChat).toHaveBeenCalledTimes(1);

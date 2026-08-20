@@ -574,23 +574,23 @@ export class DesktopOutboundOrchestrator {
       stopHookActive: false,
     };
     await this.#recordPrompt(event);
-    const mapping = this.#store.findThreadChatMapping(input.sessionId);
-    if (mapping?.state !== "active") return;
-    const sourceMessageId = await this.#sendDeferredRequest(event, mapping.chatId);
+    const chatId = await this.#chatForDesktopPrompt(input.sessionId);
+    if (chatId === null) return;
+    const sourceMessageId = await this.#sendDeferredRequest(event, chatId);
     if (sourceMessageId === null || this.#sender.updateStage === undefined) return;
     const processingKey = processingIntentKey(event);
     await this.#runOutbound(
       processingKey,
       "desktop-processing",
-      { chatId: mapping.chatId, sourceMessageId },
+      { chatId, sourceMessageId },
       async () => {
         await this.#sender.createReplyStream({
-          chatId: mapping.chatId,
+          chatId,
           turnId: turnKey(event),
           sourceMessageId,
           idempotencyKey: replyIntentKey(event),
         });
-        await this.#sender.updateStage!({ chatId: mapping.chatId, turnId: turnKey(event), label: "正在处理" });
+        await this.#sender.updateStage!({ chatId, turnId: turnKey(event), label: "正在处理" });
         return {};
       },
     );
@@ -627,9 +627,22 @@ export class DesktopOutboundOrchestrator {
   }
 
   async #sendPromptIfMapped(event: HookEnvelope): Promise<void> {
-    const mapping = this.#store.findThreadChatMapping(event.sessionId);
-    if (mapping?.state !== "active") return;
-    await this.#sendDeferredRequest(event, mapping.chatId);
+    const chatId = await this.#chatForDesktopPrompt(event.sessionId);
+    if (chatId === null) return;
+    await this.#sendDeferredRequest(event, chatId);
+  }
+
+  async #chatForDesktopPrompt(threadId: string): Promise<string | null> {
+    const mapping = this.#store.findThreadChatMapping(threadId);
+    if (mapping?.state === "active") return mapping.chatId;
+    if (this.#compatibility.mode !== "full" || this.#threadReader === null) return null;
+    try {
+      const thread = normalizeThread(await this.#threadReader.readThread(threadId));
+      return (await this.#groups.ensureChatForFirstReply(threadSummary(thread, false))).chatId;
+    } catch (error) {
+      this.#warn(`Cannot create a Feishu group for the first desktop prompt: ${error instanceof Error ? error.message : "unknown error"}`);
+      return null;
+    }
   }
 
   async #sendDeferredRequest(event: HookEnvelope, chatId: string): Promise<string | null> {
