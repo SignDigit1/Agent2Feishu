@@ -29,6 +29,12 @@ async function harness() {
       supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
     },
   ], nextCursor: null }));
+  const resumeThread = vi.fn(async () => ({
+    thread: { id: "thr-1" },
+    model: "gpt-fast",
+    reasoningEffort: "high",
+    serviceTier: "fast",
+  }));
   const sendPersistentCard = vi.fn(async () => ({ messageId: "om-settings" }));
   const messageExists = vi.fn(async () => true);
   const pinCard = vi.fn(async () => undefined);
@@ -36,13 +42,14 @@ async function harness() {
   return {
     store,
     listModels,
+    resumeThread,
     sendPersistentCard,
     messageExists,
     pinCard,
     updateCard,
     manager: new TaskSettingsManager({
       store,
-      codex: { listModels },
+      codex: { listModels, resumeThread },
       sendPersistentCard,
       messageExists,
       pinCard,
@@ -53,16 +60,23 @@ async function harness() {
 
 describe("TaskSettingsManager", () => {
   it("opens a dynamic model picker for the mapped task", async () => {
-    const { store, listModels, sendPersistentCard, updateCard, manager } = await harness();
+    const { store, listModels, resumeThread, sendPersistentCard, updateCard, manager } = await harness();
     await manager.open({ chatId: "oc-1", eventId: "evt-open" });
     expect(listModels).toHaveBeenCalledWith({ cursor: null, limit: 100, includeHidden: false });
+    expect(resumeThread).toHaveBeenCalledWith({ threadId: "thr-1" });
     expect(sendPersistentCard).toHaveBeenCalledOnce();
-    const serialized = JSON.stringify(updateCard.mock.calls[0]?.[0].card);
+    const serialized = JSON.stringify(sendPersistentCard.mock.calls[0]?.[0].card);
     expect(serialized).toContain("Smart");
     expect(serialized).toContain("Fast");
+    expect(serialized).toContain("当前配置");
+    expect(serialized).toContain("模型：Fast");
+    expect(serialized).toContain("推理强度：高");
+    expect(serialized).toContain("推理速度：快速");
     expect(serialized).toContain("推理强度");
     expect(serialized).toContain("推理速度");
     expect(serialized).not.toContain("Hidden");
+    expect(serialized).not.toContain("默认");
+    expect(store.findThreadModelPreference("thr-1")).toBeNull();
     store.close();
   });
 
@@ -99,6 +113,25 @@ describe("TaskSettingsManager", () => {
     store.close();
   });
 
+  it("refreshes the existing card from the task's current Codex settings", async () => {
+    const { store, resumeThread, updateCard, manager } = await harness();
+    await manager.ensureForReply({ chatId: "oc-1" });
+    resumeThread.mockResolvedValueOnce({
+      thread: { id: "thr-1" },
+      model: "gpt-smart",
+      reasoningEffort: "medium",
+      serviceTier: "standard",
+    });
+
+    await manager.ensureForReply({ chatId: "oc-1" });
+
+    const serialized = JSON.stringify(updateCard.mock.calls.at(-1)?.[0].card);
+    expect(serialized).toContain("模型：Smart");
+    expect(serialized).toContain("推理强度：中");
+    expect(serialized).toContain("推理速度：标准");
+    store.close();
+  });
+
   it("recreates the persistent settings card only when Feishu confirms it is gone", async () => {
     const { store, sendPersistentCard, messageExists, pinCard, manager } = await harness();
     await manager.ensureForReply({ chatId: "oc-1" });
@@ -118,7 +151,7 @@ describe("TaskSettingsManager", () => {
     const state = await harness();
     const manager = new TaskSettingsManager({
       store: state.store,
-      codex: { listModels: state.listModels },
+      codex: { listModels: state.listModels, resumeThread: state.resumeThread },
       sendPersistentCard: state.sendPersistentCard,
       messageExists: vi.fn(async () => { throw new Error("temporary Feishu failure"); }),
       pinCard: state.pinCard,
@@ -139,7 +172,7 @@ describe("TaskSettingsManager", () => {
     const warn = vi.fn();
     const manager = new TaskSettingsManager({
       store: state.store,
-      codex: { listModels: state.listModels },
+      codex: { listModels: state.listModels, resumeThread: state.resumeThread },
       sendPersistentCard: state.sendPersistentCard,
       messageExists: state.messageExists,
       pinCard: state.pinCard,

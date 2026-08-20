@@ -173,8 +173,8 @@ export function renderTaskSettingsCard(input: {
   models: TaskSettingsModelOption[];
   saved?: boolean;
 }): ApprovalCard {
-  const current = input.models.find((model) => model.model === input.currentModel) ?? input.models.find((model) => model.isDefault) ?? input.models[0];
-  const currentLabel = current?.displayName ?? "跟随 Codex 默认设置";
+  const current = input.models.find((model) => model.model === input.currentModel);
+  const currentLabel = current?.displayName ?? input.currentModel ?? "暂时无法读取";
   const effectiveEffort = current?.supportedReasoningEfforts.some((option) => option.reasoningEffort === input.currentEffort)
     ? input.currentEffort
     : current?.defaultReasoningEffort ?? null;
@@ -191,7 +191,7 @@ export function renderTaskSettingsCard(input: {
       placeholder: { tag: "plain_text", content: "选择推理强度" },
       ...(effectiveEffort === null ? {} : { initial_option: effectiveEffort }),
       options: current.supportedReasoningEfforts.map((option) => ({
-        text: { tag: "plain_text", content: `${effortLabel(option.reasoningEffort)}${option.reasoningEffort === current.defaultReasoningEffort ? "（默认）" : ""}` },
+        text: { tag: "plain_text", content: effortLabel(option.reasoningEffort) },
         value: option.reasoningEffort,
       })),
     });
@@ -205,7 +205,7 @@ export function renderTaskSettingsCard(input: {
       placeholder: { tag: "plain_text", content: "选择推理速度" },
       ...(effectiveServiceTier === null ? {} : { initial_option: effectiveServiceTier }),
       options: current.serviceTiers.map((tier) => ({
-        text: { tag: "plain_text", content: `${tier.name}${tier.id === current.defaultServiceTier ? "（默认）" : ""}` },
+        text: { tag: "plain_text", content: tier.name },
         value: tier.id,
       })),
     });
@@ -224,7 +224,7 @@ export function renderTaskSettingsCard(input: {
     config: { update_multi: true },
     header: { template: "blue", title: { tag: "plain_text", content: "任务设置" } },
     body: { elements: [
-      { tag: "markdown", content: `${input.saved === true ? "✅ 设置已保存，从下一条飞书输入开始生效。\n\n" : ""}**模型** · ${currentLabel}` },
+      { tag: "markdown", content: `${input.saved === true ? "✅ 设置已保存，从下一条飞书输入开始生效。\n\n" : ""}**模型** · ${currentLabel}\n\n**当前配置**\n模型：${currentLabel}\n推理强度：${effectiveEffort === null ? "无" : effortLabel(effectiveEffort)}\n推理速度：${effectiveServiceTier === null ? "标准" : current?.serviceTiers.find((tier) => tier.id === effectiveServiceTier)?.name ?? effectiveServiceTier}` },
       {
         tag: "select_static",
         name: "modelPreview",
@@ -232,7 +232,7 @@ export function renderTaskSettingsCard(input: {
         placeholder: { tag: "plain_text", content: "选择模型" },
         ...(current === undefined ? {} : { initial_option: current.model }),
         options: input.models.map((model) => ({
-          text: { tag: "plain_text", content: `${model.displayName}${model.isDefault ? "（默认）" : ""}` },
+          text: { tag: "plain_text", content: model.displayName },
           value: model.model,
         })),
         behaviors: [{ type: "callback", value: { action: "task-model-preview" } }],

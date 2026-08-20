@@ -17,6 +17,18 @@ interface TaskSettingsCodex {
     limit: number;
     includeHidden: false;
   }): Promise<{ data: ModelEntry[]; nextCursor: string | null }>;
+  resumeThread(input: { threadId: string }): Promise<{
+    thread: { id: string };
+    model: string;
+    reasoningEffort: string | null;
+    serviceTier: string | null;
+  }>;
+}
+
+interface CurrentTaskSettings {
+  model: string;
+  reasoningEffort: string | null;
+  serviceTier: string | null;
 }
 
 type TaskSettingsStore = Pick<
@@ -60,16 +72,7 @@ export class TaskSettingsManager {
   }
 
   async open(input: { chatId: string; eventId: string }): Promise<void> {
-    const messageId = await this.ensureForReply({ chatId: input.chatId });
-    if (messageId === null) return;
-    const mapping = this.#store.findActiveThreadByChatId(input.chatId);
-    if (mapping === null) return;
-    const models = await this.#models();
-    const preference = this.#store.findThreadModelPreference(mapping.threadId);
-    await this.#updateCard({
-      messageId,
-      card: this.#card(models, preference?.model ?? null, preference?.reasoningEffort ?? null, preference?.serviceTier ?? null),
-    });
+    await this.ensureForReply({ chatId: input.chatId });
   }
 
   ensureForReply(input: { chatId: string }): Promise<string | null> {
@@ -173,6 +176,8 @@ export class TaskSettingsManager {
   async #ensureForReply(chatId: string): Promise<string | null> {
     const mapping = this.#store.findActiveThreadByChatId(chatId);
     if (mapping === null) return null;
+    const models = await this.#models();
+    const current = await this.#currentSettings(mapping.threadId);
     const intentKey = `task-settings-card:${createHash("sha256").update(chatId).digest("hex")}`;
     const existingIntent = this.#store.findOutboundIntent(intentKey);
     const existingResult = persistentCardResult(existingIntent?.result);
@@ -180,6 +185,14 @@ export class TaskSettingsManager {
       try {
         if (await this.#messageExists(existingResult.messageId)) {
           if (!existingResult.pinned) await this.#tryPin(chatId, existingResult.messageId, intentKey);
+          try {
+            await this.#updateCard({
+              messageId: existingResult.messageId,
+              card: this.#card(models, current?.model ?? null, current?.reasoningEffort ?? null, current?.serviceTier ?? null),
+            });
+          } catch (error) {
+            this.#warn(`Unable to refresh the task settings card; reply delivery continues: ${errorMessage(error)}`);
+          }
           return existingResult.messageId;
         }
       } catch (error) {
@@ -191,16 +204,29 @@ export class TaskSettingsManager {
     if (existingIntent === null) {
       this.#store.recordOutboundIntent({ idempotencyKey: intentKey, kind: "task-settings-card", payload: { chatId } });
     }
-    const models = await this.#models();
-    const preference = this.#store.findThreadModelPreference(mapping.threadId);
     const sent = await this.#sendPersistentCard({
       chatId,
       idempotencyKey: `task-settings:${existingResult?.messageId ?? "initial"}:${intentKey}`,
-      card: this.#card(models, preference?.model ?? null, preference?.reasoningEffort ?? null, preference?.serviceTier ?? null),
+      card: this.#card(models, current?.model ?? null, current?.reasoningEffort ?? null, current?.serviceTier ?? null),
     });
     this.#store.setOutboundIntentResult(intentKey, { messageId: sent.messageId, pinned: false });
     await this.#tryPin(chatId, sent.messageId, intentKey);
     return sent.messageId;
+  }
+
+  async #currentSettings(threadId: string): Promise<CurrentTaskSettings | null> {
+    try {
+      const resumed = await this.#codex.resumeThread({ threadId });
+      const current = {
+        model: resumed.model,
+        reasoningEffort: resumed.reasoningEffort,
+        serviceTier: resumed.serviceTier,
+      };
+      return current;
+    } catch (error) {
+      this.#warn(`Unable to read the current Codex task settings: ${errorMessage(error)}`);
+      return null;
+    }
   }
 
   async #tryPin(chatId: string, messageId: string, intentKey: string): Promise<void> {

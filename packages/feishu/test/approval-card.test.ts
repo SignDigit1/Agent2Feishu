@@ -93,6 +93,10 @@ describe("approval cards", () => {
     const serialized = JSON.stringify(card);
     expect(serialized).toContain("任务设置");
     expect(serialized).toContain("模型** · Fast");
+    expect(serialized).toContain("当前配置");
+    expect(serialized).toContain("模型：Fast");
+    expect(serialized).toContain("推理强度：高");
+    expect(serialized).toContain("推理速度：快速");
     expect(serialized).toContain("select_static");
     expect(serialized).toContain("task-model-preview");
     expect(serialized).toContain("推理强度");
@@ -103,5 +107,6 @@ describe("approval cards", () => {
     expect(card.body.elements.filter((element) => element.tag === "select_static")).toHaveLength(1);
     expect(card.body.elements.filter((element) => element.tag === "form")).toHaveLength(1);
     expect(serialized).toContain("gpt-smart");
+    expect(serialized).not.toContain("默认");
   });
 });
