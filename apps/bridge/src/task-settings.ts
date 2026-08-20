@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { watch } from "node:fs";
 import { open } from "node:fs/promises";
 
 import type { SyncStore } from "@codex-feishu/core/store";
@@ -34,6 +35,7 @@ type TaskSettingsStore = Pick<
   | "findThreadChatMapping"
   | "findOutboundIntent"
   | "findThreadModelPreference"
+  | "listActiveThreadChatMappings"
   | "recordOutboundIntent"
   | "saveThreadModelPreference"
   | "setOutboundIntentResult"
@@ -48,6 +50,8 @@ export interface TaskSettingsManagerOptions {
   updateCard(input: { messageId: string; card: ApprovalCard }): Promise<void>;
   warn?(message: string): void;
   settingsDebounceMs?: number;
+  rolloutReadDebounceMs?: number;
+  watchRollout?(filePath: string, onChange: () => void): { close(): void };
 }
 
 export class TaskSettingsManager {
@@ -59,10 +63,16 @@ export class TaskSettingsManager {
   readonly #updateCard: TaskSettingsManagerOptions["updateCard"];
   readonly #warn: NonNullable<TaskSettingsManagerOptions["warn"]>;
   readonly #settingsDebounceMs: number;
+  readonly #rolloutReadDebounceMs: number;
+  readonly #watchRollout: NonNullable<TaskSettingsManagerOptions["watchRollout"]>;
   readonly #ensuring = new Map<string, Promise<string | null>>();
+  readonly #watching = new Map<string, Promise<void>>();
+  readonly #rolloutWatchers = new Map<string, { close(): void }>();
+  readonly #rolloutTimers = new Map<string, NodeJS.Timeout>();
   readonly #settingsTimers = new Map<string, NodeJS.Timeout>();
   readonly #settingsInflight = new Set<Promise<void>>();
   readonly #pendingSettings = new Map<string, CurrentTaskSettings>();
+  #closed = false;
 
   constructor(options: TaskSettingsManagerOptions) {
     this.#store = options.store;
@@ -73,6 +83,14 @@ export class TaskSettingsManager {
     this.#updateCard = options.updateCard;
     this.#warn = options.warn ?? (() => undefined);
     this.#settingsDebounceMs = options.settingsDebounceMs ?? 300;
+    this.#rolloutReadDebounceMs = options.rolloutReadDebounceMs ?? 75;
+    this.#watchRollout = options.watchRollout ?? ((filePath, onChange) => watch(filePath, { persistent: false }, onChange));
+  }
+
+  async start(): Promise<void> {
+    await Promise.all(this.#store.listActiveThreadChatMappings()
+      .filter((mapping) => this.#persistentCard(mapping.chatId) !== null)
+      .map((mapping) => this.#watchThread(mapping.threadId)));
   }
 
   async open(input: { chatId: string; eventId: string }): Promise<void> {
@@ -90,6 +108,7 @@ export class TaskSettingsManager {
   }
 
   onSettingsUpdated(input: { threadId: string; model: string; reasoningEffort: string | null; serviceTier: string | null }): void {
+    if (this.#closed) return;
     const mapping = this.#store.findThreadChatMapping(input.threadId);
     if (mapping === null || mapping.state !== "active" || input.model.trim() === "") return;
     this.#store.saveThreadModelPreference({
@@ -122,9 +141,14 @@ export class TaskSettingsManager {
   }
 
   async close(): Promise<void> {
+    this.#closed = true;
+    for (const timer of this.#rolloutTimers.values()) clearTimeout(timer);
+    this.#rolloutTimers.clear();
     for (const timer of this.#settingsTimers.values()) clearTimeout(timer);
     this.#settingsTimers.clear();
     this.#pendingSettings.clear();
+    for (const watcher of this.#rolloutWatchers.values()) watcher.close();
+    this.#rolloutWatchers.clear();
     await Promise.allSettled([...this.#settingsInflight]);
   }
 
@@ -239,6 +263,7 @@ export class TaskSettingsManager {
           } catch (error) {
             this.#warn(`Unable to refresh the task settings card; reply delivery continues: ${errorMessage(error)}`);
           }
+          await this.#watchThread(mapping.threadId);
           return existingResult.messageId;
         }
       } catch (error) {
@@ -257,6 +282,7 @@ export class TaskSettingsManager {
     });
     this.#store.setOutboundIntentResult(intentKey, { messageId: sent.messageId, pinned: false });
     await this.#tryPin(chatId, sent.messageId, intentKey);
+    await this.#watchThread(mapping.threadId);
     return sent.messageId;
   }
 
@@ -281,6 +307,58 @@ export class TaskSettingsManager {
       messageId: existing.messageId,
       card: this.#card(await this.#models(), current.model, current.reasoningEffort, current.serviceTier),
     });
+  }
+
+  #persistentCard(chatId: string): { messageId: string; pinned: boolean } | null {
+    const intentKey = `task-settings-card:${createHash("sha256").update(chatId).digest("hex")}`;
+    return persistentCardResult(this.#store.findOutboundIntent(intentKey)?.result);
+  }
+
+  #watchThread(threadId: string): Promise<void> {
+    if (this.#closed || this.#rolloutWatchers.has(threadId)) return Promise.resolve();
+    const existing = this.#watching.get(threadId);
+    if (existing !== undefined) return existing;
+    const watching = this.#attachRolloutWatcher(threadId).finally(() => {
+      if (this.#watching.get(threadId) === watching) this.#watching.delete(threadId);
+    });
+    this.#watching.set(threadId, watching);
+    return watching;
+  }
+
+  async #attachRolloutWatcher(threadId: string): Promise<void> {
+    try {
+      const response = await this.#codex.readThread(threadId, false);
+      const filePath = response.thread.path;
+      if (typeof filePath !== "string" || filePath === "" || this.#closed) return;
+      const watcher = this.#watchRollout(filePath, () => this.#scheduleRolloutRead(threadId, filePath));
+      if (this.#closed) {
+        watcher.close();
+        return;
+      }
+      this.#rolloutWatchers.set(threadId, watcher);
+      this.#scheduleRolloutRead(threadId, filePath);
+    } catch (error) {
+      this.#warn(`Unable to watch the Codex task settings: ${errorMessage(error)}`);
+    }
+  }
+
+  #scheduleRolloutRead(threadId: string, filePath: string): void {
+    if (this.#closed) return;
+    const previous = this.#rolloutTimers.get(threadId);
+    if (previous !== undefined) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      this.#rolloutTimers.delete(threadId);
+      const reading = readLatestTurnSettings(filePath).then((settings) => {
+        if (settings !== null) this.onSettingsUpdated({ threadId, ...settings });
+      }).catch((error: unknown) => {
+        this.#warn(`Unable to read a changed Codex task setting: ${errorMessage(error)}`);
+      }).finally(() => {
+        this.#settingsInflight.delete(reading);
+      });
+      this.#settingsInflight.add(reading);
+    }, this.#rolloutReadDebounceMs);
+    timer.unref?.();
+    this.#rolloutTimers.set(threadId, timer);
   }
 
   async #tryPin(chatId: string, messageId: string, intentKey: string): Promise<void> {
@@ -326,13 +404,28 @@ async function readLatestTurnSettings(filePath: string): Promise<CurrentTaskSett
       } catch {
         continue;
       }
-      const settings = turnContextSettings(value);
+      const settings = threadSettingsApplied(value) ?? turnContextSettings(value);
       if (settings !== null) return settings;
     }
     return null;
   } finally {
     await file.close();
   }
+}
+
+function threadSettingsApplied(value: unknown): CurrentTaskSettings | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as { type?: unknown; payload?: unknown };
+  if (record.type !== "event_msg" || typeof record.payload !== "object" || record.payload === null || Array.isArray(record.payload)) return null;
+  const payload = record.payload as { type?: unknown; thread_settings?: unknown };
+  if (payload.type !== "thread_settings_applied" || typeof payload.thread_settings !== "object" || payload.thread_settings === null || Array.isArray(payload.thread_settings)) return null;
+  const settings = payload.thread_settings as { model?: unknown; reasoning_effort?: unknown; service_tier?: unknown };
+  if (typeof settings.model !== "string" || settings.model.trim() === "") return null;
+  return {
+    model: settings.model,
+    reasoningEffort: typeof settings.reasoning_effort === "string" ? settings.reasoning_effort : null,
+    serviceTier: typeof settings.service_tier === "string" && settings.service_tier !== "default" ? settings.service_tier : null,
+  };
 }
 
 function turnContextSettings(value: unknown): CurrentTaskSettings | null {

@@ -288,6 +288,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       updateCard: updateApprovalCard,
       warn: options.warn,
     });
+    await taskSettings.start();
     const sender = createOfficialDesktopOutboundSender(client, store, {
       ownerOpenId: options.ownerOpenId,
       shouldMentionOwner: () => shouldMentionOwner(options.notificationMode ?? "smart", options.readLockState),

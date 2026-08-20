@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -40,6 +40,11 @@ async function harness() {
   const messageExists = vi.fn(async () => true);
   const pinCard = vi.fn(async () => undefined);
   const updateCard = vi.fn(async () => undefined);
+  let rolloutChanged: (() => void) | undefined;
+  const watchRollout = vi.fn((_filePath: string, onChange: () => void) => {
+    rolloutChanged = onChange;
+    return { close: vi.fn() };
+  });
   return {
     store,
     listModels,
@@ -48,6 +53,8 @@ async function harness() {
     messageExists,
     pinCard,
     updateCard,
+    emitRolloutChange: () => rolloutChanged?.(),
+    watchRollout,
     manager: new TaskSettingsManager({
       store,
       codex: { listModels, readThread },
@@ -55,6 +62,7 @@ async function harness() {
       messageExists,
       pinCard,
       updateCard,
+      watchRollout,
     }),
   };
 }
@@ -164,6 +172,45 @@ describe("TaskSettingsManager", () => {
       expect(serialized).toContain("推理强度：高");
       expect(serialized).toContain("推理速度：快速");
       expect(state.store.findThreadModelPreference("thr-1")).toMatchObject({ model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast" });
+      await state.manager.close();
+      state.store.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("watches the desktop rollout and applies thread_settings_applied to the existing card", async () => {
+    vi.useFakeTimers();
+    try {
+      const state = await harness();
+      await state.manager.ensureForReply({ chatId: "oc-1" });
+      state.updateCard.mockClear();
+
+      await state.manager.start();
+      expect(state.watchRollout).toHaveBeenCalledOnce();
+      await appendFile(roots.at(-1)! + "/rollout.jsonl", `\n${JSON.stringify({
+        type: "event_msg",
+        payload: {
+          type: "thread_settings_applied",
+          thread_settings: { model: "gpt-smart", reasoning_effort: "medium", service_tier: "default" },
+        },
+      })}`);
+      state.emitRolloutChange();
+
+      await vi.advanceTimersByTimeAsync(75);
+      await vi.waitFor(() => expect(state.store.findThreadModelPreference("thr-1")).toMatchObject({ model: "gpt-smart" }));
+      await vi.advanceTimersByTimeAsync(300);
+
+      expect(state.updateCard).toHaveBeenCalledOnce();
+      const serialized = JSON.stringify(state.updateCard.mock.calls[0]?.[0].card);
+      expect(serialized).toContain("模型：Smart");
+      expect(serialized).toContain("推理强度：中");
+      expect(serialized).toContain("推理速度：标准");
+      expect(state.store.findThreadModelPreference("thr-1")).toMatchObject({
+        model: "gpt-smart",
+        reasoningEffort: "medium",
+        serviceTier: null,
+      });
       await state.manager.close();
       state.store.close();
     } finally {
