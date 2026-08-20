@@ -4,6 +4,39 @@ import XCTest
 @testable import MenuBarApp
 
 final class ControlClientTests: XCTestCase {
+    func testNativeFolderPreflightUsesTheAppProcessAndClassifiesProtectedDirectories() throws {
+        var visited: [String] = []
+        let result = FolderPermissionPreflight.check(
+            homeDirectory: URL(fileURLWithPath: "/Users/test"),
+            readDirectory: { url in
+                visited.append(url.path)
+                if url.lastPathComponent == "Documents" {
+                    throw CocoaError(.fileReadNoPermission)
+                }
+                if url.lastPathComponent == "Downloads" {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+            }
+        )
+
+        XCTAssertEqual(visited, ["/Users/test/Desktop", "/Users/test/Documents", "/Users/test/Downloads"])
+        XCTAssertEqual(result.folders, [
+            .init(id: "desktop", name: "桌面", status: "granted"),
+            .init(id: "documents", name: "文稿", status: "denied"),
+            .init(id: "downloads", name: "下载", status: "unavailable"),
+        ])
+        XCTAssertFalse(result.allGranted)
+    }
+
+    func testAppRuntimeRecognizesTheBridgeModeWithoutStartingTheMenuUI() {
+        XCTAssertEqual(
+            CodexFeishuAppRuntime.bridgeInvocation(arguments: ["app", "/runtime/node", "/runtime/bridge.cjs"]),
+            .init(runtimePath: "/runtime/node", scriptPath: "/runtime/bridge.cjs")
+        )
+        XCTAssertNil(CodexFeishuAppRuntime.bridgeInvocation(arguments: ["app"]))
+        XCTAssertNil(CodexFeishuAppRuntime.bridgeInvocation(arguments: ["app", "/runtime/node"]))
+    }
+
     func testParsesSupportedStatusLabelsAndLocalBridgeFailure() throws {
         // Break caught: menu text drifting from the four user-facing states.
         XCTAssertEqual(try BridgeMenuStatus.parse(Data(#"{"state":"connected"}"#.utf8)), .connected)
@@ -25,7 +58,6 @@ final class ControlClientTests: XCTestCase {
         XCTAssertEqual(ControlClient.arguments(for: .notification(.always)), ["notification", "always", "--json"])
         XCTAssertEqual(ControlClient.arguments(for: .notification(.never)), ["notification", "never", "--json"])
         XCTAssertEqual(ControlClient.arguments(for: .authorizeUser), ["authorize-user", "--json"])
-        XCTAssertEqual(ControlClient.arguments(for: .folderPermissions), ["preflight-folders", "--json"])
     }
 
     func testParsesFolderPermissionPreflightWithoutDirectoryContents() throws {

@@ -30,7 +30,7 @@ import {
 import { normalizeFeishuMobile, parseOwnerLookupResponse, requestOfficialOwnerLookup } from "./owner-lookup.js";
 import { SILENT_SDK_LOGGER } from "./sdk-privacy.js";
 
-export const CONTROL_COMMANDS = ["setup", "replace-bot", "notification", "authorize-user", "preflight-folders", "status", "pause", "resume", "project", "doctor"] as const;
+export const CONTROL_COMMANDS = ["setup", "replace-bot", "notification", "authorize-user", "status", "pause", "resume", "project", "doctor"] as const;
 export type ControlCommand = (typeof CONTROL_COMMANDS)[number];
 
 const ACTIVE_KEYCHAIN_SERVICES = [
@@ -949,10 +949,6 @@ export async function main(argv = process.argv.slice(2), runtime?: ControlRuntim
   }
   if (command === "authorize-user") {
     process.stdout.write(`${JSON.stringify(await runInstalledUserAuthorization())}\n`);
-    return;
-  }
-  if (command === "preflight-folders") {
-    process.stdout.write(`${JSON.stringify(await preflightMacOSFolderPermissions())}\n`);
     return;
   }
   if (!runtime && command === "status") {

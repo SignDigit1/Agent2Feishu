@@ -7,11 +7,15 @@ import { describe, expect, it } from "vitest";
 import {
   bridgeBundleArguments,
   bridgeLaunchArguments,
+  codexFeishuAppBundlePath,
+  codexFeishuAppExecutablePath,
+  codeSigningIdentityFromSecurityOutput,
   createInstallPlan,
   installedRuntimePath,
   main,
   publishStagedRuntime,
   renderLaunchAgent,
+  renderMacOSAppInfoPlist,
   renderNodeWrapper,
   resolveSqliteNativeArtifact,
   runtimeArtifactPaths,
@@ -119,13 +123,36 @@ describe("macOS installer", () => {
   });
 
   it("registers an identifiable native bridge launcher instead of Node as the background item", () => {
-    // Break caught: macOS showing an unexplained generic `node` background item.
+    // Break caught: macOS attributes folder access to a versioned `node`
+    // process instead of the stable signed Codex Feishu Sync app identity.
     expect(bridgeLaunchArguments("/Support/current")).toEqual([
-      "/Support/current/bin/Codex Feishu Sync Bridge",
+      "/Support/current/app/Codex Feishu Sync.app/Contents/MacOS/Codex Feishu Sync",
       "/Support/current/bin/Codex Feishu Sync Runtime",
       "/Support/current/js/bridge.cjs",
     ]);
+    expect(codexFeishuAppBundlePath("/Support/current")).toBe(
+      "/Support/current/app/Codex Feishu Sync.app",
+    );
+    expect(codexFeishuAppExecutablePath("/Support/current")).toBe(
+      "/Support/current/app/Codex Feishu Sync.app/Contents/MacOS/Codex Feishu Sync",
+    );
     expect(path.basename(installedRuntimePath("/Support/current"))).not.toBe("node");
+  });
+
+  it("renders one stable app identity with explicit protected-folder usage descriptions", () => {
+    const plist = renderMacOSAppInfoPlist("0.1.0");
+    expect(plist).toContain("<string>com.codex-feishu-sync.app</string>");
+    expect(plist).toContain("<key>CFBundleExecutable</key>\n  <string>Codex Feishu Sync</string>");
+    expect(plist).toContain("<key>LSUIElement</key>\n  <true/>");
+    expect(plist).toContain("<key>NSDesktopFolderUsageDescription</key>");
+    expect(plist).toContain("<key>NSDocumentsFolderUsageDescription</key>");
+    expect(plist).toContain("<key>NSDownloadsFolderUsageDescription</key>");
+  });
+
+  it("selects the stable Apple Development signing identity", () => {
+    expect(codeSigningIdentityFromSecurityOutput(`  1) ABCDEF0123456789ABCDEF0123456789ABCDEF01 "Apple Development: Test (TEAMID)"\n`))
+      .toBe("ABCDEF0123456789ABCDEF0123456789ABCDEF01");
+    expect(codeSigningIdentityFromSecurityOutput("0 valid identities found\n")).toBeNull();
   });
 
   it("resolves the native SQLite addon included with the installed bridge", () => {

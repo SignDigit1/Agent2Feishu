@@ -17,6 +17,8 @@ PACKAGE_ROOT="$BUILD_DIRECTORY/root"
 PACKAGE_SCRIPTS="$BUILD_DIRECTORY/scripts"
 RELEASE_ROOT="$PACKAGE_ROOT/Library/Application Support/Codex Feishu Sync/Release/$RELEASE_ID"
 RUNTIME_ROOT="$RELEASE_ROOT/runtime"
+APP_BUNDLE="$RUNTIME_ROOT/app/Codex Feishu Sync.app"
+APP_EXECUTABLE="$APP_BUNDLE/Contents/MacOS/Codex Feishu Sync"
 MARKETPLACE_ROOT="$RELEASE_ROOT/marketplace"
 
 cleanup() {
@@ -32,18 +34,48 @@ pnpm exec tsup apps/bridge/src/main.ts --format cjs --platform node --out-dir ap
 swift build -c release --package-path apps/macos
 pnpm validate:plugin
 pnpm --filter @codex-feishu/bridge deploy --prod "$RUNTIME_ROOT"
-mkdir -p "$RUNTIME_ROOT/js" "$RUNTIME_ROOT/bin"
+mkdir -p "$RUNTIME_ROOT/js" "$RUNTIME_ROOT/bin" "$APP_BUNDLE/Contents/MacOS"
 rm -rf "$RUNTIME_ROOT/src" "$RUNTIME_ROOT/test" "$RUNTIME_ROOT/dist"
 rm -f "$RUNTIME_ROOT/tsconfig.json" "$RUNTIME_ROOT/pnpm-workspace.yaml"
 
 install -m 0644 apps/bridge/dist/main.js "$RUNTIME_ROOT/js/bridge.cjs"
 install -m 0644 apps/hook-client/dist/main.js "$RUNTIME_ROOT/js/hook.js"
 install -m 0644 apps/control-cli/dist/main.js "$RUNTIME_ROOT/js/control.js"
-install -m 0755 apps/macos/.build/release/CodexFeishuBridge "$RUNTIME_ROOT/bin/Codex Feishu Sync Bridge"
-install -m 0755 apps/macos/.build/release/CodexFeishuMenu "$RUNTIME_ROOT/bin/CodexFeishuMenu"
+install -m 0755 apps/macos/.build/release/CodexFeishuMenu "$APP_EXECUTABLE"
 install -m 0755 apps/macos/.build/release/codex-feishu-keychain "$RUNTIME_ROOT/bin/codex-feishu-keychain"
 install -m 0755 apps/macos/.build/release/codex-feishu-ui-send "$RUNTIME_ROOT/bin/codex-feishu-ui-send"
 install -m 0755 "$NODE_EXECUTABLE" "$RUNTIME_ROOT/bin/Codex Feishu Sync Runtime"
+
+cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+  <key>CFBundleDisplayName</key><string>Codex Feishu Sync</string>
+  <key>CFBundleExecutable</key><string>Codex Feishu Sync</string>
+  <key>CFBundleIdentifier</key><string>com.codex-feishu-sync.app</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>Codex Feishu Sync</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSDesktopFolderUsageDescription</key><string>用于在飞书远程操作任务时访问桌面中的项目文件。</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>用于在飞书远程操作任务时访问文稿中的项目文件。</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>用于在飞书远程操作任务时访问下载目录中的项目文件。</string>
+</dict>
+</plist>
+PLIST
+
+CODESIGN_IDENTITY="${CODEX_FEISHU_CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/Apple Development:/ {print $2; exit}')}"
+if [[ -z "$CODESIGN_IDENTITY" ]]; then
+  echo "A stable Apple Development code-signing identity is required." >&2
+  exit 1
+fi
+codesign --force --options runtime --timestamp=none --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
+codesign --verify --strict "$APP_BUNDLE"
 
 mkdir -p "$MARKETPLACE_ROOT/.agents/plugins" "$MARKETPLACE_ROOT/plugins"
 ditto plugins/codex-feishu-sync "$MARKETPLACE_ROOT/plugins/codex-feishu-sync"
@@ -143,8 +175,9 @@ write_wrapper "$USER_BIN/codex-feishu-hook" "js/hook.js"
 write_wrapper "$USER_BIN/codex-feishu-ctl" "js/control.js"
 install -m 0755 "$GLOBAL_CURRENT/bin/codex-feishu-ui-send" "$USER_BIN/codex-feishu-ui-send"
 
-write_launch_agent "$BRIDGE_PLIST" "$BRIDGE_LABEL" "$GLOBAL_CURRENT/bin/Codex Feishu Sync Bridge" "$USER_LOGS/bridge.log" "$USER_LOGS/bridge.error.log" true "$GLOBAL_CURRENT/bin/Codex Feishu Sync Runtime" "$GLOBAL_CURRENT/js/bridge.cjs"
-write_launch_agent "$MENU_PLIST" "$MENU_LABEL" "$GLOBAL_CURRENT/bin/CodexFeishuMenu" "$USER_LOGS/menu.log" "$USER_LOGS/menu.error.log" false
+APP_EXECUTABLE="$GLOBAL_CURRENT/app/Codex Feishu Sync.app/Contents/MacOS/Codex Feishu Sync"
+write_launch_agent "$BRIDGE_PLIST" "$BRIDGE_LABEL" "$APP_EXECUTABLE" "$USER_LOGS/bridge.log" "$USER_LOGS/bridge.error.log" true "$GLOBAL_CURRENT/bin/Codex Feishu Sync Runtime" "$GLOBAL_CURRENT/js/bridge.cjs"
+write_launch_agent "$MENU_PLIST" "$MENU_LABEL" "$APP_EXECUTABLE" "$USER_LOGS/menu.log" "$USER_LOGS/menu.error.log" false
 
 rm -rf "$USER_MARKETPLACE"
 ditto "$RELEASE_ROOT/marketplace" "$USER_MARKETPLACE"

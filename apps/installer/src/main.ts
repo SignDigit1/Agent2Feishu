@@ -10,6 +10,8 @@ import { createRequire } from "node:module";
 
 const BRIDGE_LABEL = "com.codex-feishu-sync.bridge";
 const MENU_LABEL = "com.codex-feishu-sync.menu";
+const APP_BUNDLE_IDENTIFIER = "com.codex-feishu-sync.app";
+const APP_NAME = "Codex Feishu Sync";
 
 export interface LaunchAgentInput {
   label: string;
@@ -80,13 +82,65 @@ export function installedRuntimePath(currentLink: string): string {
   return path.join(currentLink, "bin", "Codex Feishu Sync Runtime");
 }
 
+export function codexFeishuAppBundlePath(currentLink: string): string {
+  if (!path.isAbsolute(currentLink)) throw new Error("App bundle path must be absolute");
+  return path.join(currentLink, "app", `${APP_NAME}.app`);
+}
+
+export function codexFeishuAppExecutablePath(currentLink: string): string {
+  return path.join(codexFeishuAppBundlePath(currentLink), "Contents", "MacOS", APP_NAME);
+}
+
 export function bridgeLaunchArguments(currentLink: string): string[] {
   if (!path.isAbsolute(currentLink)) throw new Error("Bridge launch paths must be absolute");
   return [
-    path.join(currentLink, "bin", "Codex Feishu Sync Bridge"),
+    codexFeishuAppExecutablePath(currentLink),
     installedRuntimePath(currentLink),
     path.join(currentLink, "js", "bridge.cjs"),
   ];
+}
+
+export function renderMacOSAppInfoPlist(version: string): string {
+  const escapedVersion = escapeXml(version);
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundleExecutable</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundleIdentifier</key>
+  <string>${APP_BUNDLE_IDENTIFIER}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${escapedVersion}</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>用于在飞书远程操作任务时访问桌面中的项目文件。</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>用于在飞书远程操作任务时访问文稿中的项目文件。</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>用于在飞书远程操作任务时访问下载目录中的项目文件。</string>
+</dict>
+</plist>
+`;
+}
+
+export function codeSigningIdentityFromSecurityOutput(output: string): string | null {
+  return output.match(/^\s*\d+\)\s+([A-F0-9]{40})\s+"Apple Development:/mu)?.[1] ?? null;
 }
 
 export function resolveSqliteNativeArtifact(workspaceRoot: string): string {
@@ -209,14 +263,24 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
   await run("pnpm", ["--filter", "@codex-feishu/bridge", "deploy", "--prod", plan.stagingDirectory], context.workspaceRoot);
   await mkdir(path.join(plan.stagingDirectory, "bin"), { recursive: true, mode: 0o700 });
   await mkdir(path.join(plan.stagingDirectory, "js"), { recursive: true, mode: 0o700 });
+  const appBundle = codexFeishuAppBundlePath(plan.stagingDirectory);
+  const appExecutable = codexFeishuAppExecutablePath(plan.stagingDirectory);
+  await mkdir(path.dirname(appExecutable), { recursive: true, mode: 0o700 });
 
   const artifacts = runtimeArtifactPaths(context.workspaceRoot);
   await copyRuntimeArtifact(artifacts.bridge, path.join(plan.stagingDirectory, "js", "bridge.cjs"));
-  await copyRuntimeArtifact(artifacts.bridgeLauncher, path.join(plan.stagingDirectory, "bin", "Codex Feishu Sync Bridge"), 0o700);
   await copyRuntimeArtifact(context.nodePath, path.join(plan.stagingDirectory, "bin", "Codex Feishu Sync Runtime"), 0o700);
   await copyRuntimeArtifact(artifacts.hook, path.join(plan.stagingDirectory, "js", "hook.js"));
   await copyRuntimeArtifact(artifacts.control, path.join(plan.stagingDirectory, "js", "control.js"));
-  await copyRuntimeArtifact(artifacts.menu, path.join(plan.stagingDirectory, "bin", "CodexFeishuMenu"), 0o700);
+  await copyRuntimeArtifact(artifacts.menu, appExecutable, 0o700);
+  await writeFile(path.join(appBundle, "Contents", "Info.plist"), renderMacOSAppInfoPlist("0.1.0"), { encoding: "utf8", mode: 0o600 });
+  const signingIdentity = process.env.CODEX_FEISHU_CODESIGN_IDENTITY?.trim() ||
+    codeSigningIdentityFromSecurityOutput(await runCapture("security", ["find-identity", "-v", "-p", "codesigning"], context.workspaceRoot));
+  if (signingIdentity === null || signingIdentity.length === 0) {
+    throw new Error("A stable Apple Development code-signing identity is required for persistent macOS folder permissions");
+  }
+  await run("codesign", ["--force", "--options", "runtime", "--timestamp=none", "--sign", signingIdentity, appBundle], context.workspaceRoot);
+  await run("codesign", ["--verify", "--strict", appBundle], context.workspaceRoot);
   await copyRuntimeArtifact(artifacts.keychain, path.join(plan.stagingDirectory, "bin", "codex-feishu-keychain"), 0o700);
   await copyRuntimeArtifact(artifacts.uiSender, path.join(plan.stagingDirectory, "bin", "codex-feishu-ui-send"), 0o700);
   await publishStagedRuntime(plan);
@@ -240,7 +304,7 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
   });
   const menuPlist = renderLaunchAgent({
     label: MENU_LABEL,
-    programArguments: [path.join(plan.currentLink, "bin", "CodexFeishuMenu")],
+    programArguments: [codexFeishuAppExecutablePath(plan.currentLink)],
     stdoutPath: path.join(logsDirectory, "menu.log"),
     stderrPath: path.join(logsDirectory, "menu.error.log"),
     keepAlive: false,
@@ -344,6 +408,20 @@ function run(executable: string, arguments_: string[], cwd: string): Promise<voi
     const child = spawn(executable, arguments_, { cwd, stdio: "inherit" });
     child.once("error", reject);
     child.once("close", (code) => code === 0 ? resolve() : reject(new Error(`${path.basename(executable)} failed (${code ?? "signal"})`)));
+  });
+}
+
+function runCapture(executable: string, arguments_: string[], cwd: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, arguments_, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+    child.once("error", reject);
+    child.once("close", (code) => code === 0
+      ? resolve(Buffer.concat(stdout).toString("utf8"))
+      : reject(new Error(`${path.basename(executable)} failed (${code ?? "signal"}): ${Buffer.concat(stderr).toString("utf8").trim()}`)));
   });
 }
 

@@ -191,6 +191,40 @@ struct FolderPermissionPreflight: Codable, Equatable, Sendable {
         try JSONDecoder().decode(FolderPermissionPreflight.self, from: data)
     }
 
+    static func check(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        readDirectory: (URL) throws -> Void = { url in
+            _ = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+        }
+    ) -> FolderPermissionPreflight {
+        let targets = [
+            (id: "desktop", name: "桌面", url: homeDirectory.appendingPathComponent("Desktop", isDirectory: true)),
+            (id: "documents", name: "文稿", url: homeDirectory.appendingPathComponent("Documents", isDirectory: true)),
+            (id: "downloads", name: "下载", url: homeDirectory.appendingPathComponent("Downloads", isDirectory: true)),
+        ]
+        let folders = targets.map { target -> Folder in
+            do {
+                try readDirectory(target.url)
+                return Folder(id: target.id, name: target.name, status: "granted")
+            } catch {
+                let code = (error as NSError).code
+                let status: String
+                if code == NSFileReadNoPermissionError || code == NSFileWriteNoPermissionError {
+                    status = "denied"
+                } else if code == NSFileNoSuchFileError {
+                    status = "unavailable"
+                } else {
+                    status = "error"
+                }
+                return Folder(id: target.id, name: target.name, status: status)
+            }
+        }
+        return FolderPermissionPreflight(
+            folders: folders,
+            allGranted: folders.allSatisfy { $0.status == "granted" || $0.status == "unavailable" }
+        )
+    }
+
     var deniedNames: [String] {
         folders.filter { $0.status == "denied" || $0.status == "error" }.map(\.name)
     }
@@ -201,7 +235,6 @@ struct FolderPermissionPreflight: Codable, Equatable, Sendable {
 enum MenuAction: Sendable {
     case notification(NotificationMode)
     case authorizeUser
-    case folderPermissions
 }
 
 enum ControlClientError: Error {
@@ -221,7 +254,6 @@ final class ControlClient: @unchecked Sendable {
         switch action {
         case .notification(let mode): return ["notification", mode.rawValue, "--json"]
         case .authorizeUser: return ["authorize-user", "--json"]
-        case .folderPermissions: return ["preflight-folders", "--json"]
         }
     }
 
@@ -258,7 +290,7 @@ final class ControlClient: @unchecked Sendable {
     }
 
     func preflightFolderPermissions() throws -> FolderPermissionPreflight {
-        try FolderPermissionPreflight.parse(run(arguments: Self.arguments(for: .folderPermissions)))
+        FolderPermissionPreflight.check()
     }
 
     func projects() throws -> [ProjectSummary] {

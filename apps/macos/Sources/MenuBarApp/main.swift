@@ -96,7 +96,7 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
                 guard showSuccess || result.shouldNotifyOnLaunch else { return }
                 let text = result.allGranted
                     ? "桌面、文稿和下载目录均可访问。"
-                    : "尚未授权：\(result.deniedNames.joined(separator: "、"))。请在系统设置 → 隐私与安全性 → 文件与文件夹中允许 Codex Feishu Sync Runtime。"
+                    : "尚未授权：\(result.deniedNames.joined(separator: "、"))。请在系统设置 → 隐私与安全性 → 文件与文件夹中允许 Codex Feishu Sync。"
                 await MainActor.run { self?.showMessage(title: "本机目录权限", text: text) }
             } catch {
                 guard showSuccess else { return }
@@ -162,9 +162,13 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
     }
 }
 
-let application = NSApplication.shared
-let applicationDelegate = MenuBarApplication()
-application.delegate = applicationDelegate
-application.setActivationPolicy(.accessory)
-application.run()
-withExtendedLifetime(applicationDelegate) {}
+if let bridgeInvocation = CodexFeishuAppRuntime.bridgeInvocation(arguments: CommandLine.arguments) {
+    exit(CodexFeishuAppRuntime.runBridge(bridgeInvocation))
+} else {
+    let application = NSApplication.shared
+    let applicationDelegate = MenuBarApplication()
+    application.delegate = applicationDelegate
+    application.setActivationPolicy(.accessory)
+    application.run()
+    withExtendedLifetime(applicationDelegate) {}
+}
