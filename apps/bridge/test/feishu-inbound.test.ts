@@ -88,7 +88,8 @@ describe("InboundRunner", () => {
     const store = openStore();
     store.saveThreadModelPreference({ threadId: "thr-1", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast" });
     const codex = new FakeCodex();
-    const createReplyStream = vi.fn(async () => ({ append: vi.fn(async () => undefined), finish: vi.fn(async () => undefined) }));
+    const setStopTurnId = vi.fn(async () => undefined);
+    const createReplyStream = vi.fn(async () => ({ append: vi.fn(async () => undefined), finish: vi.fn(async () => undefined), setStopTurnId }));
     const runner = new InboundRunner({
       store,
       codex,
@@ -104,6 +105,7 @@ describe("InboundRunner", () => {
       sourceMessageId: "om-1",
       turnId: "feishu:om-1",
     }));
+    expect(setStopTurnId).toHaveBeenCalledWith("turn-feishu-1");
     expect(codex.startTurn).toHaveBeenCalledWith(expect.objectContaining({
       threadId: "thr-1",
       clientUserMessageId: "feishu:om-1",

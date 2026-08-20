@@ -57,6 +57,7 @@ export interface DesktopGroupManager {
 export interface DesktopReplyStream {
   append(text: string): Promise<void>;
   finish(): Promise<void>;
+  setStopTurnId?(turnId: string): Promise<void>;
   terminate?(state: "failed" | "interrupted", body: string): Promise<void>;
 }
 

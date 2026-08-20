@@ -18,6 +18,7 @@ export interface RenderReplyCardInput {
   streamingMode?: boolean;
   summary?: string;
   mentionOpenId?: string;
+  stopTurnId?: string;
   redactionMode?: "default" | "secrets-only";
 }
 
@@ -132,6 +133,17 @@ export function renderReplyCard(input: RenderReplyCardInput): ReplyCard {
       { tag: "hr" },
       { tag: "column_set", flex_mode: "none", horizontal_spacing: "8px", columns },
     );
+  }
+  if (!terminal(input.state) && input.stopTurnId !== undefined && /^[A-Za-z0-9_-]+$/u.test(input.stopTurnId)) {
+    elements.push({
+      tag: "action",
+      actions: [{
+        tag: "button",
+        type: "danger",
+        text: { tag: "plain_text", content: "停止任务" },
+        value: { action: "stop", turnId: input.stopTurnId },
+      }],
+    });
   }
   return {
     schema: "2.0",

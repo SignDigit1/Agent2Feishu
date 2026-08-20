@@ -92,6 +92,21 @@ afterEach(() => {
 });
 
 describe("ReplyStream", () => {
+  it("adds the exact running turn stop action and removes it on completion", async () => {
+    const transport = new FakeTransport();
+    const stream = new ReplyStream({ transport, sourceMessageId: "om-source" });
+
+    await stream.setStopTurnId("turn-feishu-1");
+    await stream.append("处理中");
+    const processing = transport.requests.map(cardFromWrite).filter((card) => card !== null).at(-1);
+    expect(JSON.stringify(processing)).toContain('"turnId":"turn-feishu-1"');
+    expect(JSON.stringify(processing)).toContain("停止任务");
+
+    await stream.finish();
+    const completed = transport.requests.map(cardFromWrite).filter((card) => card !== null).at(-1);
+    expect(JSON.stringify(completed)).not.toContain("停止任务");
+  });
+
   it("adds the selected owner mention only when the stream finishes", async () => {
     // Break caught: the processing card mentions early or finish cannot add a user-selected notification.
     const transport = new FakeTransport();

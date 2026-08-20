@@ -133,6 +133,64 @@ describe("FeishuHistoryPoller", () => {
     await poller.close();
   });
 
+  it("recovers rich text, images, and files missed by the WebSocket", async () => {
+    const onMessage = vi.fn(async () => undefined);
+    const base = {
+      chat_id: "oc-active",
+      create_time: "10000",
+      sender: { id: "ou-owner", id_type: "open_id", sender_type: "user" },
+    } as const;
+    const poller = new FeishuHistoryPoller({
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      mappingLookup: { findActiveThreadByChatId: () => ({ threadId: "thr-active", chatId: "oc-active", projectKey: "p-active" }) },
+      listActiveChatIds: () => ["oc-active"],
+      listMessages: vi.fn(async () => ({
+        items: [
+          {
+            ...base,
+            message_id: "om-post",
+            msg_type: "post",
+            body: { content: JSON.stringify({ zh_cn: { title: "检查结果", content: [[{ tag: "text", text: "第一行" }], [{ tag: "img", image_key: "img-post" }]] } }) },
+          },
+          {
+            ...base,
+            message_id: "om-image",
+            msg_type: "image",
+            body: { content: JSON.stringify({ image_key: "img-standalone" }) },
+          },
+          {
+            ...base,
+            message_id: "om-file",
+            msg_type: "file",
+            body: { content: JSON.stringify({ file_key: "file-standalone", file_name: "report.pdf" }) },
+          },
+        ],
+        hasMore: false,
+      })),
+      onMessage,
+      now: () => 10_000,
+      timers: new ManualTimers(),
+    });
+
+    await poller.start();
+    await poller.flush();
+
+    expect(onMessage).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      text: "检查结果\n第一行",
+      attachments: [{ fileKey: "img-post", name: "image", mimeType: "image/*", sizeBytes: null }],
+    }));
+    expect(onMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      text: "",
+      attachments: [{ fileKey: "img-standalone", name: "image", mimeType: "image/*", sizeBytes: null }],
+    }));
+    expect(onMessage).toHaveBeenNthCalledWith(3, expect.objectContaining({
+      text: "",
+      attachments: [{ fileKey: "file-standalone", name: "report.pdf", mimeType: null, sizeBytes: null }],
+    }));
+    await poller.close();
+  });
+
   it("preserves quoted-message context in the history fallback", async () => {
     const onMessage = vi.fn(async () => undefined);
     const resolveQuotedMessage = vi.fn(async () => "历史引用");

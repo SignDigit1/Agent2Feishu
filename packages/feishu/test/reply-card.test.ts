@@ -131,6 +131,32 @@ describe("renderReplyCard", () => {
     expect(JSON.stringify(completed)).not.toContain("task-settings-open");
   });
 
+  it("renders a stop action only while a Feishu-started turn is running", () => {
+    const processing = renderReplyCard({
+      state: "processing",
+      body: "处理中",
+      footer: {},
+      stopTurnId: "turn-feishu-1",
+    });
+    const completed = renderReplyCard({
+      state: "completed",
+      body: "完成",
+      footer: {},
+      stopTurnId: "turn-feishu-1",
+    });
+
+    expect(processing.body.elements.at(-1)).toEqual({
+      tag: "action",
+      actions: [{
+        tag: "button",
+        type: "danger",
+        text: { tag: "plain_text", content: "停止任务" },
+        value: { action: "stop", turnId: "turn-feishu-1" },
+      }],
+    });
+    expect(JSON.stringify(completed)).not.toContain("停止任务");
+  });
+
   it("ends a summary at adjacent CJK sentence punctuation without requiring whitespace", () => {
     // Break caught: Chinese sentences on one line are merged because the boundary parser expects a following space.
     const card = renderReplyCard({ state: "completed", body: "第一句。第二句。", footer: {} });

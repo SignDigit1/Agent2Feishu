@@ -1,4 +1,4 @@
-import type { InboundFeishuMessage } from "@codex-feishu/core/contracts";
+import type { InboundFeishuAttachment, InboundFeishuMessage } from "@codex-feishu/core/contracts";
 import { prependQuotedFeishuMessage } from "@codex-feishu/feishu/channel";
 import { admitMessage, type ActiveChatMappingLookup } from "@codex-feishu/feishu/policy";
 import type { Client } from "@larksuiteoapi/node-sdk";
@@ -130,23 +130,72 @@ function quotedMessageText(item: FeishuHistoryItem): string | null {
   return trimmed.length <= MAX_QUOTED_TEXT_CHARS ? trimmed : `${trimmed.slice(0, MAX_QUOTED_TEXT_CHARS - 1)}…`;
 }
 
-function messageText(item: FeishuHistoryItem, botOpenId: string): string | null {
-  if (item.msg_type !== "text" || typeof item.body?.content !== "string") return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(item.body.content);
-  } catch {
-    return null;
-  }
-  if (!isRecord(parsed) || typeof parsed.text !== "string") return null;
-  let text = parsed.text;
+function stripBotMentions(text: string, item: FeishuHistoryItem, botOpenId: string): string {
   for (const mention of item.mentions ?? []) {
     if (mention.id !== botOpenId || mention.key.length === 0) continue;
     if (!mention.key.startsWith("@")) text = text.split(`@${mention.key}`).join("");
     text = text.split(mention.key).join("");
   }
-  text = text.trim();
-  return text.length === 0 ? null : text;
+  return text.trim();
+}
+
+function attachment(fileKey: unknown, name: unknown, type: "image" | "file"): InboundFeishuAttachment | null {
+  if (typeof fileKey !== "string" || fileKey.length === 0) return null;
+  return {
+    fileKey,
+    name: typeof name === "string" && name.length > 0 ? name : type,
+    mimeType: type === "image" ? "image/*" : null,
+    sizeBytes: null,
+  };
+}
+
+function richTextAttachments(value: unknown): InboundFeishuAttachment[] {
+  const found: InboundFeishuAttachment[] = [];
+  const visit = (candidate: unknown): void => {
+    if (Array.isArray(candidate)) {
+      for (const child of candidate) visit(child);
+      return;
+    }
+    if (!isRecord(candidate)) return;
+    const image = candidate.tag === "img" || candidate.tag === "image"
+      ? attachment(candidate.image_key, candidate.alt, "image")
+      : null;
+    const file = candidate.tag === "file"
+      ? attachment(candidate.file_key, candidate.file_name, "file")
+      : null;
+    if (image !== null) found.push(image);
+    if (file !== null) found.push(file);
+    for (const child of Object.values(candidate)) visit(child);
+  };
+  visit(value);
+  return Array.from(new Map(found.map((item) => [`${item.mimeType ?? "file"}:${item.fileKey}`, item])).values());
+}
+
+function messagePayload(item: FeishuHistoryItem, botOpenId: string): { text: string; attachments: InboundFeishuAttachment[] } | null {
+  if (typeof item.body?.content !== "string") return null;
+  const parsed = parsedContent(item.body.content);
+  if (!isRecord(parsed)) return null;
+  let text = "";
+  let attachments: InboundFeishuAttachment[] = [];
+  if (item.msg_type === "text" && typeof parsed.text === "string") {
+    text = parsed.text;
+  } else if (item.msg_type === "post") {
+    const localized = isRecord(parsed.zh_cn) ? parsed.zh_cn : parsed;
+    const title = typeof localized.title === "string" ? localized.title.trim() : "";
+    const rows = richTextRows(localized.content_v2) ?? richTextRows(localized.content) ?? "";
+    text = [title, rows].filter((part) => part.length > 0).join("\n");
+    attachments = richTextAttachments(localized.content_v2 ?? localized.content);
+  } else if (item.msg_type === "image") {
+    const image = attachment(parsed.image_key, undefined, "image");
+    if (image !== null) attachments.push(image);
+  } else if (item.msg_type === "file") {
+    const file = attachment(parsed.file_key, parsed.file_name, "file");
+    if (file !== null) attachments.push(file);
+  } else {
+    return null;
+  }
+  text = stripBotMentions(text, item, botOpenId);
+  return text.length === 0 && attachments.length === 0 ? null : { text, attachments };
 }
 
 function inboundMessage(
@@ -157,13 +206,13 @@ function inboundMessage(
   const chatId = item.chat_id;
   const senderOpenId = item.sender?.id;
   const createdAt = Number(item.create_time);
-  const text = messageText(item, botOpenId);
+  const payload = messagePayload(item, botOpenId);
   if (
     typeof messageId !== "string" || messageId.length === 0 ||
     typeof chatId !== "string" || chatId.length === 0 ||
     item.sender?.sender_type !== "user" || item.sender.id_type !== "open_id" ||
     typeof senderOpenId !== "string" || senderOpenId.length === 0 ||
-    !Number.isFinite(createdAt) || text === null
+    !Number.isFinite(createdAt) || payload === null
   ) {
     return null;
   }
@@ -172,10 +221,10 @@ function inboundMessage(
     messageId,
     chatId,
     senderOpenId,
-    text,
+    text: payload.text,
     mentionedBot: (item.mentions ?? []).some((mention) => mention.id === botOpenId),
     createdAt,
-    attachments: [],
+    attachments: payload.attachments,
   };
 }
 

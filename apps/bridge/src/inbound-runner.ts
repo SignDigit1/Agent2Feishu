@@ -506,6 +506,7 @@ export class InboundRunner {
         // A delta/completion may have bound and even completed the same
         // provisional association while this RPC response was in flight.
         if (!bound && this.#turnIdFor(intentKey) !== started.turn.id) throw new Error("Lost inbound turn reservation after turn/start");
+        await stream.setStopTurnId?.(started.turn.id);
         await this.#drainEarly(mapping.threadId, started.turn.id);
         return { accepted: true, state: "started", threadId: mapping.threadId, turnId: started.turn.id };
       } catch (error) {

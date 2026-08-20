@@ -442,6 +442,7 @@ export class ReplyStream {
   #terminalPromise: Promise<void> | undefined;
   #lastMutationAt: number | undefined;
   #terminalMentionOpenId: string | undefined;
+  #stopTurnId: string | undefined;
   #redactionMode: "default" | "secrets-only" = "default";
 
   constructor(options: ReplyStreamOptions) {
@@ -467,7 +468,7 @@ export class ReplyStream {
   start(): Promise<void> {
     this.#startPromise ??= this.#enqueue(async () => {
       if (this.#cards.length > 0) return;
-      const card = renderReplyCard({ state: this.#state, body: "", footer: this.#footer, streamingMode: true, redactionMode: this.#redactionMode });
+      const card = renderReplyCard({ state: this.#state, body: "", footer: this.#footer, streamingMode: true, stopTurnId: this.#stopTurnId, redactionMode: this.#redactionMode });
       try {
         await this.#createAndReply(card);
       } catch (error) {
@@ -503,6 +504,13 @@ export class ReplyStream {
       await this.#flushBody();
       if (!this.#fallback) await this.#replaceCards();
     });
+  }
+
+  async setStopTurnId(turnId: string): Promise<void> {
+    if (this.#finished) return;
+    const normalized = turnId.trim();
+    if (!/^[A-Za-z0-9_-]+$/u.test(normalized)) throw new Error("stop turn ID is invalid");
+    this.#stopTurnId = normalized;
   }
 
   async finish(options: ReplyFinishOptions = {}): Promise<void> {
@@ -611,6 +619,7 @@ export class ReplyStream {
         title: titleForChunk(index, total),
         streamingMode: !terminal(this.#state),
         mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
+        stopTurnId: index === 0 ? this.#stopTurnId : undefined,
       });
       const createFits = envelopeBytes(createEnvelope(card)) <= REPLY_TRANSPORT_BUDGET_BYTES;
       const updateFits =
@@ -640,6 +649,7 @@ export class ReplyStream {
             title: titleForChunk(index, chunks.length),
             streamingMode: !terminal(this.#state),
             mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
+            stopTurnId: index === 0 ? this.#stopTurnId : undefined,
           });
           const sequence = this.#nextSequence(this.#cards[index]!.cardId);
           await this.#send({
@@ -656,6 +666,7 @@ export class ReplyStream {
             title: titleForChunk(index, chunks.length),
             streamingMode: !terminal(this.#state),
             mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
+            stopTurnId: index === 0 ? this.#stopTurnId : undefined,
           });
           await this.#createAndReply(card);
         }
@@ -687,6 +698,7 @@ export class ReplyStream {
         title: this.#chunks.length > 1 ? titleForChunk(index, this.#chunks.length) : undefined,
         streamingMode: !terminal(this.#state),
         mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
+        stopTurnId: index === 0 ? this.#stopTurnId : undefined,
       });
       const sequence = this.#nextSequence(this.#cards[index]!.cardId);
       await this.#send({
@@ -703,6 +715,7 @@ export class ReplyStream {
         title: titleForChunk(index, this.#chunks.length),
         streamingMode: !terminal(this.#state),
         mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
+        stopTurnId: index === 0 ? this.#stopTurnId : undefined,
       });
       await this.#createAndReply(card);
     }
