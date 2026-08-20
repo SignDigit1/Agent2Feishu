@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { SyncStore } from "@codex-feishu/core/store";
 
-import { createOfficialApprovalCardUpdater, createOfficialDesktopOutboundSender } from "../src/feishu-outbound.js";
+import {
+  createOfficialApprovalCardUpdater,
+  createOfficialDesktopOutboundSender,
+  createOfficialMessageExistenceChecker,
+  createOfficialTaskSettingsPinner,
+} from "../src/feishu-outbound.js";
 
 describe("official desktop outbound sender", () => {
   it("updates a settings card in place", async () => {
@@ -18,6 +23,53 @@ describe("official desktop outbound sender", () => {
       path: { message_id: "om-settings" },
       data: { content: JSON.stringify(card) },
     });
+  });
+
+  it("checks the persisted card and pins it with the official chat top-notice API", async () => {
+    const get = vi.fn(async () => ({ code: 0, data: { items: [{ message_id: "om-settings", deleted: false }] } }));
+    const putTopNotice = vi.fn(async () => ({ code: 0, data: {} }));
+    const client = { im: { v1: { message: { get }, chatTopNotice: { putTopNotice } } } } as never;
+
+    await expect(createOfficialMessageExistenceChecker(client)("om-settings")).resolves.toBe(true);
+    await createOfficialTaskSettingsPinner(client)({ chatId: "oc-1", messageId: "om-settings" });
+
+    expect(get).toHaveBeenCalledWith({ path: { message_id: "om-settings" } });
+    expect(putTopNotice).toHaveBeenCalledWith({
+      path: { chat_id: "oc-1" },
+      data: { chat_top_notice: [{ action_type: "1", message_id: "om-settings" }] },
+    });
+  });
+
+  it("treats deleted cards as absent but malformed existence responses as unknown", async () => {
+    const deleted = createOfficialMessageExistenceChecker({
+      im: { v1: { message: { get: vi.fn(async () => ({ code: 0, data: { items: [{ message_id: "om-settings", deleted: true }] } })) } } },
+    } as never);
+    const malformed = createOfficialMessageExistenceChecker({
+      im: { v1: { message: { get: vi.fn(async () => ({ code: 0, data: {} })) } } },
+    } as never);
+
+    await expect(deleted("om-settings")).resolves.toBe(false);
+    await expect(malformed("om-settings")).rejects.toThrow("malformed response");
+  });
+
+  it("ensures the persistent settings card before opening the first reply stream", async () => {
+    const order: string[] = [];
+    const ensureTaskSettings = vi.fn(async () => { order.push("settings"); });
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: {
+        create: vi.fn(async () => ({ code: 0, data: { message_id: "om-request" } })),
+        reply: vi.fn(async () => { order.push("reply"); return { code: 0, data: { message_id: "om-card" } }; }),
+      } } },
+      cardkit: { v1: {
+        card: { create: vi.fn(async () => { order.push("card"); return { code: 0, data: { card_id: "card-1" } }; }), update: vi.fn(), settings: vi.fn() },
+        cardElement: { content: vi.fn() },
+      } },
+    } as never, undefined, undefined, { ensureTaskSettings });
+
+    await sender.createReplyStream({ chatId: "oc-1", turnId: "turn-1", sourceMessageId: "om-source", idempotencyKey: "reply-1" });
+
+    expect(ensureTaskSettings).toHaveBeenCalledWith("oc-1");
+    expect(order[0]).toBe("settings");
   });
 
   it("ensures an existing task chat is muted before sending a desktop request", async () => {

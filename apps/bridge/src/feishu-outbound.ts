@@ -32,6 +32,10 @@ export interface DesktopNotificationPolicy {
   onMuteError?(): void;
 }
 
+export interface DesktopReplyLifecycle {
+  ensureTaskSettings(chatId: string): Promise<unknown>;
+}
+
 async function ensureChatMuted(policy: DesktopNotificationPolicy | undefined, chatId: string): Promise<void> {
   try {
     await policy?.ensureChatMuted?.(chatId);
@@ -69,7 +73,7 @@ function cardId(response: unknown): string {
 }
 
 /** Sends a standalone Card JSON 2.0 approval card into a mapped chat. */
-export function createOfficialApprovalCardSender(client: Pick<Client, "im" | "cardkit">): (input: { chatId: string; card: ApprovalCard; idempotencyKey: string }) => Promise<void> {
+export function createOfficialApprovalCardMessageSender(client: Pick<Client, "im" | "cardkit">): (input: { chatId: string; card: ApprovalCard; idempotencyKey: string }) => Promise<{ messageId: string }> {
   return async (input) => {
     const created = await client.cardkit.v1.card.create({ data: { type: "card_json", data: JSON.stringify(input.card) } });
     const id = cardId(created);
@@ -82,7 +86,40 @@ export function createOfficialApprovalCardSender(client: Pick<Client, "im" | "ca
       },
       params: { receive_id_type: "chat_id" },
     });
-    messageId(response);
+    return { messageId: messageId(response) };
+  };
+}
+
+/** Sends a standalone card when the caller does not need its remote message ID. */
+export function createOfficialApprovalCardSender(client: Pick<Client, "im" | "cardkit">): (input: { chatId: string; card: ApprovalCard; idempotencyKey: string }) => Promise<void> {
+  const send = createOfficialApprovalCardMessageSender(client);
+  return async (input) => { await send(input); };
+}
+
+/** Checks a persisted message reference without treating transport errors as absence. */
+export function createOfficialMessageExistenceChecker(client: Pick<Client, "im">): (messageId: string) => Promise<boolean> {
+  return async (persistedMessageId) => {
+    const response = await client.im.v1.message.get({ path: { message_id: persistedMessageId } });
+    const value = response as { code?: unknown; msg?: unknown; data?: { items?: Array<{ message_id?: unknown; deleted?: unknown }> } };
+    if (typeof value.code === "number" && value.code !== 0) {
+      throw new Error(`im.v1.message.get failed (${value.code}): ${typeof value.msg === "string" ? value.msg : "unknown error"}`);
+    }
+    if (!Array.isArray(value.data?.items)) throw new Error("im.v1.message.get returned a malformed response");
+    return value.data.items.some((item) => item.message_id === persistedMessageId && item.deleted !== true);
+  };
+}
+
+/** Pins the task settings message as the chat's top notice. */
+export function createOfficialTaskSettingsPinner(client: Pick<Client, "im">): (input: { chatId: string; messageId: string }) => Promise<void> {
+  return async (input) => {
+    const response = await client.im.v1.chatTopNotice.putTopNotice({
+      path: { chat_id: input.chatId },
+      data: { chat_top_notice: [{ action_type: "1", message_id: input.messageId }] },
+    });
+    const value = response as { code?: unknown; msg?: unknown };
+    if (typeof value.code === "number" && value.code !== 0) {
+      throw new Error(`im.v1.chatTopNotice.putTopNotice failed (${value.code}): ${typeof value.msg === "string" ? value.msg : "unknown error"}`);
+    }
   };
 }
 
@@ -105,6 +142,7 @@ export function createOfficialDesktopOutboundSender(
   client: Pick<Client, "im" | "cardkit">,
   store?: Pick<SyncStore, "claimReplyCardSequence" | "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "recordDesktopMirrorMessage" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
   notificationPolicy?: DesktopNotificationPolicy,
+  lifecycle?: DesktopReplyLifecycle,
 ): DesktopOutboundSender {
   const baseTransport = createOfficialReplyTransport(client);
   const streams = new Map<string, ReplyStream>();
@@ -133,6 +171,7 @@ export function createOfficialDesktopOutboundSender(
       return { messageId: messageId(response) };
     },
     async createReplyStream(input) {
+      await lifecycle?.ensureTaskSettings(input.chatId);
       const transport = createRetryingReplyTransport({
         request: async (request) => {
           await ensureChatMuted(notificationPolicy, input.chatId);

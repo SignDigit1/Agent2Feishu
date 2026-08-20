@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import type { SyncStore } from "@codex-feishu/core/store";
 import {
   renderTaskSettingsCard,
@@ -19,39 +21,65 @@ interface TaskSettingsCodex {
 
 type TaskSettingsStore = Pick<
   SyncStore,
-  "findActiveThreadByChatId" | "findThreadModelPreference" | "saveThreadModelPreference"
+  | "findActiveThreadByChatId"
+  | "findOutboundIntent"
+  | "findThreadModelPreference"
+  | "recordOutboundIntent"
+  | "saveThreadModelPreference"
+  | "setOutboundIntentResult"
 >;
 
 export interface TaskSettingsManagerOptions {
   store: TaskSettingsStore;
   codex: TaskSettingsCodex;
-  sendCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<void>;
+  sendPersistentCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<{ messageId: string }>;
+  messageExists(messageId: string): Promise<boolean>;
+  pinCard(input: { chatId: string; messageId: string }): Promise<void>;
   updateCard(input: { messageId: string; card: ApprovalCard }): Promise<void>;
+  warn?(message: string): void;
 }
 
 export class TaskSettingsManager {
   readonly #store: TaskSettingsStore;
   readonly #codex: TaskSettingsCodex;
-  readonly #sendCard: TaskSettingsManagerOptions["sendCard"];
+  readonly #sendPersistentCard: TaskSettingsManagerOptions["sendPersistentCard"];
+  readonly #messageExists: TaskSettingsManagerOptions["messageExists"];
+  readonly #pinCard: TaskSettingsManagerOptions["pinCard"];
   readonly #updateCard: TaskSettingsManagerOptions["updateCard"];
+  readonly #warn: NonNullable<TaskSettingsManagerOptions["warn"]>;
+  readonly #ensuring = new Map<string, Promise<string | null>>();
 
   constructor(options: TaskSettingsManagerOptions) {
     this.#store = options.store;
     this.#codex = options.codex;
-    this.#sendCard = options.sendCard;
+    this.#sendPersistentCard = options.sendPersistentCard;
+    this.#messageExists = options.messageExists;
+    this.#pinCard = options.pinCard;
     this.#updateCard = options.updateCard;
+    this.#warn = options.warn ?? (() => undefined);
   }
 
   async open(input: { chatId: string; eventId: string }): Promise<void> {
+    const messageId = await this.ensureForReply({ chatId: input.chatId });
+    if (messageId === null) return;
     const mapping = this.#store.findActiveThreadByChatId(input.chatId);
     if (mapping === null) return;
     const models = await this.#models();
     const preference = this.#store.findThreadModelPreference(mapping.threadId);
-    await this.#sendCard({
-      chatId: input.chatId,
-      idempotencyKey: `task-settings:${input.eventId}`,
+    await this.#updateCard({
+      messageId,
       card: this.#card(models, preference?.model ?? null, preference?.reasoningEffort ?? null, preference?.serviceTier ?? null),
     });
+  }
+
+  ensureForReply(input: { chatId: string }): Promise<string | null> {
+    const existing = this.#ensuring.get(input.chatId);
+    if (existing !== undefined) return existing;
+    const ensuring = this.#ensureForReply(input.chatId).finally(() => {
+      if (this.#ensuring.get(input.chatId) === ensuring) this.#ensuring.delete(input.chatId);
+    });
+    this.#ensuring.set(input.chatId, ensuring);
+    return ensuring;
   }
 
   async previewModel(input: { chatId: string; messageId: string; model: string }): Promise<void> {
@@ -141,4 +169,58 @@ export class TaskSettingsManager {
     } while (true);
     return models.sort((left, right) => Number(right.isDefault) - Number(left.isDefault));
   }
+
+  async #ensureForReply(chatId: string): Promise<string | null> {
+    const mapping = this.#store.findActiveThreadByChatId(chatId);
+    if (mapping === null) return null;
+    const intentKey = `task-settings-card:${createHash("sha256").update(chatId).digest("hex")}`;
+    const existingIntent = this.#store.findOutboundIntent(intentKey);
+    const existingResult = persistentCardResult(existingIntent?.result);
+    if (existingResult !== null) {
+      try {
+        if (await this.#messageExists(existingResult.messageId)) {
+          if (!existingResult.pinned) await this.#tryPin(chatId, existingResult.messageId, intentKey);
+          return existingResult.messageId;
+        }
+      } catch (error) {
+        this.#warn(`Task settings card existence check failed; preserving the existing card reference: ${errorMessage(error)}`);
+        return existingResult.messageId;
+      }
+    }
+
+    if (existingIntent === null) {
+      this.#store.recordOutboundIntent({ idempotencyKey: intentKey, kind: "task-settings-card", payload: { chatId } });
+    }
+    const models = await this.#models();
+    const preference = this.#store.findThreadModelPreference(mapping.threadId);
+    const sent = await this.#sendPersistentCard({
+      chatId,
+      idempotencyKey: `task-settings:${existingResult?.messageId ?? "initial"}:${intentKey}`,
+      card: this.#card(models, preference?.model ?? null, preference?.reasoningEffort ?? null, preference?.serviceTier ?? null),
+    });
+    this.#store.setOutboundIntentResult(intentKey, { messageId: sent.messageId, pinned: false });
+    await this.#tryPin(chatId, sent.messageId, intentKey);
+    return sent.messageId;
+  }
+
+  async #tryPin(chatId: string, messageId: string, intentKey: string): Promise<void> {
+    try {
+      await this.#pinCard({ chatId, messageId });
+      this.#store.setOutboundIntentResult(intentKey, { messageId, pinned: true });
+    } catch (error) {
+      this.#warn(`Unable to pin the task settings card; reply delivery continues: ${errorMessage(error)}`);
+    }
+  }
+}
+
+function persistentCardResult(value: unknown): { messageId: string; pinned: boolean } | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const result = value as { messageId?: unknown; pinned?: unknown };
+  return typeof result.messageId === "string" && result.messageId.length > 0
+    ? { messageId: result.messageId, pinned: result.pinned === true }
+    : null;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "unknown error";
 }

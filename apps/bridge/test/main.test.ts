@@ -559,7 +559,8 @@ describe("startProductionBridge", () => {
     const appendPending = new Promise<void>((resolve) => { releaseAppend = resolve; });
     let releaseFinish!: () => void;
     const finishPending = new Promise<void>((resolve) => { releaseFinish = resolve; });
-    const cardCreate = vi.fn(async () => {
+    const cardCreate = vi.fn(async (input: { data?: { data?: string } }) => {
+      if (input.data?.data?.includes("任务设置")) return { code: 0, data: { card_id: "card-task-settings" } };
       await appendPending;
       return { code: 230099, msg: "invalid card schema" };
     });
@@ -569,7 +570,10 @@ describe("startProductionBridge", () => {
       return { code: 0, data: { message_id: "om-reply-1" } };
     });
     const client = {
-      im: { v1: { message: { create: vi.fn(), reply: messageReply } } },
+      im: { v1: {
+        message: { create: vi.fn(async () => ({ code: 0, data: { message_id: "om-task-settings" } })), reply: messageReply },
+        chatTopNotice: { putTopNotice: vi.fn(async () => ({ code: 0, data: {} })) },
+      } },
       cardkit: {
         v1: {
           card: { create: cardCreate, update: vi.fn(), settings: vi.fn() },
@@ -589,6 +593,10 @@ describe("startProductionBridge", () => {
       }),
       readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
       listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
+      listModels: vi.fn(async () => ({ data: [{
+        model: "gpt-default", displayName: "Default", isDefault: true, hidden: false,
+        supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
+      }], nextCursor: null })),
       resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
       startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
       interruptTurn: vi.fn(async () => ({})),
@@ -632,7 +640,7 @@ describe("startProductionBridge", () => {
       await messageHandler?.({ eventId: "evt-1", messageId: "om-1", chatId: "oc-1", senderOpenId: "ou-owner", text: "run", mentionedBot: true, createdAt: 1, attachments: [] });
 
       notificationHandler?.({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-1", delta: "partial" } });
-      await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledTimes(2));
       notificationHandler?.({ method: "turn/completed", params: { threadId: "thr-1", turn: { id: "turn-1" } } });
       closing = bridge.close();
       await vi.waitFor(() => expect(unsubscribe).toHaveBeenCalledOnce());
@@ -679,13 +687,17 @@ describe("startProductionBridge", () => {
     const handlerError = new Error("notification append failed");
     let rejectAppend!: () => void;
     const appendPending = new Promise<void>((resolve) => { rejectAppend = resolve; });
-    const cardCreate = vi.fn(async () => {
+    const cardCreate = vi.fn(async (input: { data?: { data?: string } }) => {
+      if (input.data?.data?.includes("任务设置")) return { code: 0, data: { card_id: "card-task-settings" } };
       await appendPending;
       order.push("notification-reject");
       throw handlerError;
     });
     const client = {
-      im: { v1: { message: { create: vi.fn(), reply: vi.fn() } } },
+      im: { v1: {
+        message: { create: vi.fn(async () => ({ code: 0, data: { message_id: "om-task-settings" } })), reply: vi.fn() },
+        chatTopNotice: { putTopNotice: vi.fn(async () => ({ code: 0, data: {} })) },
+      } },
       cardkit: {
         v1: {
           card: { create: cardCreate, update: vi.fn(), settings: vi.fn() },
@@ -705,6 +717,10 @@ describe("startProductionBridge", () => {
       }),
       readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
       listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
+      listModels: vi.fn(async () => ({ data: [{
+        model: "gpt-default", displayName: "Default", isDefault: true, hidden: false,
+        supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
+      }], nextCursor: null })),
       resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
       startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
       interruptTurn: vi.fn(async () => ({})),
@@ -745,7 +761,7 @@ describe("startProductionBridge", () => {
       });
       await messageHandler?.({ eventId: "evt-1", messageId: "om-1", chatId: "oc-1", senderOpenId: "ou-owner", text: "run", mentionedBot: true, createdAt: 1, attachments: [] });
       notificationHandler?.({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-1", delta: "partial" } });
-      await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledTimes(2));
 
       closing = bridge.close();
       await vi.waitFor(() => expect(unsubscribe).toHaveBeenCalledOnce());
@@ -929,6 +945,10 @@ describe("startProductionBridge", () => {
       onNotification: vi.fn((handler: (notification: unknown) => void) => { notificationHandler = handler; return unsubscribe; }),
       readThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", name: null, preview: "", source: "vscode", status: { type: "idle" } } })),
       listThreads: vi.fn(async () => ({ data: [], nextCursor: null })),
+      listModels: vi.fn(async () => ({ data: [{
+        model: "gpt-default", displayName: "Default", isDefault: true, hidden: false,
+        supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
+      }], nextCursor: null })),
       resumeThread: vi.fn(async () => ({ thread: { id: "thr-1", cwd: "/repo", status: { type: "idle" } } })),
       startTurn: vi.fn(async () => ({ turn: { id: "turn-1" } })),
       interruptTurn: vi.fn(async () => ({})),
@@ -945,7 +965,25 @@ describe("startProductionBridge", () => {
       installationNonce: "0123456789abcdef0123456789abcdef", ownerOpenId: "ou-owner", botOpenId: "ou-bot",
       credentials: { appId: "app-id", appSecret: "app-secret" },
       paths: { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: root },
-      startAppServer: async () => appServer as never, probeCompatibility: async () => ({ mode: "full" }), createClient: (() => ({ im: {}, cardkit: {} })) as never,
+      startAppServer: async () => appServer as never,
+      probeCompatibility: async () => ({ mode: "full" }),
+      createClient: (() => ({
+        im: { v1: {
+          message: {
+            create: vi.fn(async () => ({ code: 0, data: { message_id: "om-task-settings" } })),
+            reply: vi.fn(async () => ({ code: 0, data: { message_id: "om-reply" } })),
+          },
+          chatTopNotice: { putTopNotice: vi.fn(async () => ({ code: 0, data: {} })) },
+        } },
+        cardkit: { v1: {
+          card: {
+            create: vi.fn(async () => ({ code: 0, data: { card_id: "card-1" } })),
+            update: vi.fn(async () => ({ code: 0, data: {} })),
+            settings: vi.fn(async () => ({ code: 0, data: {} })),
+          },
+          cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) },
+        } },
+      })) as never,
       createChannel: createChannel as never,
       startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: { onNotification: desktopNotification }, close: async () => { await bridgeClose(); await input.onClose?.(); } })) as never,
     });

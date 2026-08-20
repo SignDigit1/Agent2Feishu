@@ -17,7 +17,16 @@ import {
 } from "@codex-feishu/feishu/media";
 import { Client, type Logger } from "@larksuiteoapi/node-sdk";
 
-import { createOfficialApprovalCardSender, createOfficialApprovalCardUpdater, createOfficialDesktopOutboundSender, isDesktopMirrorText, markDesktopMirrorText } from "./feishu-outbound.js";
+import {
+  createOfficialApprovalCardMessageSender,
+  createOfficialApprovalCardSender,
+  createOfficialApprovalCardUpdater,
+  createOfficialDesktopOutboundSender,
+  createOfficialMessageExistenceChecker,
+  createOfficialTaskSettingsPinner,
+  isDesktopMirrorText,
+  markDesktopMirrorText,
+} from "./feishu-outbound.js";
 import { ApprovalManager } from "./approvals.js";
 import { InboundRunner } from "./inbound-runner.js";
 import { createHookIpcServer, type HookIpcServer } from "./ipc/server.js";
@@ -266,6 +275,17 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       ownerOpenId: options.ownerOpenId,
       warn: options.warn,
     });
+    const sendApprovalCard = createOfficialApprovalCardSender(client);
+    const updateApprovalCard = createOfficialApprovalCardUpdater(client);
+    const taskSettings = new TaskSettingsManager({
+      store,
+      codex: appServer,
+      sendPersistentCard: createOfficialApprovalCardMessageSender(client),
+      messageExists: createOfficialMessageExistenceChecker(client),
+      pinCard: createOfficialTaskSettingsPinner(client),
+      updateCard: updateApprovalCard,
+      warn: options.warn,
+    });
     const sender = createOfficialDesktopOutboundSender(client, store, {
       ownerOpenId: options.ownerOpenId,
       shouldMentionOwner: () => shouldMentionOwner(options.notificationMode ?? "smart", options.readLockState),
@@ -273,9 +293,9 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       sendDesktopRequestAsUser: options.userAuth === undefined ? undefined : (input) =>
         options.userAuth!.sendTextMessage(input.chatId, markDesktopMirrorText(input.text), input.uuid),
       onMuteError: () => options.warn?.("Unable to mute the Feishu task chat; message delivery continues"),
+    }, {
+      ensureTaskSettings: (chatId) => taskSettings.ensureForReply({ chatId }),
     });
-    const sendApprovalCard = createOfficialApprovalCardSender(client);
-    const updateApprovalCard = createOfficialApprovalCardUpdater(client);
     const resolveQuotedMessage = createOfficialFeishuQuotedMessageResolver(client);
     // Acquire/start the process-singleton Hook IPC first. Inbound recovery
     // below then has the same lifetime boundary as the owning bridge process.
@@ -303,7 +323,6 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       inbound: inboundRunner,
       sendCard: sendApprovalCard,
     });
-    const taskSettings = new TaskSettingsManager({ store, codex: appServer, sendCard: sendApprovalCard, updateCard: updateApprovalCard });
     approvalManager = new ApprovalManager({
       store,
       ownerOpenId: options.ownerOpenId,

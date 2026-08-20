@@ -29,17 +29,35 @@ async function harness() {
       supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
     },
   ], nextCursor: null }));
-  const sendCard = vi.fn(async () => undefined);
+  const sendPersistentCard = vi.fn(async () => ({ messageId: "om-settings" }));
+  const messageExists = vi.fn(async () => true);
+  const pinCard = vi.fn(async () => undefined);
   const updateCard = vi.fn(async () => undefined);
-  return { store, listModels, sendCard, updateCard, manager: new TaskSettingsManager({ store, codex: { listModels }, sendCard, updateCard }) };
+  return {
+    store,
+    listModels,
+    sendPersistentCard,
+    messageExists,
+    pinCard,
+    updateCard,
+    manager: new TaskSettingsManager({
+      store,
+      codex: { listModels },
+      sendPersistentCard,
+      messageExists,
+      pinCard,
+      updateCard,
+    }),
+  };
 }
 
 describe("TaskSettingsManager", () => {
   it("opens a dynamic model picker for the mapped task", async () => {
-    const { store, listModels, sendCard, manager } = await harness();
+    const { store, listModels, sendPersistentCard, updateCard, manager } = await harness();
     await manager.open({ chatId: "oc-1", eventId: "evt-open" });
     expect(listModels).toHaveBeenCalledWith({ cursor: null, limit: 100, includeHidden: false });
-    const serialized = JSON.stringify(sendCard.mock.calls[0]?.[0].card);
+    expect(sendPersistentCard).toHaveBeenCalledOnce();
+    const serialized = JSON.stringify(updateCard.mock.calls[0]?.[0].card);
     expect(serialized).toContain("Smart");
     expect(serialized).toContain("Fast");
     expect(serialized).toContain("推理强度");
@@ -49,10 +67,9 @@ describe("TaskSettingsManager", () => {
   });
 
   it("previews model-dependent options and saves all settings by updating one card", async () => {
-    const { store, sendCard, updateCard, manager } = await harness();
+    const { store, updateCard, manager } = await harness();
     await manager.previewModel({ chatId: "oc-1", messageId: "om-settings", model: "made-up" });
     expect(store.findThreadModelPreference("thr-1")).toBeNull();
-    expect(sendCard).not.toHaveBeenCalled();
     expect(updateCard).not.toHaveBeenCalled();
 
     await manager.previewModel({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast" });
@@ -63,7 +80,79 @@ describe("TaskSettingsManager", () => {
     await manager.save({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast", effort: "high", serviceTier: "fast" });
     expect(store.findThreadModelPreference("thr-1")).toMatchObject({ model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast" });
     expect(JSON.stringify(updateCard.mock.calls[1]?.[0].card)).toContain("设置已保存");
-    expect(sendCard).not.toHaveBeenCalled();
     store.close();
+  });
+
+  it("creates and pins one persistent settings card before the first reply", async () => {
+    const { store, sendPersistentCard, messageExists, pinCard, manager } = await harness();
+
+    await Promise.all([
+      manager.ensureForReply({ chatId: "oc-1" }),
+      manager.ensureForReply({ chatId: "oc-1" }),
+    ]);
+    await manager.ensureForReply({ chatId: "oc-1" });
+
+    expect(sendPersistentCard).toHaveBeenCalledOnce();
+    expect(pinCard).toHaveBeenCalledOnce();
+    expect(pinCard).toHaveBeenCalledWith({ chatId: "oc-1", messageId: "om-settings" });
+    expect(messageExists).toHaveBeenCalledWith("om-settings");
+    store.close();
+  });
+
+  it("recreates the persistent settings card only when Feishu confirms it is gone", async () => {
+    const { store, sendPersistentCard, messageExists, pinCard, manager } = await harness();
+    await manager.ensureForReply({ chatId: "oc-1" });
+    messageExists.mockResolvedValueOnce(false);
+    sendPersistentCard.mockResolvedValueOnce({ messageId: "om-replacement" });
+
+    await manager.ensureForReply({ chatId: "oc-1" });
+
+    expect(sendPersistentCard).toHaveBeenCalledTimes(2);
+    expect(sendPersistentCard.mock.calls[1]?.[0].idempotencyKey).toContain("om-settings");
+    expect(pinCard).toHaveBeenLastCalledWith({ chatId: "oc-1", messageId: "om-replacement" });
+    store.close();
+  });
+
+  it("does not duplicate the card when existence checking is temporarily unavailable", async () => {
+    const warn = vi.fn();
+    const state = await harness();
+    const manager = new TaskSettingsManager({
+      store: state.store,
+      codex: { listModels: state.listModels },
+      sendPersistentCard: state.sendPersistentCard,
+      messageExists: vi.fn(async () => { throw new Error("temporary Feishu failure"); }),
+      pinCard: state.pinCard,
+      updateCard: state.updateCard,
+      warn,
+    });
+    await manager.ensureForReply({ chatId: "oc-1" });
+    await manager.ensureForReply({ chatId: "oc-1" });
+
+    expect(state.sendPersistentCard).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("existence check"));
+    state.store.close();
+  });
+
+  it("retries pinning without sending a second card", async () => {
+    const state = await harness();
+    state.pinCard.mockRejectedValueOnce(new Error("missing top-notice permission"));
+    const warn = vi.fn();
+    const manager = new TaskSettingsManager({
+      store: state.store,
+      codex: { listModels: state.listModels },
+      sendPersistentCard: state.sendPersistentCard,
+      messageExists: state.messageExists,
+      pinCard: state.pinCard,
+      updateCard: state.updateCard,
+      warn,
+    });
+
+    await manager.ensureForReply({ chatId: "oc-1" });
+    await manager.ensureForReply({ chatId: "oc-1" });
+
+    expect(state.sendPersistentCard).toHaveBeenCalledOnce();
+    expect(state.pinCard).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Unable to pin"));
+    state.store.close();
   });
 });
