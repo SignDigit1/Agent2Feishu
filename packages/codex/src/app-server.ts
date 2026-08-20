@@ -30,6 +30,7 @@ const STABLE_SERVER_NOTIFICATION_METHODS = new Set([
   "thread/archived",
   "thread/unarchived",
   "thread/name/updated",
+  "thread/settings/updated",
   "serverRequest/resolved",
 ]);
 
@@ -48,6 +49,7 @@ type StableServerNotificationMethod =
   | "thread/archived"
   | "thread/unarchived"
   | "thread/name/updated"
+  | "thread/settings/updated"
   | "serverRequest/resolved";
 
 type StableApprovalMethod =

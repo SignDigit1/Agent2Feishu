@@ -277,6 +277,17 @@ describe("CodexAppServer", () => {
       params: { threadId: "thr-1", threadName: "Renamed task" },
     });
     fake.emitLine({
+      method: "thread/settings/updated",
+      params: {
+        threadId: "thr-1",
+        threadSettings: {
+          model: "gpt-5.6-sol",
+          effort: "high",
+          serviceTier: "priority",
+        },
+      },
+    });
+    fake.emitLine({
       method: "serverRequest/resolved",
       params: { threadId: "thr-1", requestId: "approval-0" },
     });
@@ -313,6 +324,7 @@ describe("CodexAppServer", () => {
       "thread/archived",
       "thread/unarchived",
       "thread/name/updated",
+      "thread/settings/updated",
       "serverRequest/resolved",
       "item/commandExecution/requestApproval",
     ]);
@@ -338,7 +350,7 @@ describe("CodexAppServer", () => {
 
     unsubscribe();
     fake.emitLine({ method: "thread/archived", params: { threadId: "thr-1" } });
-    expect(notifications).toHaveLength(8);
+    expect(notifications).toHaveLength(9);
     server.stop();
   });
 

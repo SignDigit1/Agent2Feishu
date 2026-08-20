@@ -31,6 +31,7 @@ interface CurrentTaskSettings {
 type TaskSettingsStore = Pick<
   SyncStore,
   | "findActiveThreadByChatId"
+  | "findThreadChatMapping"
   | "findOutboundIntent"
   | "findThreadModelPreference"
   | "recordOutboundIntent"
@@ -46,6 +47,7 @@ export interface TaskSettingsManagerOptions {
   pinCard(input: { chatId: string; messageId: string }): Promise<void>;
   updateCard(input: { messageId: string; card: ApprovalCard }): Promise<void>;
   warn?(message: string): void;
+  settingsDebounceMs?: number;
 }
 
 export class TaskSettingsManager {
@@ -56,7 +58,11 @@ export class TaskSettingsManager {
   readonly #pinCard: TaskSettingsManagerOptions["pinCard"];
   readonly #updateCard: TaskSettingsManagerOptions["updateCard"];
   readonly #warn: NonNullable<TaskSettingsManagerOptions["warn"]>;
+  readonly #settingsDebounceMs: number;
   readonly #ensuring = new Map<string, Promise<string | null>>();
+  readonly #settingsTimers = new Map<string, NodeJS.Timeout>();
+  readonly #settingsInflight = new Set<Promise<void>>();
+  readonly #pendingSettings = new Map<string, CurrentTaskSettings>();
 
   constructor(options: TaskSettingsManagerOptions) {
     this.#store = options.store;
@@ -66,6 +72,7 @@ export class TaskSettingsManager {
     this.#pinCard = options.pinCard;
     this.#updateCard = options.updateCard;
     this.#warn = options.warn ?? (() => undefined);
+    this.#settingsDebounceMs = options.settingsDebounceMs ?? 300;
   }
 
   async open(input: { chatId: string; eventId: string }): Promise<void> {
@@ -80,6 +87,45 @@ export class TaskSettingsManager {
     });
     this.#ensuring.set(input.chatId, ensuring);
     return ensuring;
+  }
+
+  onSettingsUpdated(input: { threadId: string; model: string; reasoningEffort: string | null; serviceTier: string | null }): void {
+    const mapping = this.#store.findThreadChatMapping(input.threadId);
+    if (mapping === null || mapping.state !== "active" || input.model.trim() === "") return;
+    this.#store.saveThreadModelPreference({
+      threadId: input.threadId,
+      model: input.model,
+      reasoningEffort: input.reasoningEffort,
+      serviceTier: input.serviceTier,
+    });
+    this.#pendingSettings.set(input.threadId, {
+      model: input.model,
+      reasoningEffort: input.reasoningEffort,
+      serviceTier: input.serviceTier,
+    });
+    const previous = this.#settingsTimers.get(input.threadId);
+    if (previous !== undefined) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      this.#settingsTimers.delete(input.threadId);
+      const settings = this.#pendingSettings.get(input.threadId);
+      this.#pendingSettings.delete(input.threadId);
+      if (settings === undefined) return;
+      const updating = this.#refreshExistingCard(input.threadId, settings).catch((error: unknown) => {
+        this.#warn(`Unable to apply the current Codex task settings to Feishu: ${errorMessage(error)}`);
+      }).finally(() => {
+        this.#settingsInflight.delete(updating);
+      });
+      this.#settingsInflight.add(updating);
+    }, this.#settingsDebounceMs);
+    timer.unref?.();
+    this.#settingsTimers.set(input.threadId, timer);
+  }
+
+  async close(): Promise<void> {
+    for (const timer of this.#settingsTimers.values()) clearTimeout(timer);
+    this.#settingsTimers.clear();
+    this.#pendingSettings.clear();
+    await Promise.allSettled([...this.#settingsInflight]);
   }
 
   async previewModel(input: { chatId: string; messageId: string; model: string }): Promise<void> {
@@ -223,6 +269,18 @@ export class TaskSettingsManager {
       this.#warn(`Unable to read the current Codex task settings: ${errorMessage(error)}`);
       return null;
     }
+  }
+
+  async #refreshExistingCard(threadId: string, current: CurrentTaskSettings): Promise<void> {
+    const mapping = this.#store.findThreadChatMapping(threadId);
+    if (mapping === null || mapping.state !== "active") return;
+    const intentKey = `task-settings-card:${createHash("sha256").update(mapping.chatId).digest("hex")}`;
+    const existing = persistentCardResult(this.#store.findOutboundIntent(intentKey)?.result);
+    if (existing === null) return;
+    await this.#updateCard({
+      messageId: existing.messageId,
+      card: this.#card(await this.#models(), current.model, current.reasoningEffort, current.serviceTier),
+    });
   }
 
   async #tryPin(chatId: string, messageId: string, intentKey: string): Promise<void> {

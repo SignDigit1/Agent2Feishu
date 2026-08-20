@@ -206,6 +206,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   let running: RunningBridge | undefined;
   let acceptingNotifications = true;
   let approvalManager: ApprovalManager | undefined;
+  let taskSettings: TaskSettingsManager | undefined;
   const notificationHandlers = new Set<Promise<void>>();
   const notificationFailures: unknown[] = [];
   let cleanup: Promise<void> | undefined;
@@ -223,6 +224,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       acceptingNotifications = false;
       await collect(() => unsubscribe?.());
       await Promise.allSettled([...notificationHandlers]);
+      await collect(() => taskSettings?.close());
       await collect(() => approvalManager?.close());
       failures.push(...notificationFailures);
       databaseMaintenance.close();
@@ -277,7 +279,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
     });
     const sendApprovalCard = createOfficialApprovalCardSender(client);
     const updateApprovalCard = createOfficialApprovalCardUpdater(client);
-    const taskSettings = new TaskSettingsManager({
+    taskSettings = new TaskSettingsManager({
       store,
       codex: appServer,
       sendPersistentCard: createOfficialApprovalCardMessageSender(client),
@@ -294,7 +296,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
         options.userAuth!.sendTextMessage(input.chatId, markDesktopMirrorText(input.text), input.uuid),
       onMuteError: () => options.warn?.("Unable to mute the Feishu task chat; message delivery continues"),
     }, {
-      ensureTaskSettings: (chatId) => taskSettings.ensureForReply({ chatId }),
+      ensureTaskSettings: (chatId) => taskSettings!.ensureForReply({ chatId }),
     });
     const resolveQuotedMessage = createOfficialFeishuQuotedMessageResolver(client);
     // Acquire/start the process-singleton Hook IPC first. Inbound recovery
@@ -358,6 +360,14 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
         await running!.orchestrator.onNotification(notification);
         await inboundRunner.onNotification(notification);
         await approvalManager!.onNotification(notification);
+        if (notification.method === "thread/settings/updated") {
+          taskSettings!.onSettingsUpdated({
+            threadId: notification.params.threadId,
+            model: notification.params.threadSettings.model,
+            reasoningEffort: notification.params.threadSettings.effort,
+            serviceTier: notification.params.threadSettings.serviceTier,
+          });
+        }
       });
       notificationHandlers.add(handling);
       void handling.then(
@@ -396,17 +406,17 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
             return;
           }
           if (value?.action === "task-settings-open") {
-            await taskSettings.open({ chatId: action.chatId, eventId: action.eventId });
+            await taskSettings!.open({ chatId: action.chatId, eventId: action.eventId });
             return;
           }
           if (value?.action === "task-model-preview") {
             if (typeof value.option !== "string") return;
-            await taskSettings.previewModel({ chatId: action.chatId, messageId: action.messageId, model: value.option });
+            await taskSettings!.previewModel({ chatId: action.chatId, messageId: action.messageId, model: value.option });
             return;
           }
           if (value?.action === "task-settings-save") {
             if (typeof value.model !== "string") return;
-            await taskSettings.save({
+            await taskSettings!.save({
               chatId: action.chatId,
               messageId: action.messageId,
               model: value.model,

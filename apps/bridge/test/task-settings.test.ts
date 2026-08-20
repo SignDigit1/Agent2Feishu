@@ -144,6 +144,33 @@ describe("TaskSettingsManager", () => {
     store.close();
   });
 
+  it("debounces desktop setting changes and updates the existing card in place", async () => {
+    vi.useFakeTimers();
+    try {
+      const state = await harness();
+      await state.manager.ensureForReply({ chatId: "oc-1" });
+      state.updateCard.mockClear();
+
+      state.manager.onSettingsUpdated({ threadId: "thr-1", model: "gpt-smart", reasoningEffort: "medium", serviceTier: "standard" });
+      state.manager.onSettingsUpdated({ threadId: "thr-1", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast" });
+      expect(state.updateCard).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(300);
+
+      expect(state.updateCard).toHaveBeenCalledOnce();
+      expect(state.updateCard).toHaveBeenCalledWith(expect.objectContaining({ messageId: "om-settings" }));
+      const serialized = JSON.stringify(state.updateCard.mock.calls[0]?.[0].card);
+      expect(serialized).toContain("模型：Fast");
+      expect(serialized).toContain("推理强度：高");
+      expect(serialized).toContain("推理速度：快速");
+      expect(state.store.findThreadModelPreference("thr-1")).toMatchObject({ model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast" });
+      await state.manager.close();
+      state.store.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("recreates the persistent settings card only when Feishu confirms it is gone", async () => {
     const { store, sendPersistentCard, messageExists, pinCard, manager } = await harness();
     await manager.ensureForReply({ chatId: "oc-1" });
