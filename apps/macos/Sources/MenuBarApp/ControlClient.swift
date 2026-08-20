@@ -199,9 +199,6 @@ struct FolderPermissionPreflight: Codable, Equatable, Sendable {
 }
 
 enum MenuAction: Sendable {
-    case pause
-    case resume
-    case redactedLogs
     case notification(NotificationMode)
     case authorizeUser
     case folderPermissions
@@ -222,9 +219,6 @@ final class ControlClient: @unchecked Sendable {
 
     static func arguments(for action: MenuAction) -> [String] {
         switch action {
-        case .pause: return ["pause", "--json"]
-        case .resume: return ["resume", "--json"]
-        case .redactedLogs: return ["doctor", "--logs", "--redacted"]
         case .notification(let mode): return ["notification", mode.rawValue, "--json"]
         case .authorizeUser: return ["authorize-user", "--json"]
         case .folderPermissions: return ["preflight-folders", "--json"]

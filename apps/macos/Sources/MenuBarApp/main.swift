@@ -18,14 +18,11 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         menu.addItem(statusMenuItem)
         menu.addItem(.separator())
         add("配置机器人…", action: #selector(configureBot))
-        add("暂停同步", action: #selector(pause))
-        add("恢复同步", action: #selector(resume))
         addNotificationMenu()
         add("重新授权飞书用户身份…", action: #selector(authorizeUser))
         add("检查本机目录权限…", action: #selector(checkFolderPermissions))
         add("项目设置", action: #selector(projectSettings))
         add("权限设置", action: #selector(permissionSettings))
-        add("查看脱敏日志", action: #selector(redactedLogs))
         menu.addItem(.separator())
         add("退出", action: #selector(quit))
         statusItem.menu = menu
@@ -81,9 +78,7 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func pause() { invoke(.pause) }
     @objc private func configureBot() { setupWindowController.present() }
-    @objc private func resume() { invoke(.resume) }
     @objc private func selectNotification(_ sender: NSMenuItem) {
         guard let rawValue = sender.representedObject as? String, let mode = NotificationMode(rawValue: rawValue) else { return }
         invoke(.notification(mode))
@@ -111,7 +106,6 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
     }
     @objc private func projectSettings() { presentProjectPicker(kind: .openChat) }
     @objc private func permissionSettings() { presentProjectPicker(kind: .permissions) }
-    @objc private func redactedLogs() { invoke(.redactedLogs) }
     @objc private func quit() { NSApplication.shared.terminate(nil) }
 
     private enum ProjectPickerKind { case openChat, permissions }

@@ -21,9 +21,6 @@ final class ControlClientTests: XCTestCase {
 
     func testMenuActionsMapToControlCLIWithoutCredentials() throws {
         // Break caught: passing App Secret to the menu process or invoking the wrong control operation.
-        XCTAssertEqual(ControlClient.arguments(for: .pause), ["pause", "--json"])
-        XCTAssertEqual(ControlClient.arguments(for: .resume), ["resume", "--json"])
-        XCTAssertEqual(ControlClient.arguments(for: .redactedLogs), ["doctor", "--logs", "--redacted"])
         XCTAssertEqual(ControlClient.arguments(for: .notification(.smart)), ["notification", "smart", "--json"])
         XCTAssertEqual(ControlClient.arguments(for: .notification(.always)), ["notification", "always", "--json"])
         XCTAssertEqual(ControlClient.arguments(for: .notification(.never)), ["notification", "never", "--json"])
