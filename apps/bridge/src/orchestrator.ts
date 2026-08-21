@@ -103,6 +103,8 @@ interface UiOriginPayload {
   delivery: "ui";
 }
 
+const INTERRUPTED_CARD_RECOVERY_WINDOW_MS = 15 * 60 * 1_000;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -482,7 +484,11 @@ export class DesktopOutboundOrchestrator {
       if (turn.status !== "interrupted") continue;
       const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${turn.id}`);
       const terminal = this.#store.findOutboundIntent(`desktop-terminal:${thread.id}:${turn.id}:interrupted`);
-      if (processing?.state !== "completed" || terminal?.state === "completed") continue;
+      if (
+        processing?.state !== "completed" ||
+        processing.createdAt < this.#now() - INTERRUPTED_CARD_RECOVERY_WINDOW_MS ||
+        terminal?.state === "completed"
+      ) continue;
       try {
         await this.#completeTerminalFailure(thread.id, turn.id, "interrupted", null);
       } catch (error) {

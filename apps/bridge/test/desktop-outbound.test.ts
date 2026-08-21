@@ -726,6 +726,49 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(store.findOutboundIntent("desktop-terminal:thr-existing:turn-pc:interrupted")?.state).toBe("completed");
   });
 
+  it("does not backfill stale interrupted cards during restart recovery", async () => {
+    // Break caught: startup scans every historical interrupted turn and
+    // mutates old Feishu groups instead of repairing only a recent stuck card.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-old", chatId: "oc-old", projectKey: "/repo", cwd: "/repo" });
+    store.recordOutboundIntent({
+      idempotencyKey: "desktop-processing:thr-old:turn-old",
+      kind: "desktop-processing",
+      payload: { chatId: "oc-old", sourceMessageId: "om-old" },
+      createdAt: 1_000_000,
+    });
+    store.completeOutboundIntent("desktop-processing:thr-old:turn-old", null, 1_000_000);
+    const thread = {
+      id: "thr-old",
+      cwd: "/repo",
+      name: "Old task",
+      preview: "Old task",
+      source: "vscode" as const,
+      updatedAt: 1_000,
+      turns: [{
+        id: "turn-old",
+        status: "interrupted" as const,
+        startedAt: 999,
+        completedAt: 1_000,
+        items: [{ type: "userMessage" as const, content: [{ type: "text" as const, text: "旧任务" }] }],
+      }],
+    };
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: { listThreads: vi.fn(async () => [thread]), readThread: vi.fn(async () => thread) },
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+      now: () => 2_000_000,
+    });
+
+    await orchestrator.reconcileExistingTaskReplies();
+
+    expect(feishu.terminals).toEqual([]);
+    expect(store.findOutboundIntent("desktop-terminal:thr-old:turn-old:interrupted")).toBeNull();
+  });
+
   it("deduplicates an existing task reply observed by both Hook and polling", async () => {
     const store = openStore();
     const feishu = new FakeFeishu();
