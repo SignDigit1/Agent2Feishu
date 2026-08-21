@@ -264,6 +264,7 @@ export class DesktopOutboundOrchestrator {
   readonly #observedTaskUpdates = new Map<string, number>();
   readonly #observedTaskTurns = new Set<string>();
   readonly #uiProcessingTurns = new Set<string>();
+  readonly #desktopProcessingTurns = new Set<string>();
   readonly #ownerToken = randomUUID();
   #reconciliationTimer: ReturnType<typeof setInterval> | undefined;
   #existingTaskTimer: ReturnType<typeof setInterval> | undefined;
@@ -476,7 +477,20 @@ export class DesktopOutboundOrchestrator {
     for (const turn of thread.turns ?? []) {
       if (turn.status !== "inProgress") continue;
       const origin = uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turn.id}`));
-      if (origin === null || origin.threadId !== thread.id) continue;
+      if (origin === null) {
+        const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${turn.id}`);
+        const prompt = textPromptFromItems(turn.items);
+        if (processing?.state !== "completed" || prompt === null) continue;
+        try {
+          await this.#observeDesktopPrompt({ sessionId: thread.id, turnId: turn.id, cwd: thread.cwd, prompt });
+        } catch (error) {
+          this.#warn(
+            `Codex existing task ${thread.id} turn ${turn.id} processing card recovery failed: ${error instanceof Error ? error.message : "unknown error"}`,
+          );
+        }
+        continue;
+      }
+      if (origin.threadId !== thread.id) continue;
       try {
         await this.#startUiProcessing(thread.id, turn.id, origin.messageId);
       } catch (error) {
@@ -593,21 +607,35 @@ export class DesktopOutboundOrchestrator {
     const sourceMessageId = await this.#sendDeferredRequest(event, chatId);
     if (sourceMessageId === null || this.#sender.updateStage === undefined) return;
     const processingKey = processingIntentKey(event);
-    await this.#runOutbound(
-      processingKey,
-      "desktop-processing",
-      { chatId, sourceMessageId },
-      async () => {
-        await this.#sender.createReplyStream({
+    const processingTurnKey = `${input.sessionId}:${input.turnId}`;
+    if (this.#desktopProcessingTurns.has(processingTurnKey)) return;
+    this.#desktopProcessingTurns.add(processingTurnKey);
+    const render = async (): Promise<object> => {
+      const stream = await this.#sender.createReplyStream({
           chatId,
           turnId: turnKey(event),
           sourceMessageId,
           idempotencyKey: replyIntentKey(event),
-        });
-        await this.#sender.updateStage!({ chatId, turnId: turnKey(event), label: "正在处理" });
-        return {};
-      },
-    );
+      });
+      await stream.setStopTurnId?.(input.turnId);
+      await this.#sender.updateStage!({ chatId, turnId: turnKey(event), label: "正在处理" });
+      return {};
+    };
+    try {
+      if (this.#store.findOutboundIntent(processingKey)?.state === "completed") {
+        await render();
+      } else {
+        await this.#runOutbound(
+          processingKey,
+          "desktop-processing",
+          { chatId, sourceMessageId },
+          render,
+        );
+      }
+    } catch (error) {
+      this.#desktopProcessingTurns.delete(processingTurnKey);
+      throw error;
+    }
   }
 
   async #startUiProcessing(threadId: string, turnId: string, sourceMessageId: string): Promise<void> {

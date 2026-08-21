@@ -3,6 +3,27 @@ import { describe, expect, it, vi } from "vitest";
 import { CodexDesktopIpcDelivery } from "../src/codex-desktop-ipc.js";
 
 describe("CodexDesktopIpcDelivery", () => {
+  it("interrupts the exact desktop-owned turn through the owner client", async () => {
+    // Break caught: desktop-origin cards can render a stop button but the
+    // bridge has no exact, owner-routed interrupt path for the active turn.
+    const request = vi.fn()
+      .mockResolvedValueOnce({ resultType: "success" as const, result: {}, handledByClientId: "owner-1" })
+      .mockResolvedValueOnce({ resultType: "success" as const, result: { interruptedTurnId: "turn-pc", ok: true } });
+    const delivery = new CodexDesktopIpcDelivery({ request });
+
+    await expect(delivery.interrupt("thr-1", "turn-pc")).resolves.toEqual({ status: "interrupted", turnId: "turn-pc" });
+
+    expect(request).toHaveBeenNthCalledWith(1, "thread-owner-discovery", {
+      hostId: "local",
+      conversationId: "thr-1",
+    });
+    expect(request).toHaveBeenNthCalledWith(2, "thread-follower-interrupt-turn", {
+      conversationId: "thr-1",
+      mode: "user-stop",
+      expectedTurnId: "turn-pc",
+    }, { targetClientId: "owner-1", version: 4 });
+  });
+
   it("steers the desktop-owned active turn through the private IPC protocol", async () => {
     const request = vi.fn()
       .mockResolvedValueOnce({ resultType: "success" as const, result: {}, handledByClientId: "owner-1" })

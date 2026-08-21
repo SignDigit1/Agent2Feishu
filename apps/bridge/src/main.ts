@@ -46,7 +46,12 @@ import {
   createOfficialFeishuHistoryApi,
   createOfficialFeishuQuotedMessageResolver,
 } from "./feishu-history-poller.js";
-import { CodexDesktopIpcDelivery, type DesktopIpcDeliveryRequest, type DesktopIpcDeliveryResult } from "./codex-desktop-ipc.js";
+import {
+  CodexDesktopIpcDelivery,
+  type DesktopIpcDeliveryRequest,
+  type DesktopIpcDeliveryResult,
+  type DesktopIpcInterruptResult,
+} from "./codex-desktop-ipc.js";
 import {
   CodexDesktopApprovalIpc,
   CodexDesktopApprovalResponder,
@@ -138,7 +143,10 @@ export interface ProductionBridgeOptions {
   warn?(message: string): void;
   createChannel?(input: ConstructorParameters<typeof FeishuChannelAdapter>[0]): Pick<FeishuChannelAdapter, "connect" | "close">;
   createHistoryPoller?(input: ConstructorParameters<typeof FeishuHistoryPoller>[0]): Pick<FeishuHistoryPoller, "start" | "close">;
-  uiDelivery?: { send(input: DesktopIpcDeliveryRequest): Promise<DesktopIpcDeliveryResult> };
+  uiDelivery?: {
+    send(input: DesktopIpcDeliveryRequest): Promise<DesktopIpcDeliveryResult>;
+    interrupt?(threadId: string, expectedTurnId: string): Promise<DesktopIpcInterruptResult>;
+  };
   desktopApprovalIpc?: DesktopApprovalIpc;
   desktopApprovalPollIntervalMs?: number;
   startBridge?(options: StartBridgeOptions): Promise<RunningBridge>;
@@ -497,7 +505,11 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
           }
           if (value?.action !== "stop" || typeof value.turnId !== "string") return;
           const mapping = store.findActiveThreadByChatId(action.chatId);
-          if (mapping !== null) await inboundRunner.stop(mapping.threadId, value.turnId);
+          if (mapping === null) return;
+          const stopped = await inboundRunner.stop(mapping.threadId, value.turnId);
+          if (!stopped.interrupted && stopped.reason === "not_bridge_owned") {
+            await uiDelivery.interrupt?.(mapping.threadId, value.turnId);
+          }
         },
         botLeave: async (event) => { await groups.freezeChatMapping(event.chatId); },
       },

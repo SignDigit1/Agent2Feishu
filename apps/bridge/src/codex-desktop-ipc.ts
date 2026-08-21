@@ -27,6 +27,10 @@ export type DesktopIpcDeliveryResult =
   | { status: "retryable" }
   | { status: "ambiguous" };
 
+export type DesktopIpcInterruptResult =
+  | { status: "interrupted"; turnId: string }
+  | { status: "stale" | "retryable" | "ambiguous" };
+
 export interface DesktopRouterResponse {
   resultType: "success" | "error";
   result?: unknown;
@@ -34,7 +38,11 @@ export interface DesktopRouterResponse {
   handledByClientId?: string;
 }
 
-export type DesktopIpcRequest = (method: string, params: unknown, options?: { targetClientId?: string }) => Promise<DesktopRouterResponse>;
+export type DesktopIpcRequest = (
+  method: string,
+  params: unknown,
+  options?: { targetClientId?: string; version?: number },
+) => Promise<DesktopRouterResponse>;
 
 interface RecordValue { [key: string]: unknown }
 
@@ -71,6 +79,40 @@ export class CodexDesktopIpcDelivery {
     const socketPath = options.socketPath ?? path.join(homedir(), ".codex", "ipc", "ipc.sock");
     this.#request = options.request ?? ((method, params, requestOptions) => requestDesktopRouter(socketPath, method, params, requestOptions));
     this.#hostId = options.hostId ?? "local";
+  }
+
+  async interrupt(threadId: string, expectedTurnId: string): Promise<DesktopIpcInterruptResult> {
+    let targetClientId: string;
+    try {
+      const owner = await this.#request("thread-owner-discovery", {
+        hostId: this.#hostId,
+        conversationId: threadId,
+      });
+      if (owner.resultType !== "success" || typeof owner.handledByClientId !== "string" || owner.handledByClientId.length === 0) {
+        return { status: "retryable" };
+      }
+      targetClientId = owner.handledByClientId;
+    } catch {
+      return { status: "retryable" };
+    }
+
+    try {
+      const interrupted = await this.#request("thread-follower-interrupt-turn", {
+        conversationId: threadId,
+        mode: "user-stop",
+        expectedTurnId,
+      }, { targetClientId, version: 4 });
+      if (interrupted.resultType !== "success") {
+        if (noActiveTurn(interrupted.error)) return { status: "stale" };
+        return definitelyNotIssued(interrupted.error) ? { status: "retryable" } : { status: "ambiguous" };
+      }
+      const interruptedTurnId = nestedString(interrupted.result, ["interruptedTurnId"]);
+      return interruptedTurnId === expectedTurnId
+        ? { status: "interrupted", turnId: interruptedTurnId }
+        : { status: "stale" };
+    } catch (error) {
+      return thrownAfterIssue(error) ? { status: "ambiguous" } : { status: "retryable" };
+    }
   }
 
   async send(input: DesktopIpcDeliveryRequest): Promise<DesktopIpcDeliveryResult> {
@@ -156,7 +198,7 @@ export async function requestDesktopRouter(
   socketPath: string,
   method: string,
   params: unknown,
-  options: { targetClientId?: string } = {},
+  options: { targetClientId?: string; version?: number } = {},
 ): Promise<DesktopRouterResponse> {
   const metadata = await lstat(socketPath).catch(() => null);
   if (metadata === null || !metadata.isSocket() || (typeof process.getuid === "function" && metadata.uid !== process.getuid())) {
@@ -233,7 +275,7 @@ export async function requestDesktopRouter(
             requestId,
             sourceClientId: initializedClientId,
             ...(options.targetClientId === undefined ? {} : { targetClientId: options.targetClientId }),
-            version: 1,
+            version: options.version ?? 1,
             method,
             params,
             timeoutMs: 5_000,

@@ -1042,6 +1042,10 @@ describe("startProductionBridge", () => {
     });
     const bridgeClose = vi.fn(async () => undefined);
     const desktopNotification = vi.fn(async () => undefined);
+    const uiDelivery = {
+      send: vi.fn(async () => ({ status: "accepted" as const })),
+      interrupt: vi.fn(async () => ({ status: "interrupted" as const, turnId: "turn-pc" })),
+    };
     const bridge = await startProductionBridge({
       installationNonce: "0123456789abcdef0123456789abcdef", ownerOpenId: "ou-owner", botOpenId: "ou-bot",
       credentials: { appId: "app-id", appSecret: "app-secret" },
@@ -1067,6 +1071,7 @@ describe("startProductionBridge", () => {
       })) as never,
       createChannel: createChannel as never,
       startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: { onNotification: desktopNotification }, close: async () => { await bridgeClose(); await input.onClose?.(); } })) as never,
+      uiDelivery,
     });
 
     expect(channel.connect).toHaveBeenCalledOnce();
@@ -1081,12 +1086,15 @@ describe("startProductionBridge", () => {
     peerStore.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
     peerStore.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });
     peerStore.close();
+    await cardActionHandler?.({ chatId: "oc-1", action: { action: "stop", turnId: "turn-pc" } });
+    expect(uiDelivery.interrupt).toHaveBeenCalledWith("thr-1", "turn-pc");
     await messageHandler?.({ eventId: "evt-1", messageId: "om-1", chatId: "oc-1", senderOpenId: "ou-owner", text: "run", mentionedBot: true, createdAt: 1, attachments: [] });
     // Task 6 forwards normalizeCardAction(...).action.value verbatim.
     await cardActionHandler?.({ chatId: "oc-1", action: { action: "stop", turnId: "turn-1" } });
     await cardActionHandler?.({ chatId: "oc-1", action: { action: "stop", turnId: "old-turn" } });
     expect(appServer.interruptTurn).toHaveBeenCalledTimes(1);
     expect(appServer.interruptTurn).toHaveBeenCalledWith("thr-1", "turn-1");
+    expect(uiDelivery.interrupt).toHaveBeenCalledTimes(1);
     await botLeaveHandler?.({ chatId: "oc-unknown" });
     await bridge.close();
     expect(unsubscribe).toHaveBeenCalledOnce();
