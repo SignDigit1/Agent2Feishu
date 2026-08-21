@@ -83,6 +83,7 @@ class FakeFeishu implements DesktopOutboundSender {
   readonly requests: Array<{ chatId: string; turnId: string; text: string }> = [];
   readonly replyTargets: Array<{ chatId: string; sourceMessageId: string | null }> = [];
   readonly stages: Array<{ chatId: string; turnId: string; label: string }> = [];
+  readonly stopTurnIds: string[] = [];
   readonly terminals: Array<{ state: "failed" | "interrupted"; body: string }> = [];
   #replyCount = 0;
 
@@ -97,6 +98,7 @@ class FakeFeishu implements DesktopOutboundSender {
     return {
       append: vi.fn(async () => undefined),
       finish: vi.fn(async () => undefined),
+      setStopTurnId: vi.fn(async (turnId) => { this.stopTurnIds.push(turnId); }),
       terminate: vi.fn(async (state, body) => { this.terminals.push({ state, body }); }),
     };
   }
@@ -189,6 +191,8 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(feishu.terminals).toEqual([{ state: "interrupted", body: "任务已中断。" }]);
   });
   it("reuses the existing processing card immediately after an IPC turn is bound", async () => {
+    // Break caught: Feishu-origin processing cards are created without the
+    // exact running turn id, so ReplyStream cannot render its stop action.
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
     const feishu = new FakeFeishu();
@@ -204,6 +208,7 @@ describe("DesktopOutboundOrchestrator", () => {
 
     await vi.waitFor(() => expect(feishu.stages).toEqual([{ chatId: "oc-1", turnId: "turn-ui", label: "正在处理" }]));
     expect(feishu.replyTargets).toEqual([{ chatId: "oc-1", sourceMessageId: "om-ui" }]);
+    expect(feishu.stopTurnIds).toEqual(["turn-ui"]);
     await orchestrator.close();
   });
 
@@ -224,6 +229,7 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(feishu.requests).toEqual([expect.objectContaining({ chatId: "oc-1", turnId: "turn-1", text: "Fix Bluetooth" })]);
     expect(feishu.replyTargets).toEqual([{ chatId: "oc-1", sourceMessageId: "om-1" }]);
     expect(feishu.stages).toEqual([{ chatId: "oc-1", turnId: "turn-1", label: "正在处理" }]);
+    expect(feishu.stopTurnIds).toEqual([]);
   });
 
   it("deduplicates the same mapped input observed by notification, Hook, and polling", async () => {
@@ -529,6 +535,62 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(reader.readThread).toHaveBeenCalledTimes(1);
     expect(feishu.replyCount()).toBe(1);
     expect(store.findOutboundIntent("desktop-reply:thr-existing:turn-old")?.state).toBe("completed");
+  });
+
+  it("restores the stop action for a pre-restart Feishu-origin running turn", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-existing", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    store.recordOutboundIntent({
+      idempotencyKey: "feishu-origin:turn-ui",
+      kind: "feishu-origin",
+      payload: {
+        intentKey: "feishu-turn:om-ui",
+        threadId: "thr-existing",
+        messageId: "om-ui",
+        delivery: "ui",
+      },
+      createdAt: 1_999_000,
+    });
+    store.completeOutboundIntent("feishu-origin:turn-ui", 1_999_000);
+    store.recordOutboundIntent({
+      idempotencyKey: "desktop-processing:thr-existing:turn-ui",
+      kind: "desktop-processing",
+      payload: { chatId: "oc-1", sourceMessageId: "om-ui" },
+      createdAt: 1_999_000,
+    });
+    store.completeOutboundIntent("desktop-processing:thr-existing:turn-ui", 1_999_000);
+    const thread = {
+      id: "thr-existing",
+      cwd: "/repo",
+      name: "Existing task",
+      preview: "Existing task",
+      source: "vscode" as const,
+      updatedAt: 2_001,
+      turns: [{
+        id: "turn-ui",
+        status: "inProgress" as const,
+        startedAt: 1_999,
+        completedAt: null,
+        items: [{ type: "userMessage" as const, content: [{ type: "text" as const, text: "来自飞书 UI" }] }],
+      }],
+    };
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: { listThreads: vi.fn(async () => [thread]), readThread: vi.fn(async () => thread) },
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+      now: () => 2_000_000,
+    });
+
+    await orchestrator.reconcileExistingTaskReplies();
+    await orchestrator.reconcileExistingTaskReplies();
+
+    expect(feishu.requests).toEqual([]);
+    expect(feishu.replyTargets).toEqual([{ chatId: "oc-1", sourceMessageId: "om-ui" }]);
+    expect(feishu.stopTurnIds).toEqual(["turn-ui"]);
+    expect(feishu.stages).toEqual([{ chatId: "oc-1", turnId: "turn-ui", label: "正在处理" }]);
   });
 
   it("deduplicates an existing task reply observed by both Hook and polling", async () => {

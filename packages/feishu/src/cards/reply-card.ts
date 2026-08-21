@@ -136,13 +136,11 @@ export function renderReplyCard(input: RenderReplyCardInput): ReplyCard {
   }
   if (!terminal(input.state) && input.stopTurnId !== undefined && /^[A-Za-z0-9_-]+$/u.test(input.stopTurnId)) {
     elements.push({
-      tag: "action",
-      actions: [{
-        tag: "button",
-        type: "danger",
-        text: { tag: "plain_text", content: "停止任务" },
-        value: { action: "stop", turnId: input.stopTurnId },
-      }],
+      tag: "button",
+      type: "danger",
+      width: "fill",
+      text: { tag: "plain_text", content: "停止任务" },
+      behaviors: [{ type: "callback", value: { action: "stop", turnId: input.stopTurnId } }],
     });
   }
   return {

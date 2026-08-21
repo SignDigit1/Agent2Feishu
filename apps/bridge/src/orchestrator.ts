@@ -263,6 +263,7 @@ export class DesktopOutboundOrchestrator {
   readonly #outbound = new Map<string, Promise<unknown>>();
   readonly #observedTaskUpdates = new Map<string, number>();
   readonly #observedTaskTurns = new Set<string>();
+  readonly #uiProcessingTurns = new Set<string>();
   readonly #ownerToken = randomUUID();
   #reconciliationTimer: ReturnType<typeof setInterval> | undefined;
   #existingTaskTimer: ReturnType<typeof setInterval> | undefined;
@@ -472,6 +473,19 @@ export class DesktopOutboundOrchestrator {
   }
 
   async #syncObservedThreadReplies(thread: DesktopThread): Promise<void> {
+    for (const turn of thread.turns ?? []) {
+      if (turn.status !== "inProgress") continue;
+      const origin = uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turn.id}`));
+      if (origin === null || origin.threadId !== thread.id) continue;
+      try {
+        await this.#startUiProcessing(thread.id, turn.id, origin.messageId);
+      } catch (error) {
+        this.#warn(
+          `Codex existing task ${thread.id} turn ${turn.id} processing card recovery failed: ${error instanceof Error ? error.message : "unknown error"}`,
+        );
+      }
+    }
+
     const observedTurns = [...(thread.turns ?? [])]
       .filter((turn) => (turn.startedAt ?? turn.completedAt ?? 0) >= this.#observerStartedAt)
       .sort((left, right) => (left.startedAt ?? left.completedAt ?? 0) - (right.startedAt ?? right.completedAt ?? 0));
@@ -599,6 +613,9 @@ export class DesktopOutboundOrchestrator {
   async #startUiProcessing(threadId: string, turnId: string, sourceMessageId: string): Promise<void> {
     const mapping = this.#store.findThreadChatMapping(threadId);
     if (mapping?.state !== "active" || this.#sender.updateStage === undefined) return;
+    const processingTurnKey = `${threadId}:${turnId}`;
+    if (this.#uiProcessingTurns.has(processingTurnKey)) return;
+    this.#uiProcessingTurns.add(processingTurnKey);
     const event: HookEnvelope = {
       sessionId: threadId,
       turnId,
@@ -609,21 +626,33 @@ export class DesktopOutboundOrchestrator {
       lastAssistantMessage: null,
       stopHookActive: false,
     };
-    await this.#runOutbound(
-      processingIntentKey(event),
-      "desktop-processing",
-      { chatId: mapping.chatId, sourceMessageId },
-      async () => {
-        await this.#sender.createReplyStream({
-          chatId: mapping.chatId,
-          turnId,
-          sourceMessageId,
-          idempotencyKey: replyIntentKey(event),
-        });
-        await this.#sender.updateStage!({ chatId: mapping.chatId, turnId, label: "正在处理" });
-        return {};
-      },
-    );
+    const render = async (): Promise<object> => {
+      const stream = await this.#sender.createReplyStream({
+        chatId: mapping.chatId,
+        turnId,
+        sourceMessageId,
+        idempotencyKey: replyIntentKey(event),
+      });
+      await stream.setStopTurnId?.(turnId);
+      await this.#sender.updateStage!({ chatId: mapping.chatId, turnId, label: "正在处理" });
+      return {};
+    };
+    try {
+      const processingKey = processingIntentKey(event);
+      if (this.#store.findOutboundIntent(processingKey)?.state === "completed") {
+        await render();
+      } else {
+        await this.#runOutbound(
+          processingKey,
+          "desktop-processing",
+          { chatId: mapping.chatId, sourceMessageId },
+          render,
+        );
+      }
+    } catch (error) {
+      this.#uiProcessingTurns.delete(processingTurnKey);
+      throw error;
+    }
   }
 
   async #sendPromptIfMapped(event: HookEnvelope): Promise<void> {

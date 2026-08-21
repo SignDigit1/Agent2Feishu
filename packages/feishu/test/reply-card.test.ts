@@ -146,13 +146,11 @@ describe("renderReplyCard", () => {
     });
 
     expect(processing.body.elements.at(-1)).toEqual({
-      tag: "action",
-      actions: [{
-        tag: "button",
-        type: "danger",
-        text: { tag: "plain_text", content: "停止任务" },
-        value: { action: "stop", turnId: "turn-feishu-1" },
-      }],
+      tag: "button",
+      type: "danger",
+      width: "fill",
+      text: { tag: "plain_text", content: "停止任务" },
+      behaviors: [{ type: "callback", value: { action: "stop", turnId: "turn-feishu-1" } }],
     });
     expect(JSON.stringify(completed)).not.toContain("停止任务");
   });
