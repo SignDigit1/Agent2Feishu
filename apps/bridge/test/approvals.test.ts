@@ -15,6 +15,17 @@ const temporaryDirectories: string[] = [];
 const identityRealpath = async (cwd: string): Promise<string> => cwd;
 const loadCoreDependency = createRequire(new URL("../../../packages/core/package.json", import.meta.url));
 
+function cardActions(element: Record<string, unknown>): Array<{ value: Record<string, unknown> }> {
+  if (Array.isArray(element.actions)) return element.actions as Array<{ value: Record<string, unknown> }>;
+  if (element.tag !== "button" || !Array.isArray(element.behaviors)) return [];
+  return element.behaviors
+    .filter((behavior): behavior is { type: "callback"; value: Record<string, unknown> } => (
+      typeof behavior === "object" && behavior !== null && behavior.type === "callback" &&
+      typeof behavior.value === "object" && behavior.value !== null
+    ))
+    .map((behavior) => ({ value: behavior.value }));
+}
+
 function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -96,7 +107,8 @@ describe("approval generation references", () => {
 
 describe("ApprovalManager", () => {
   it("derives safe v2 capabilities from generated-shaped requests without availableDecisions", async () => {
-    // Break caught: real generated protocol payloads producing a non-actionable pending approval.
+    // Break caught: real generated command approvals hiding the operation the
+    // owner must evaluate, or leaking its secret assignment value.
     const value = store();
     const sendCard = vi.fn(async () => undefined);
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() }, sendCard, now: () => 100 });
@@ -105,10 +117,12 @@ describe("ApprovalManager", () => {
       command: "secret=abc pnpm test /private/repo", cwd: "/private/repo", reason: "run secret=abc", commandActions: null,
       proposedExecpolicyAmendment: ["pnpm", "test"], proposedNetworkPolicyAmendments: null, environmentId: null, networkApprovalContext: null,
     } });
-    const actions = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? []).map((button) => button.value.decision);
+    const actions = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).map((button) => button.value.decision);
+    const serializedCard = JSON.stringify(sendCard.mock.calls[0]?.[0].card);
     expect(actions).toEqual(["allow-once", "always-allow", "deny", "cancel"]);
-    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).not.toContain("/private/repo");
-    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).not.toContain("secret=abc");
+    expect(serializedCard).toContain("pnpm test /private/repo");
+    expect(serializedCard).toContain("secret=[REDACTED]");
+    expect(serializedCard).not.toContain("secret=abc");
   });
 
   it("derives generated file and permissions capability matrices without wire extras", async () => {
@@ -118,7 +132,7 @@ describe("ApprovalManager", () => {
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() }, sendCard, now: () => 100 });
     await manager.onNotification({ id: "file-generated", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1, reason: null, grantRoot: null } });
     await manager.onNotification({ id: "perm-generated", method: "item/permissions/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-2", environmentId: null, startedAtMs: 1, cwd: "/repo", reason: null, permissions: { network: null, fileSystem: null } } });
-    const buttons = (call: number) => sendCard.mock.calls[call]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? []).map((button) => button.value.decision);
+    const buttons = (call: number) => sendCard.mock.calls[call]?.[0].card.body.elements.flatMap(cardActions).map((button) => button.value.decision);
     expect(buttons(0)).toEqual(["allow-once", "allow-session", "deny", "cancel"]);
     expect(buttons(1)).toEqual(["allow-once", "allow-session", "deny", "cancel"]);
   });
@@ -132,14 +146,14 @@ describe("ApprovalManager", () => {
     await manager.onNotification({ id: 7, method: "execCommandApproval", params: {
       conversationId: "thr-1", callId: "call-1", approvalId: null, command: ["pnpm", "test"], cwd: "/repo", reason: null, parsedCmd: [],
     } });
-    const allow = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    const allow = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: allow })).resolves.toEqual({ accepted: true });
     expect(respondToApproval).toHaveBeenCalledWith(7, { decision: "approved" });
 
     await manager.onNotification({ id: "patch", method: "applyPatchApproval", params: {
       conversationId: "thr-1", callId: "call-2", fileChanges: {}, reason: null, grantRoot: null,
     } });
-    const cancel = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "cancel")?.value;
+    const cancel = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "cancel")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: cancel });
     expect(respondToApproval).toHaveBeenLastCalledWith("patch", { decision: "abort" });
   });
@@ -151,7 +165,7 @@ describe("ApprovalManager", () => {
     const sendCard = vi.fn(async () => undefined);
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
     await manager.onNotification({ id: "retry", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1 } });
-    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).rejects.toThrow("invalid response");
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
     expect(respondToApproval).toHaveBeenCalledTimes(2);
@@ -172,7 +186,7 @@ describe("ApprovalManager", () => {
       threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
     } });
     const action = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
     const response = manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action });
     await vi.waitFor(() => expect(respondToApprovalAsync).toHaveBeenCalledOnce());
@@ -209,7 +223,7 @@ describe("ApprovalManager", () => {
     } });
     await manager.onNotification(request(`success-${fence}`));
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     const response = manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     await vi.waitFor(() => expect(respondToApprovalAsync).toHaveBeenCalledOnce());
@@ -281,7 +295,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
     } });
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     const callback = manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     await vi.waitFor(() => expect(responses).toHaveLength(1));
@@ -314,7 +328,7 @@ describe("ApprovalManager", () => {
     const sendCard = vi.fn(async () => undefined);
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
     await manager.onNotification({ id: "ambiguous", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1 } });
-    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).rejects.toThrow("broken pipe");
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: false, reason: "unresolved" });
     expect(respondToApproval).toHaveBeenCalledOnce();
@@ -327,8 +341,8 @@ describe("ApprovalManager", () => {
     const sendCard = vi.fn(async () => undefined);
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, now: () => 100 });
     for (const id of [7, "7"] as const) await manager.onNotification({ id, method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: `item-${id}`, startedAtMs: 1 } });
-    const firstAction = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
-    const secondAction = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    const firstAction = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    const secondAction = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: firstAction });
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: secondAction });
     expect(respondToApproval).toHaveBeenNthCalledWith(1, 7, { decision: "accept" });
@@ -356,10 +370,10 @@ describe("ApprovalManager", () => {
     });
     await child.onNotification(request("child"));
     const parentAction = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "allow-once")?.value;
     const childAction = sendCard.mock.calls[1]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "allow-once")?.value;
     const parentRef = approvalGenerationRef("g");
     const childRef = approvalGenerationRef("g:child");
@@ -398,7 +412,7 @@ describe("ApprovalManager", () => {
 
     expect(sendCard).toHaveBeenCalledOnce();
     const allow = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "allow-once")?.value;
     await expect(first.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: allow })).resolves.toEqual({ accepted: true });
     await expect(second.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: allow })).resolves.toEqual({ accepted: false, reason: "unresolved" });
@@ -418,7 +432,7 @@ describe("ApprovalManager", () => {
 
     expect(sendCard).toHaveBeenCalledTimes(2);
     const refs = sendCard.mock.calls.map((call) => call[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "allow-once")?.value.requestId);
     expect(new Set(refs).size).toBe(2);
   });
@@ -438,7 +452,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
     } });
     const action = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "allow-once")?.value;
     const generationRef = approvalGenerationRef(rawGeneration);
     const intent = value.findApprovalIntent(action?.requestId as string, generationRef);
@@ -449,9 +463,9 @@ describe("ApprovalManager", () => {
     expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).not.toContain("/repo");
   });
 
-  it("keeps raw approval authority inputs out of cards, intents, commit rows, rules, and audit JSON", async () => {
-    // Break caught: any durable/mobile exact-approval artifact retaining the
-    // command, cwd, project path, generation token, or assignment secret.
+  it("shows a secrets-redacted command while keeping authority inputs out of durable approval artifacts", async () => {
+    // Break caught: approval records persisting raw authority inputs, or the
+    // visible decision card leaking an assignment secret.
     const directory = await mkdtemp(path.join(tmpdir(), "codex-feishu-exact-privacy-"));
     temporaryDirectories.push(directory);
     const databasePath = path.join(directory, "sync.sqlite");
@@ -474,7 +488,7 @@ describe("ApprovalManager", () => {
       command: rawCommand, cwd: rawCwd, proposedExecpolicyAmendment: null,
     } });
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-private", action: exact });
 
@@ -500,11 +514,15 @@ describe("ApprovalManager", () => {
     const commits = database.prepare("SELECT * FROM approval_rule_commits").all();
     const audits = database.prepare("SELECT kind, project_key, details_json FROM audit_events").all();
     database.close();
-    const artifacts = JSON.stringify([sendCard.mock.calls[0]?.[0].card, intent, commits, rule, audits]);
+    const card = JSON.stringify(sendCard.mock.calls[0]?.[0].card);
+    const durableArtifacts = JSON.stringify([intent, commits, rule, audits]);
 
     for (const secret of [rawCommand, rawCwd, rawProjectPath, appServerGeneration, secretValue]) {
-      expect(artifacts).not.toContain(secret);
+      expect(durableArtifacts).not.toContain(secret);
     }
+    expect(card).toContain("pnpm test /private/raw-project");
+    expect(card).toContain("SECRET=[REDACTED]");
+    expect(card).not.toContain(secretValue);
   });
 
   it("namespaces equal request IDs by App Server connection and rejects a stale prior-generation card", async () => {
@@ -526,7 +544,7 @@ describe("ApprovalManager", () => {
     await first.onNotification(notification);
     expect(sendCard).toHaveBeenCalledOnce();
     const staleAction = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "allow-once")?.value;
     expect(JSON.stringify(staleAction)).not.toContain("generation-old");
 
@@ -538,7 +556,7 @@ describe("ApprovalManager", () => {
     await second.onNotification(notification);
     expect(sendCard).toHaveBeenCalledTimes(2);
     const currentAction = sendCard.mock.calls[1]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "allow-once")?.value;
     expect(JSON.stringify(currentAction)).not.toContain("generation-new");
     const oldGenerationRef = approvalGenerationRef("generation-old");
@@ -570,7 +588,7 @@ describe("ApprovalManager", () => {
     });
     await manager.onNotification({ id: "close-repair", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1 } });
     const action = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
     const requestRef = (action as { requestId: string }).requestId;
     const generationRef = approvalGenerationRef("close-repair-generation");
@@ -600,7 +618,7 @@ describe("ApprovalManager", () => {
     } });
     await first.onNotification(request("cas-first"));
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     value.markPendingApprovalGenerationNeedsConfirmation(approvalGenerationRef("cas-owner"));
 
@@ -645,7 +663,7 @@ describe("ApprovalManager", () => {
     const sendCard = vi.fn(async () => undefined);
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, approvalConnectionId: "bookkeeping-generation", now: () => 100 });
     await manager.onNotification({ id: "bookkeeping", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1 } });
-    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: false, reason: "unresolved" });
     expect(respondToApprovalAsync).toHaveBeenCalledOnce();
@@ -662,7 +680,7 @@ describe("ApprovalManager", () => {
     const sendCard = vi.fn(async () => undefined);
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, now: () => 100 });
     await manager.onNotification({ id: "audit-fail", method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1 } });
-    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action });
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: false, reason: "unresolved" });
     expect(respondToApprovalAsync).toHaveBeenCalledOnce();
@@ -683,7 +701,7 @@ describe("ApprovalManager", () => {
       },
     });
     const action = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
 
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
@@ -706,7 +724,7 @@ describe("ApprovalManager", () => {
       },
     });
     const action = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button: { value: { decision?: string } }) => button.value.decision === "allow-session")?.value as Record<string, unknown>;
     await expect(manager.onCardAction({ operatorOpenId: "ou-other", chatId: "oc-1", action })).resolves.toMatchObject({ accepted: false });
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-other", action })).resolves.toMatchObject({ accepted: false });
@@ -727,7 +745,7 @@ describe("ApprovalManager", () => {
       permissions: { network: { enabled: true }, fileSystem: null }, availableDecisions: ["acceptForSession"],
     } });
     const action = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button: { value: { decision?: string } }) => button.value.decision === "allow-session")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
     expect(respondToApproval).toHaveBeenCalledWith("req-session", {
@@ -746,7 +764,7 @@ describe("ApprovalManager", () => {
       availableDecisions: ["acceptWithExecpolicyAmendment"], proposedExecpolicyAmendment: ["pnpm", "test"],
     } });
     const action = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button: { value: { decision?: string } }) => button.value.decision === "always-allow")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
     expect(respondToApproval).toHaveBeenCalledWith("req-rule", {
@@ -775,7 +793,7 @@ describe("ApprovalManager", () => {
     expect(realpath).not.toHaveBeenCalled();
     await expect(preparing).resolves.toBeUndefined();
     const decisions = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .map((button) => button.value.decision);
     expect(decisions).toContain("always-allow");
   });
@@ -822,7 +840,7 @@ describe("ApprovalManager", () => {
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, realpath: identityRealpath, now: () => 100 });
     const notification = (id: string, command = "pnpm test /repo/a.ts", cwd = "/repo") => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command, cwd, proposedExecpolicyAmendment: null } });
     await manager.onNotification(notification("exact-1"));
-    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     expect(respondToApproval).toHaveBeenLastCalledWith("exact-1", { decision: "accept" });
     await manager.onNotification(notification("exact-2"));
@@ -861,7 +879,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
     } });
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
 
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: true });
@@ -906,7 +924,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
     } });
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
 
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: true });
@@ -969,7 +987,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
     } });
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
 
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: true });
@@ -1011,7 +1029,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
     } });
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
 
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: true });
@@ -1035,11 +1053,11 @@ describe("ApprovalManager", () => {
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, realpath: identityRealpath, now: () => 100 });
     const first = { id: "exact-capability-1", method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: "one", startedAtMs: 1, command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null } };
     await manager.onNotification(first);
-    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     await manager.onNotification({ ...first, id: "exact-capability-no-accept", params: { ...first.params, itemId: "two", availableDecisions: ["decline", "cancel"] } });
     expect(respondToApproval).toHaveBeenCalledTimes(1);
-    const choices = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? []).map((button) => button.value.decision);
+    const choices = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap(cardActions).map((button) => button.value.decision);
     expect(choices).toEqual(["deny", "cancel"]);
   });
 
@@ -1051,7 +1069,7 @@ describe("ApprovalManager", () => {
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, realpath: identityRealpath, now: () => 100 });
     const notification = (id: string, cwd: string) => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command: "pnpm test relative.ts", cwd, proposedExecpolicyAmendment: null } });
     await manager.onNotification(notification("cwd-one", "/repo"));
-    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     await manager.onNotification(notification("cwd-two", "/other"));
     expect(respondToApproval).toHaveBeenCalledOnce();
@@ -1094,7 +1112,7 @@ describe("ApprovalManager", () => {
 
     await manager.onNotification(notification("mapping-cwd-save", "thr-1", "turn-1"));
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: true });
 
@@ -1123,7 +1141,7 @@ describe("ApprovalManager", () => {
 
     await manager.onNotification(request("effective-save", "/tmp/.."));
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact })).resolves.toEqual({ accepted: true });
     await manager.onNotification(request("effective-other", "/"));
@@ -1150,7 +1168,7 @@ describe("ApprovalManager", () => {
 
     await manager.onNotification(request("alias-save", path.join(root, "target")));
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     await manager.onNotification(request("alias-auto", path.join(root, "alias")));
@@ -1182,7 +1200,7 @@ describe("ApprovalManager", () => {
     await manager.onNotification(request(`local-${label}`, null));
     await manager.onNotification(request(`protocol-${label}`, ["pnpm", "test"]));
     const decisions = (call: number) => sendCard.mock.calls[call]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .map((button) => button.value.decision);
     expect(decisions(0)).not.toContain("always-allow-exact");
     expect(decisions(1)).toContain("always-allow");
@@ -1203,7 +1221,7 @@ describe("ApprovalManager", () => {
     } });
 
     const decisions = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .map((button) => button.value.decision);
     expect(decisions).not.toContain("always-allow-exact");
     expect(realpath).not.toHaveBeenCalled();
@@ -1235,7 +1253,7 @@ describe("ApprovalManager", () => {
     } });
     await manager.onNotification(request("race-save"));
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
 
@@ -1245,7 +1263,7 @@ describe("ApprovalManager", () => {
     expect(respondToApproval).toHaveBeenCalledOnce();
     expect(sendCard).toHaveBeenCalledTimes(2);
     const decisions = sendCard.mock.calls[1]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .map((button) => button.value.decision);
     expect(decisions).not.toContain("always-allow-exact");
   });
@@ -1265,7 +1283,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
     } });
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
 
     block = true;
@@ -1302,7 +1320,7 @@ describe("ApprovalManager", () => {
     } });
     await manager.onNotification(request("resolved-auto-rule"));
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     expect(respondToApproval).toHaveBeenCalledOnce();
@@ -1340,7 +1358,7 @@ describe("ApprovalManager", () => {
     } });
     await manager.onNotification(request("expired-auto-rule"));
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     expect(respondToApproval).toHaveBeenCalledOnce();
@@ -1415,7 +1433,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
     } });
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     const callback = manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     await vi.waitFor(() => expect(calls).toBe(5));
@@ -1470,7 +1488,7 @@ describe("ApprovalManager", () => {
         command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
       } });
       const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-        .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+        .flatMap(cardActions)
         .find((button) => button.value.decision === "always-allow-exact")?.value;
       let settled = false;
       const callback = manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
@@ -1584,7 +1602,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test relative.ts", proposedExecpolicyAmendment: null,
     } });
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     value.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "project-1", cwd: path.join(root, "second") });
 
@@ -1615,7 +1633,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test relative.ts", proposedExecpolicyAmendment: null,
     } });
     const exact = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
 
     blockNext = true;
@@ -1646,7 +1664,7 @@ describe("ApprovalManager", () => {
 
     await manager.onNotification(request("unknown-one"));
     const firstButtons = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? []);
+      .flatMap(cardActions);
     expect(firstButtons.map((button) => button.value.decision)).not.toContain("always-allow-exact");
     const forgedExact = { ...firstButtons.find((button) => button.value.decision === "allow-once")?.value, decision: "always-allow-exact" };
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-no-cwd", action: forgedExact })).resolves.toEqual({ accepted: false, reason: "unsupported" });
@@ -1658,7 +1676,7 @@ describe("ApprovalManager", () => {
 
     await manager.onNotification(request("protocol-rule", ["pnpm", "test"]));
     const protocolAction = sendCard.mock.calls[2]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-no-cwd", action: protocolAction })).resolves.toEqual({ accepted: true });
     expect(respondToApproval).toHaveBeenCalledWith("protocol-rule", {
@@ -1680,7 +1698,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test relative.ts", cwd, proposedExecpolicyAmendment: null,
     } });
     const decisions = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: { decision?: string } }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .map((button) => button.value.decision);
     expect(decisions).not.toContain("always-allow-exact");
   });
@@ -1696,11 +1714,11 @@ describe("ApprovalManager", () => {
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, realpath: identityRealpath, now: () => 100 });
     const notification = (id: string) => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null } });
     await manager.onNotification(notification("auto-rule-one"));
-    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     await manager.onNotification(notification("auto-rule-two"));
     expect(sendCard).toHaveBeenCalledTimes(2);
-    const allowOnce = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
+    const allowOnce = sendCard.mock.calls[1]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "allow-once")?.value;
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: allowOnce })).resolves.toEqual({ accepted: true });
     expect(respondToApprovalAsync).toHaveBeenCalledTimes(3);
   });
@@ -1713,7 +1731,7 @@ describe("ApprovalManager", () => {
     const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn(), respondToApprovalAsync }, sendCard, approvalConnectionId: "repair-generation", realpath: identityRealpath, now: () => 100 });
     const notification = (id: string) => ({ id, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1", itemId: id, startedAtMs: 1, command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null } });
     await manager.onNotification(notification("repair-rule"));
-    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element: { actions?: Array<{ value: unknown }> }) => element.actions ?? []).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
+    const exact = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap(cardActions).find((button: { value: { decision?: string } }) => button.value.decision === "always-allow-exact")?.value;
     await manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     const complete = vi.spyOn(value, "completeApprovalIntent").mockImplementation(() => { throw new Error("disk full after write"); });
     const auto = notification("repair-auto");
@@ -1770,7 +1788,7 @@ describe("ApprovalManager", () => {
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
     } });
     const exact = cardSender.mock.calls[0]?.[0].card.body.elements
-      .flatMap((element: { actions?: Array<{ value: Record<string, unknown> }> }) => element.actions ?? [])
+      .flatMap(cardActions)
       .find((button) => button.value.decision === "always-allow-exact")?.value;
     const callback = manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action: exact });
     await vi.waitFor(() => expect(responses).toHaveLength(1));

@@ -18,7 +18,8 @@ describe("approval cards", () => {
   });
 
   it("uses Card JSON 2.0 callback values bound to the approval identity", () => {
-    // Break caught: action payloads that cannot be bound to the displayed approval request.
+    // Break caught: Card JSON 1.0 action containers are rejected by CardKit 2.0,
+    // leaving a durable approval pending without any visible decision card.
     const card = renderApprovalCard({
       requestId: "req-1",
       nonce: "nonce-1",
@@ -31,11 +32,12 @@ describe("approval cards", () => {
     });
 
     expect(card.schema).toBe("2.0");
-    expect(card.body.elements.flatMap((element) => "actions" in element ? element.actions : [])).toEqual(expect.arrayContaining([
-      expect.objectContaining({ value: expect.objectContaining({ action: "approval", decision: "allow-once", requestId: "req-1", nonce: "nonce-1", threadId: "thr-1", turnId: "turn-1" }) }),
-      expect.objectContaining({ value: expect.objectContaining({ action: "approval", decision: "allow-session" }) }),
-      expect.objectContaining({ value: expect.objectContaining({ action: "approval", decision: "deny" }) }),
-      expect.objectContaining({ value: expect.objectContaining({ action: "approval", decision: "cancel" }) }),
+    expect(card.body.elements.some((element) => element.tag === "action")).toBe(false);
+    expect(card.body.elements.filter((element) => element.tag === "button")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ behaviors: [expect.objectContaining({ type: "callback", value: expect.objectContaining({ action: "approval", decision: "allow-once", requestId: "req-1", nonce: "nonce-1", threadId: "thr-1", turnId: "turn-1" }) })] }),
+      expect.objectContaining({ behaviors: [expect.objectContaining({ type: "callback", value: expect.objectContaining({ action: "approval", decision: "allow-session" }) })] }),
+      expect.objectContaining({ behaviors: [expect.objectContaining({ type: "callback", value: expect.objectContaining({ action: "approval", decision: "deny" }) })] }),
+      expect.objectContaining({ behaviors: [expect.objectContaining({ type: "callback", value: expect.objectContaining({ action: "approval", decision: "cancel" }) })] }),
     ]));
   });
 

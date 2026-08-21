@@ -62,16 +62,20 @@ export function decisionButtons(input: ApprovalDecisionCapabilities): ApprovalCa
 export function renderApprovalCard(input: ApprovalCardInput): ApprovalCard {
   const actions = decisionButtons(input).map((decision) => ({
     tag: "button",
+    width: "fill",
     type: decision === "deny" || decision === "cancel" ? "danger" : "primary",
     text: { tag: "plain_text", content: labels[decision] },
-    value: {
-      action: "approval",
-      decision,
-      requestId: input.requestId,
-      nonce: input.nonce,
-      threadId: input.threadId,
-      turnId: input.turnId,
-    } satisfies ApprovalCallbackValue,
+    behaviors: [{
+      type: "callback",
+      value: {
+        action: "approval",
+        decision,
+        requestId: input.requestId,
+        nonce: input.nonce,
+        threadId: input.threadId,
+        turnId: input.turnId,
+      } satisfies ApprovalCallbackValue,
+    }],
   }));
   return {
     schema: "2.0",
@@ -81,7 +85,7 @@ export function renderApprovalCard(input: ApprovalCardInput): ApprovalCard {
       elements: [
         { tag: "markdown", content: input.summary },
         { tag: "note", elements: [{ tag: "plain_text", content: `请求将在 ${input.expiresAt} 失效` }] },
-        ...(actions.length === 0 ? [] : [{ tag: "action", actions }]),
+        ...actions,
       ],
     },
   };

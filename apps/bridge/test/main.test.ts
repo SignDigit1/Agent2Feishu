@@ -13,6 +13,17 @@ import { startBridge, startProductionBridge } from "../src/main.js";
 
 const directories: string[] = [];
 
+function cardActions(element: Record<string, unknown>): Array<{ value: Record<string, unknown> }> {
+  if (Array.isArray(element.actions)) return element.actions as Array<{ value: Record<string, unknown> }>;
+  if (element.tag !== "button" || !Array.isArray(element.behaviors)) return [];
+  return element.behaviors
+    .filter((behavior): behavior is { type: "callback"; value: Record<string, unknown> } => (
+      typeof behavior === "object" && behavior !== null && behavior.type === "callback" &&
+      typeof behavior.value === "object" && behavior.value !== null
+    ))
+    .map((behavior) => ({ value: behavior.value }));
+}
+
 afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
@@ -384,7 +395,7 @@ describe("startProductionBridge", () => {
     } });
     await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledOnce());
     const card = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: unknown }> }> } };
-    const action = card.body.elements.flatMap((element) => element.actions ?? []).find((button) => (button.value as { decision?: string }).decision === "allow-once")?.value;
+    const action = card.body.elements.flatMap(cardActions).find((button) => (button.value as { decision?: string }).decision === "allow-once")?.value;
     await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action });
 
     expect(messageCreate).toHaveBeenCalledOnce();
@@ -456,7 +467,7 @@ describe("startProductionBridge", () => {
     expect(appServer.readThread).not.toHaveBeenCalled();
     expect(cardCreate).toHaveBeenCalledOnce();
     const card = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: unknown }> }> } };
-    const action = card.body.elements.flatMap((element) => element.actions ?? []).find((button) => (button.value as { decision?: string }).decision === "allow-once")?.value;
+    const action = card.body.elements.flatMap(cardActions).find((button) => (button.value as { decision?: string }).decision === "allow-once")?.value;
     await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-desktop", action });
 
     expect(desktopApprovalIpc.respond).toHaveBeenCalledWith({
@@ -517,7 +528,7 @@ describe("startProductionBridge", () => {
     notificationHandlers[0]?.(notification);
     await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledOnce());
     const firstCard = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: Record<string, unknown> }> }> } };
-    const staleAction = firstCard.body.elements.flatMap((element) => element.actions ?? []).find((button) => button.value.decision === "allow-once")?.value;
+    const staleAction = firstCard.body.elements.flatMap(cardActions).find((button) => button.value.decision === "allow-once")?.value;
     expect(JSON.stringify(staleAction)).not.toContain("production-generation-old");
     await first.close();
 
@@ -526,7 +537,7 @@ describe("startProductionBridge", () => {
     notificationHandlers[1]?.(notification);
     await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledTimes(2));
     const newCard = JSON.parse(cardCreate.mock.calls[1]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: Record<string, unknown> }> }> } };
-    const currentAction = newCard.body.elements.flatMap((element) => element.actions ?? []).find((button) => button.value.decision === "allow-once")?.value;
+    const currentAction = newCard.body.elements.flatMap(cardActions).find((button) => button.value.decision === "allow-once")?.value;
     expect(JSON.stringify(currentAction)).not.toContain("production-generation-new");
     await secondCardAction?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action: staleAction });
     expect(responseWriters[1]).not.toHaveBeenCalled();

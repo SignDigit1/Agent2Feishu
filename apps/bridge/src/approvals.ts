@@ -4,6 +4,7 @@ import { posix, win32 } from "node:path";
 
 import { JsonRpcWriteAmbiguousError } from "@codex-feishu/codex/json-rpc-client";
 import type { AccessMode } from "@codex-feishu/core/contracts";
+import { redactSecretsForFeishu } from "@codex-feishu/core/redaction";
 import type { SyncStore } from "@codex-feishu/core/store";
 import {
   renderApprovalCard,
@@ -346,9 +347,20 @@ function availableDecisions(params: Record<string, unknown>, method: string, kin
 }
 
 function summaryFor(kind: ApprovalCardKind, params: Record<string, unknown>): string {
-  // Approval reasons can contain commands, paths, prompts, tool output, and
-  // secrets. The mobile card intentionally exposes only a fixed category.
-  if (kind === "command") return "Codex 请求执行本机操作。";
+  if (kind === "command") {
+    const rawCommand = typeof params.command === "string"
+      ? params.command
+      : Array.isArray(params.command) && params.command.every((part) => typeof part === "string")
+        ? params.command.join(" ")
+        : null;
+    if (rawCommand !== null && rawCommand.trim().length > 0) {
+      const command = redactSecretsForFeishu(rawCommand.trim());
+      const longestBacktickRun = Math.max(0, ...Array.from(command.matchAll(/`+/gu), (match) => match[0].length));
+      const fence = "`".repeat(Math.max(3, longestBacktickRun + 1));
+      return `Codex 请求执行命令：\n\n${fence}shell\n${command}\n${fence}`;
+    }
+    return "Codex 请求执行本机操作。";
+  }
   if (kind === "file") return "Codex 请求修改项目文件。";
   return "Codex 请求额外权限。";
 }
