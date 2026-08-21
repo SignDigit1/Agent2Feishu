@@ -219,6 +219,10 @@ function safeOutboundText(value: string): string {
   return isRestrictedTranscript(redacted) ? "详细内容仅保留在本机 Codex 任务中。" : redacted;
 }
 
+function safeDesktopPromptText(value: string): string {
+  return safeOutboundText(value).replace(/(?:\r\n|[\r\n])+$/gu, "");
+}
+
 function terminalFailureBody(state: "failed" | "interrupted", error: unknown): string {
   if (state === "interrupted") return "任务已中断。";
   const details: string[] = [];
@@ -580,7 +584,7 @@ export class DesktopOutboundOrchestrator {
       event.prompt.trim().length === 0 ||
       (event.turnId === null && !hasStableSourceIdentity(event))
     ) return;
-    const text = safeOutboundText(event.prompt);
+    const text = safeDesktopPromptText(event.prompt);
     const intent = this.#store.recordOutboundIntent({
       idempotencyKey: promptIntentKey(event),
       kind: "desktop-prompt",
@@ -710,7 +714,7 @@ export class DesktopOutboundOrchestrator {
       const sent = await this.#sender.sendDesktopRequest({
         chatId,
         turnId: turnKey(event),
-        text: safeOutboundText(prompt),
+        text: safeDesktopPromptText(prompt),
         idempotencyKey: key,
       });
       if (sent.messageId.length === 0) throw new Error("Desktop request sender returned no message ID");

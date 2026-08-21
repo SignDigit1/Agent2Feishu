@@ -232,6 +232,28 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(feishu.stopTurnIds).toEqual(["turn-1"]);
   });
 
+  it("removes the desktop client's trailing line break without changing intentional internal lines", async () => {
+    // Break caught: Codex appends a terminal newline to desktop input and
+    // Feishu renders that invisible suffix as an extra blank line.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    await orchestrator.onNotification(startedNotification("thr-1", "第一行\n第二行\n\n"));
+
+    expect(feishu.requests).toEqual([
+      expect.objectContaining({ text: "第一行\n第二行" }),
+    ]);
+    expect(store.findOutboundIntent("desktop-prompt:thr-1:turn-1")?.payload).toEqual({ text: "第一行\n第二行" });
+  });
+
   it("deduplicates the same mapped input observed by notification, Hook, and polling", async () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
