@@ -1088,6 +1088,13 @@ describe("startProductionBridge", () => {
     peerStore.close();
     await cardActionHandler?.({ chatId: "oc-1", action: { action: "stop", turnId: "turn-pc" } });
     expect(uiDelivery.interrupt).toHaveBeenCalledWith("thr-1", "turn-pc");
+    expect(desktopNotification).toHaveBeenCalledWith({
+      method: "turn/completed",
+      params: {
+        threadId: "thr-1",
+        turn: { id: "turn-pc", status: "interrupted", error: null },
+      },
+    });
     await messageHandler?.({ eventId: "evt-1", messageId: "om-1", chatId: "oc-1", senderOpenId: "ou-owner", text: "run", mentionedBot: true, createdAt: 1, attachments: [] });
     // Task 6 forwards normalizeCardAction(...).action.value verbatim.
     await cardActionHandler?.({ chatId: "oc-1", action: { action: "stop", turnId: "turn-1" } });

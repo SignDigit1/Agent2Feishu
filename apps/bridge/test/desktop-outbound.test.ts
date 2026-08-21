@@ -675,6 +675,57 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(feishu.stages).toEqual([{ chatId: "oc-1", turnId: "turn-pc", label: "正在处理" }]);
   });
 
+  it("repairs a pre-restart desktop card after its turn was interrupted", async () => {
+    // Break caught: the desktop IPC stops the task, but a bridge restart has
+    // no App Server completion notification and leaves the Feishu card running.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-existing", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    store.recordOutboundIntent({
+      idempotencyKey: "desktop-request:thr-existing:turn-pc",
+      kind: "desktop-request",
+      payload: { chatId: "oc-1", text: "电脑端任务" },
+      createdAt: 1_999_000,
+    });
+    store.completeOutboundIntent("desktop-request:thr-existing:turn-pc", { messageId: "om-pc" }, 1_999_000);
+    store.recordOutboundIntent({
+      idempotencyKey: "desktop-processing:thr-existing:turn-pc",
+      kind: "desktop-processing",
+      payload: { chatId: "oc-1", sourceMessageId: "om-pc" },
+      createdAt: 1_999_000,
+    });
+    store.completeOutboundIntent("desktop-processing:thr-existing:turn-pc", null, 1_999_000);
+    const thread = {
+      id: "thr-existing",
+      cwd: "/repo",
+      name: "Existing task",
+      preview: "Existing task",
+      source: "vscode" as const,
+      updatedAt: 1_999,
+      turns: [{
+        id: "turn-pc",
+        status: "interrupted" as const,
+        startedAt: 1_998,
+        completedAt: 1_999,
+        items: [{ type: "userMessage" as const, content: [{ type: "text" as const, text: "电脑端任务" }] }],
+      }],
+    };
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: { listThreads: vi.fn(async () => [thread]), readThread: vi.fn(async () => thread) },
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+      now: () => 2_000_000,
+    });
+
+    await orchestrator.reconcileExistingTaskReplies();
+    await orchestrator.reconcileExistingTaskReplies();
+
+    expect(feishu.terminals).toEqual([{ state: "interrupted", body: "任务已中断。" }]);
+    expect(store.findOutboundIntent("desktop-terminal:thr-existing:turn-pc:interrupted")?.state).toBe("completed");
+  });
+
   it("deduplicates an existing task reply observed by both Hook and polling", async () => {
     const store = openStore();
     const feishu = new FakeFeishu();

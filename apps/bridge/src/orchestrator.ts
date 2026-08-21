@@ -479,6 +479,20 @@ export class DesktopOutboundOrchestrator {
 
   async #syncObservedThreadReplies(thread: DesktopThread): Promise<void> {
     for (const turn of thread.turns ?? []) {
+      if (turn.status !== "interrupted") continue;
+      const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${turn.id}`);
+      const terminal = this.#store.findOutboundIntent(`desktop-terminal:${thread.id}:${turn.id}:interrupted`);
+      if (processing?.state !== "completed" || terminal?.state === "completed") continue;
+      try {
+        await this.#completeTerminalFailure(thread.id, turn.id, "interrupted", null);
+      } catch (error) {
+        this.#warn(
+          `Codex existing task ${thread.id} turn ${turn.id} interrupted card recovery failed: ${error instanceof Error ? error.message : "unknown error"}`,
+        );
+      }
+    }
+
+    for (const turn of thread.turns ?? []) {
       if (turn.status !== "inProgress") continue;
       const origin = uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turn.id}`));
       if (origin === null) {

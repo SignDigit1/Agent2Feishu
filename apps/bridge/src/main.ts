@@ -508,7 +508,16 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
           if (mapping === null) return;
           const stopped = await inboundRunner.stop(mapping.threadId, value.turnId);
           if (!stopped.interrupted && stopped.reason === "not_bridge_owned") {
-            await uiDelivery.interrupt?.(mapping.threadId, value.turnId);
+            const desktopStop = await uiDelivery.interrupt?.(mapping.threadId, value.turnId);
+            if (desktopStop?.status === "interrupted") {
+              await running!.orchestrator.onNotification({
+                method: "turn/completed",
+                params: {
+                  threadId: mapping.threadId,
+                  turn: { id: desktopStop.turnId, status: "interrupted", error: null },
+                },
+              });
+            }
           }
         },
         botLeave: async (event) => { await groups.freezeChatMapping(event.chatId); },
