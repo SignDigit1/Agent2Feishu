@@ -675,9 +675,10 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(feishu.stages).toEqual([{ chatId: "oc-1", turnId: "turn-pc", label: "正在处理" }]);
   });
 
-  it("repairs a pre-restart desktop card after its turn was interrupted", async () => {
-    // Break caught: the desktop IPC stops the task, but a bridge restart has
-    // no App Server completion notification and leaves the Feishu card running.
+  it("does not infer an explicit desktop stop from a reconciled interrupted status", async () => {
+    // Break caught: while the desktop is waiting for approval, the independent
+    // App Server can expose an interrupted snapshot. Only an exact IPC stop or
+    // a live completion notification may terminalize the Feishu card.
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-existing", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
     store.recordOutboundIntent({
@@ -722,8 +723,8 @@ describe("DesktopOutboundOrchestrator", () => {
     await orchestrator.reconcileExistingTaskReplies();
     await orchestrator.reconcileExistingTaskReplies();
 
-    expect(feishu.terminals).toEqual([{ state: "interrupted", body: "任务已中断。" }]);
-    expect(store.findOutboundIntent("desktop-terminal:thr-existing:turn-pc:interrupted")?.state).toBe("completed");
+    expect(feishu.terminals).toEqual([]);
+    expect(store.findOutboundIntent("desktop-terminal:thr-existing:turn-pc:interrupted")).toBeNull();
   });
 
   it("does not backfill stale interrupted cards during restart recovery", async () => {

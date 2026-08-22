@@ -17,7 +17,7 @@ import {
 
 type RequestId = string | number;
 type RecordValue = Record<string, unknown>;
-const MAX_SNAPSHOT_FRAME_BYTES = 16 * 1_048_576;
+export const MAX_SNAPSHOT_FRAME_BYTES = 64 * 1_048_576;
 
 export interface DesktopApprovalRequest {
   id: RequestId;
@@ -44,6 +44,18 @@ export interface DesktopApprovalIpc {
   snapshotMany?(threadIds: string[]): Promise<Map<string, DesktopApprovalSnapshot>>;
   respond(input: DesktopApprovalResponseInput): Promise<void>;
 }
+
+type DiscoverDesktopOwners = (
+  socketPath: string,
+  hostId: string,
+  threadIds: string[],
+) => Promise<Map<string, string>>;
+
+type FollowApprovalSnapshots = (
+  socketPath: string,
+  hostId: string,
+  owners: Map<string, string>,
+) => Promise<Map<string, DesktopApprovalRequest[]>>;
 
 function isRecord(value: unknown): value is RecordValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -249,11 +261,21 @@ export class CodexDesktopApprovalIpc implements DesktopApprovalIpc {
   readonly #socketPath: string;
   readonly #hostId: string;
   readonly #request: DesktopIpcRequest;
+  readonly #discoverOwners: DiscoverDesktopOwners;
+  readonly #followSnapshots: FollowApprovalSnapshots;
 
-  constructor(options: { socketPath?: string; hostId?: string; request?: DesktopIpcRequest } = {}) {
+  constructor(options: {
+    socketPath?: string;
+    hostId?: string;
+    request?: DesktopIpcRequest;
+    discoverOwners?: DiscoverDesktopOwners;
+    followSnapshots?: FollowApprovalSnapshots;
+  } = {}) {
     this.#socketPath = options.socketPath ?? path.join(homedir(), ".codex", "ipc", "ipc.sock");
     this.#hostId = options.hostId ?? "local";
     this.#request = options.request ?? ((method, params, requestOptions) => requestDesktopRouter(this.#socketPath, method, params, requestOptions));
+    this.#discoverOwners = options.discoverOwners ?? discoverDesktopOwners;
+    this.#followSnapshots = options.followSnapshots ?? followApprovalSnapshots;
   }
 
   async snapshot(threadId: string): Promise<DesktopApprovalSnapshot> {
@@ -263,16 +285,12 @@ export class CodexDesktopApprovalIpc implements DesktopApprovalIpc {
   }
 
   async snapshotMany(threadIds: string[]): Promise<Map<string, DesktopApprovalSnapshot>> {
-    const owners = await discoverDesktopOwners(this.#socketPath, this.#hostId, threadIds);
-    const snapshots = await Promise.all([...owners].map(async ([threadId, ownerClientId]) => {
-      try {
-        const requests = await followApprovalSnapshot(this.#socketPath, this.#hostId, threadId, ownerClientId);
-        return [threadId, { ownerClientId, requests }] as const;
-      } catch {
-        return null;
-      }
+    const owners = await this.#discoverOwners(this.#socketPath, this.#hostId, threadIds);
+    const requestsByThread = await this.#followSnapshots(this.#socketPath, this.#hostId, owners);
+    return new Map([...requestsByThread].flatMap(([threadId, requests]) => {
+      const ownerClientId = owners.get(threadId);
+      return ownerClientId === undefined ? [] : [[threadId, { ownerClientId, requests }] as const];
     }));
-    return new Map(snapshots.flatMap((snapshot) => snapshot === null ? [] : [snapshot]));
   }
 
   async respond(input: DesktopApprovalResponseInput): Promise<void> {
@@ -296,6 +314,111 @@ export class CodexDesktopApprovalIpc implements DesktopApprovalIpc {
     if (ownerClientId === null) throw new JsonRpcWriteDeterministicError("Desktop task has no active owner");
     return ownerClientId;
   }
+}
+
+/**
+ * Follows every discovered task over one IPC client. Opening one socket per
+ * task overwhelms the desktop router once many Feishu groups are mapped and
+ * causes the approval-bearing snapshot to be dropped.
+ */
+async function followApprovalSnapshots(
+  socketPath: string,
+  hostId: string,
+  owners: Map<string, string>,
+): Promise<Map<string, DesktopApprovalRequest[]>> {
+  if (owners.size === 0) return new Map();
+  await validatePrivateSocket(socketPath);
+  return new Promise<Map<string, DesktopApprovalRequest[]>>((resolve, reject) => {
+    const socket = net.createConnection(socketPath);
+    const initializeId = randomUUID();
+    const snapshots = new Map<string, DesktopApprovalRequest[]>();
+    let buffer = Buffer.alloc(0);
+    let initialized = false;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (initialized) finishResolve();
+      else finishReject(new DesktopIpcTransportError("desktop approval snapshot timed out", false));
+    }, 3_000);
+    timer.unref();
+    const finishResolve = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(snapshots);
+    };
+    const finishReject = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      reject(error);
+    };
+    const write = (message: unknown): void => {
+      const body = Buffer.from(JSON.stringify(message));
+      const frame = Buffer.allocUnsafe(body.length + 4);
+      frame.writeUInt32LE(body.length, 0);
+      body.copy(frame, 4);
+      socket.write(frame);
+    };
+    socket.once("connect", () => {
+      write({ type: "request", requestId: initializeId, version: 0, method: "initialize", params: { clientType: "codex-feishu-sync-approvals" } });
+    });
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, Buffer.from(chunk)]);
+      while (buffer.length >= 4) {
+        const frameLength = buffer.readUInt32LE(0);
+        if (frameLength === 0 || frameLength > MAX_SNAPSHOT_FRAME_BYTES) {
+          return finishReject(new DesktopIpcTransportError(`invalid desktop IPC frame (${frameLength} bytes)`, initialized));
+        }
+        if (buffer.length < frameLength + 4) return;
+        let message: unknown;
+        try {
+          message = JSON.parse(buffer.subarray(4, frameLength + 4).toString("utf8"));
+        } catch {
+          return finishReject(new DesktopIpcTransportError("invalid desktop IPC JSON", initialized));
+        }
+        buffer = buffer.subarray(frameLength + 4);
+        if (!isRecord(message)) continue;
+        if (message.type === "response" && message.requestId === initializeId) {
+          const clientId = message.resultType === "success" && isRecord(message.result) ? nonEmptyString(message.result.clientId) : null;
+          if (clientId === null) return finishReject(new DesktopIpcTransportError("desktop IPC initialization failed", false));
+          initialized = true;
+          for (const [threadId, ownerClientId] of owners) {
+            write({
+              type: "broadcast",
+              method: "thread-stream-following-changed",
+              sourceClientId: clientId,
+              targetClientIds: [ownerClientId],
+              version: 1,
+              params: { conversationId: threadId, hostId, following: true },
+            });
+          }
+          continue;
+        }
+        if (message.type !== "broadcast" || message.method !== "thread-stream-state-changed" || !isRecord(message.params)) continue;
+        const threadId = nonEmptyString(message.params.conversationId);
+        if (threadId === null || !owners.has(threadId) || !isRecord(message.params.change) || message.params.change.type !== "snapshot") continue;
+        const expectedOwner = owners.get(threadId);
+        if (typeof message.sourceClientId === "string" && message.sourceClientId !== expectedOwner) continue;
+        const state = isRecord(message.params.change.conversationState) ? message.params.change.conversationState : null;
+        const raw = state !== null && Array.isArray(state.requests) ? state.requests : [];
+        snapshots.set(threadId, raw.flatMap((value) => {
+          const request = approvalRequest(value, threadId);
+          return request === null ? [] : [request];
+        }));
+        if (snapshots.size === owners.size) finishResolve();
+      }
+    });
+    socket.once("error", (error) => {
+      if (initialized) finishResolve();
+      else finishReject(new DesktopIpcTransportError(error.message, false));
+    });
+    socket.once("close", () => {
+      if (initialized) finishResolve();
+      else finishReject(new DesktopIpcTransportError("desktop IPC connection closed", false));
+    });
+  });
 }
 
 async function validatePrivateSocket(socketPath: string): Promise<void> {

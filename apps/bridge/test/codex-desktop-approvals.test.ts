@@ -1,12 +1,50 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  CodexDesktopApprovalIpc,
   CodexDesktopApprovalResponder,
   CodexDesktopApprovalWatcher,
+  MAX_SNAPSHOT_FRAME_BYTES,
   type DesktopApprovalIpc,
 } from "../src/codex-desktop-approvals.js";
 
 describe("Codex desktop approval IPC", () => {
+  it("accepts the desktop's large conversation snapshot envelope", () => {
+    // Real long-running Codex tasks can carry a snapshot above 30 MiB before
+    // the small pending approval request at the end of the state object.
+    expect(MAX_SNAPSHOT_FRAME_BYTES).toBeGreaterThan(32 * 1_048_576);
+    expect(MAX_SNAPSHOT_FRAME_BYTES).toBeLessThanOrEqual(64 * 1_048_576);
+  });
+
+  it("collects approval snapshots through one shared follower connection", async () => {
+    // Break caught: opening one follower socket per mapped task overloads the
+    // desktop IPC router, so most approval snapshots disappear from a batch.
+    const discoverOwners = vi.fn(async () => new Map([
+      ["thr-1", "desktop-owner"],
+      ["thr-2", "desktop-owner"],
+    ]));
+    const followSnapshots = vi.fn(async () => new Map([
+      ["thr-1", [{
+        id: 17,
+        method: "item/commandExecution/requestApproval" as const,
+        params: { threadId: "thr-1", turnId: "turn-1" },
+      }]],
+      ["thr-2", []],
+    ]));
+    const ipc = new CodexDesktopApprovalIpc({ discoverOwners, followSnapshots });
+
+    await expect(ipc.snapshotMany(["thr-1", "thr-2"])).resolves.toEqual(new Map([
+      ["thr-1", { ownerClientId: "desktop-owner", requests: [{
+        id: 17,
+        method: "item/commandExecution/requestApproval",
+        params: { threadId: "thr-1", turnId: "turn-1" },
+      }] }],
+      ["thr-2", { ownerClientId: "desktop-owner", requests: [] }],
+    ]));
+    expect(discoverOwners).toHaveBeenCalledOnce();
+    expect(followSnapshots).toHaveBeenCalledOnce();
+  });
+
   it("discovers a pending desktop approval for an active mapped task", async () => {
     const request = {
       id: 17,
