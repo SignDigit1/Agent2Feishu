@@ -44,6 +44,20 @@ const labels: Record<ApprovalCardButton, string> = {
   cancel: "取消",
 };
 
+function approvalExpiryLabel(expiresAt: number): string {
+  const parts = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date(expiresAt));
+  const value = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
+  return `${value("year")}-${value("month")}-${value("day")} ${value("hour")}:${value("minute")}`;
+}
+
 /** Returns only protocol capabilities; the UI never invents a persistent grant. */
 export function decisionButtons(input: ApprovalDecisionCapabilities): ApprovalCardButton[] {
   const available = new Set(input.availableDecisions);
@@ -86,7 +100,7 @@ export function renderApprovalCard(input: ApprovalCardInput): ApprovalCard {
     body: {
       elements: [
         { tag: "markdown", content: input.summary },
-        { tag: "markdown", content: `请求将在 ${input.expiresAt} 失效` },
+        { tag: "markdown", content: `有效至 ${approvalExpiryLabel(input.expiresAt)}` },
         ...actions,
       ],
     },

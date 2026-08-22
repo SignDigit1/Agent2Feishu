@@ -62,6 +62,7 @@ export interface ApprovalCardDeliveryRecord {
   requestRef: string;
   approvalGenerationRef: string;
   messageId: string;
+  cardId: string;
   expiresAt: number;
   state: OutboundIntent["state"];
   result: unknown | null;
@@ -1186,15 +1187,16 @@ export class SyncStore {
     return release.immediate();
   }
 
-  recordApprovalCardDelivery(requestRef: string, approvalGenerationRef: string, messageId: string): boolean {
+  recordApprovalCardDelivery(requestRef: string, approvalGenerationRef: string, messageId: string, cardId: string): boolean {
     assertApprovalReference("requestRef", requestRef, "approval-request:");
     assertApprovalReference("approvalGenerationRef", approvalGenerationRef, "approval-generation:");
     if (messageId.length === 0) throw new TypeError("messageId must not be empty");
-    const record = this.#db.transaction(() => this.#db.prepare<[string, string, string]>(`
+    if (cardId.length === 0) throw new TypeError("cardId must not be empty");
+    const record = this.#db.transaction(() => this.#db.prepare<[string, string, string, string]>(`
       UPDATE outbound_intents
-      SET payload_json = json_set(payload_json, '$.cardMessageId', ?, '$.cardTerminalUpdated', 0)
+      SET payload_json = json_set(payload_json, '$.cardMessageId', ?, '$.cardId', ?, '$.cardTerminalUpdated', 0)
       WHERE idempotency_key = ? AND kind = 'feishu-approval' AND approval_generation_ref = ?
-    `).run(messageId, requestRef, approvalGenerationRef).changes === 1);
+    `).run(messageId, cardId, requestRef, approvalGenerationRef).changes === 1);
     return record.immediate();
   }
 
@@ -1211,16 +1213,18 @@ export class SyncStore {
       WHERE kind = 'feishu-approval'
         AND approval_generation_ref IS NOT NULL
         AND json_type(payload_json, '$.cardMessageId') = 'text'
+        AND json_type(payload_json, '$.cardId') = 'text'
         AND COALESCE(json_extract(payload_json, '$.cardTerminalUpdated'), 0) <> 1
       ORDER BY created_at ASC, idempotency_key COLLATE BINARY ASC
     `).all();
     return rows.flatMap((row) => {
-      const payload = JSON.parse(row.payload_json) as { cardMessageId?: unknown; expiresAt?: unknown };
-      if (typeof payload.cardMessageId !== "string" || typeof payload.expiresAt !== "number") return [];
+      const payload = JSON.parse(row.payload_json) as { cardMessageId?: unknown; cardId?: unknown; expiresAt?: unknown };
+      if (typeof payload.cardMessageId !== "string" || typeof payload.cardId !== "string" || typeof payload.expiresAt !== "number") return [];
       return [{
         requestRef: row.idempotency_key,
         approvalGenerationRef: row.approval_generation_ref,
         messageId: payload.cardMessageId,
+        cardId: payload.cardId,
         expiresAt: payload.expiresAt,
         state: row.state,
         result: row.result_json === null ? null : JSON.parse(row.result_json),

@@ -111,7 +111,7 @@ describe("ApprovalManager", () => {
     // live allow/deny buttons and gives no visible completion feedback.
     const value = store();
     const updateCard = vi.fn(async () => undefined);
-    const sendCard = vi.fn(async () => ({ messageId: "om-approval" }));
+    const sendCard = vi.fn(async () => ({ messageId: "om-approval", cardId: "card-approval" }));
     const manager = new ApprovalManager({
       store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
       sendCard, updateCard, now: () => 100,
@@ -126,6 +126,7 @@ describe("ApprovalManager", () => {
     await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
     expect(updateCard).toHaveBeenCalledWith({
       messageId: "om-approval",
+      cardId: "card-approval",
       card: expect.objectContaining({
         header: expect.objectContaining({ title: { tag: "plain_text", content: "已允许" } }),
       }),
@@ -144,7 +145,7 @@ describe("ApprovalManager", () => {
       const updateCard = vi.fn(async () => undefined);
       const manager = new ApprovalManager({
         store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
-        sendCard: vi.fn(async () => ({ messageId: "om-expiring" })), updateCard,
+        sendCard: vi.fn(async () => ({ messageId: "om-expiring", cardId: "card-expiring" })), updateCard,
         now: Date.now, approvalTtlMs: 10,
       });
       await manager.onNotification({ id: "expiring-card", method: "item/fileChange/requestApproval", params: {
@@ -155,6 +156,7 @@ describe("ApprovalManager", () => {
 
       expect(updateCard).toHaveBeenCalledWith({
         messageId: "om-expiring",
+        cardId: "card-expiring",
         card: expect.objectContaining({
           header: expect.objectContaining({ title: { tag: "plain_text", content: "审批已失效" } }),
         }),
@@ -171,7 +173,7 @@ describe("ApprovalManager", () => {
     const updateCard = vi.fn(async () => undefined);
     const manager = new ApprovalManager({
       store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
-      sendCard: vi.fn(async () => ({ messageId: "om-resolved" })), updateCard, now: () => 100,
+      sendCard: vi.fn(async () => ({ messageId: "om-resolved", cardId: "card-resolved" })), updateCard, now: () => 100,
     });
     await manager.onNotification({ id: "resolved-card", method: "item/fileChange/requestApproval", params: {
       threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
@@ -181,6 +183,7 @@ describe("ApprovalManager", () => {
 
     expect(updateCard).toHaveBeenCalledWith({
       messageId: "om-resolved",
+      cardId: "card-resolved",
       card: expect.objectContaining({
         header: expect.objectContaining({ title: { tag: "plain_text", content: "审批已失效" } }),
       }),
@@ -191,7 +194,7 @@ describe("ApprovalManager", () => {
     // Break caught: the Codex response completes while message.patch fails,
     // leaving no durable way for the restarted bridge to remove the buttons.
     const value = store();
-    const sendCard = vi.fn(async () => ({ messageId: "om-repair" }));
+    const sendCard = vi.fn(async () => ({ messageId: "om-repair", cardId: "card-repair" }));
     const first = new ApprovalManager({
       store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
       sendCard, updateCard: vi.fn(async () => { throw new Error("temporary patch failure"); }),
@@ -215,6 +218,7 @@ describe("ApprovalManager", () => {
 
     expect(updateCard).toHaveBeenCalledWith({
       messageId: "om-repair",
+      cardId: "card-repair",
       card: expect.objectContaining({
         header: expect.objectContaining({ title: { tag: "plain_text", content: "已允许" } }),
       }),
@@ -232,7 +236,7 @@ describe("ApprovalManager", () => {
       const updateCard = vi.fn()
         .mockRejectedValueOnce(new Error("temporary patch failure"))
         .mockResolvedValueOnce(undefined);
-      const sendCard = vi.fn(async () => ({ messageId: "om-retry" }));
+      const sendCard = vi.fn(async () => ({ messageId: "om-retry", cardId: "card-retry" }));
       const manager = new ApprovalManager({
         store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: respond },
         sendCard, updateCard, now: Date.now,
@@ -271,7 +275,7 @@ describe("ApprovalManager", () => {
     expect(serializedCard).toContain("pnpm test /private/repo");
     expect(serializedCard).toContain("secret=[REDACTED]");
     expect(serializedCard).not.toContain("secret=abc");
-    expect(serializedCard).toContain("请求将在 86400100 失效");
+    expect(serializedCard).toContain("有效至 1970-01-02 08:00");
   });
 
   it("derives generated file and permissions capability matrices without wire extras", async () => {

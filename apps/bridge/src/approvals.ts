@@ -58,7 +58,7 @@ export interface ApprovalCodexFacade {
 }
 
 export interface ApprovalCardSender {
-  sendApprovalCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<void | { messageId: string }>;
+  sendApprovalCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<void | { messageId: string; cardId: string }>;
 }
 
 export interface ApprovalManagerOptions {
@@ -66,7 +66,7 @@ export interface ApprovalManagerOptions {
   ownerOpenId: string;
   codex: ApprovalCodexFacade;
   sendCard: ApprovalCardSender["sendApprovalCard"];
-  updateCard?(input: { messageId: string; card: ApprovalCard }): Promise<void>;
+  updateCard?(input: { messageId: string; cardId: string; card: ApprovalCard }): Promise<void>;
   /** Opaque identity for one Codex App Server process/connection. */
   approvalConnectionId?: string;
   /** Explicit authority to fail-close one known disconnected generation. */
@@ -102,6 +102,7 @@ interface PendingApproval {
   mapping: ActiveMapping;
   expiresAt: number;
   cardMessageId: string | null;
+  cardId: string | null;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   state: "preparing" | "pending" | "validating" | "resolving" | "resolved" | "responded_needs_repair" | "expired" | "needs_confirmation";
 }
@@ -557,7 +558,7 @@ export class ApprovalManager {
       requestedPermissions: kind === "permissions" && isRecord(params.permissions) ? params.permissions : null,
       operation: null,
       mapping: bound,
-      expiresAt, cardMessageId: null, expiryTimer: null, state: "preparing",
+      expiresAt, cardMessageId: null, cardId: null, expiryTimer: null, state: "preparing",
     };
     // Reserve before filesystem I/O so duplicate notifications and
     // serverRequest/resolved share one authorization lifecycle.
@@ -611,9 +612,10 @@ export class ApprovalManager {
     if (!this.#applyFence(pending, "pending")) return;
     try {
       const delivery = await this.#sendApprovalCard(pending, params);
-      if (delivery !== undefined && typeof delivery.messageId === "string" && delivery.messageId.length > 0) {
+      if (delivery !== undefined && typeof delivery.messageId === "string" && delivery.messageId.length > 0 && typeof delivery.cardId === "string" && delivery.cardId.length > 0) {
         pending.cardMessageId = delivery.messageId;
-        this.#store.recordApprovalCardDelivery(pending.requestRef, pending.approvalGenerationRef, delivery.messageId);
+        pending.cardId = delivery.cardId;
+        this.#store.recordApprovalCardDelivery(pending.requestRef, pending.approvalGenerationRef, delivery.messageId, delivery.cardId);
         this.#scheduleExpiry(pending);
       }
       this.#applyFence(pending, "pending");
@@ -767,6 +769,7 @@ export class ApprovalManager {
       try {
         await this.#updateCard({
           messageId: delivery.messageId,
+          cardId: delivery.cardId,
           card: renderApprovalTerminalCard({ status: terminalStatusFromResult(delivery.state, delivery.result) }),
         });
         this.#store.markApprovalCardTerminalUpdated(delivery.requestRef, delivery.approvalGenerationRef);
@@ -1057,7 +1060,7 @@ export class ApprovalManager {
     return { state: "responded" };
   }
 
-  async #sendApprovalCard(pending: PendingApproval, params: Record<string, unknown>): Promise<void | { messageId: string }> {
+  async #sendApprovalCard(pending: PendingApproval, params: Record<string, unknown>): Promise<void | { messageId: string; cardId: string }> {
     return this.#sendCard({
       chatId: pending.chatId,
       idempotencyKey: `approval:${pending.requestRef}:${pending.nonce}`,
@@ -1099,9 +1102,9 @@ export class ApprovalManager {
   async #terminalizeCard(pending: PendingApproval, status: ApprovalTerminalStatus): Promise<void> {
     if (pending.expiryTimer !== null) clearTimeout(pending.expiryTimer);
     pending.expiryTimer = null;
-    if (pending.cardMessageId === null || this.#updateCard === undefined) return;
+    if (pending.cardMessageId === null || pending.cardId === null || this.#updateCard === undefined) return;
     try {
-      await this.#updateCard({ messageId: pending.cardMessageId, card: renderApprovalTerminalCard({ status }) });
+      await this.#updateCard({ messageId: pending.cardMessageId, cardId: pending.cardId, card: renderApprovalTerminalCard({ status }) });
       this.#store.markApprovalCardTerminalUpdated(pending.requestRef, pending.approvalGenerationRef);
     } catch {
       // Visual feedback is best-effort and must never undo or replay a Codex

@@ -73,7 +73,7 @@ function cardId(response: unknown): string {
 }
 
 /** Sends a standalone Card JSON 2.0 approval card into a mapped chat. */
-export function createOfficialApprovalCardMessageSender(client: Pick<Client, "im" | "cardkit">): (input: { chatId: string; card: ApprovalCard; idempotencyKey: string }) => Promise<{ messageId: string }> {
+export function createOfficialApprovalCardMessageSender(client: Pick<Client, "im" | "cardkit">): (input: { chatId: string; card: ApprovalCard; idempotencyKey: string }) => Promise<{ messageId: string; cardId: string }> {
   return async (input) => {
     const created = await client.cardkit.v1.card.create({ data: { type: "card_json", data: JSON.stringify(input.card) } });
     const id = cardId(created);
@@ -86,7 +86,7 @@ export function createOfficialApprovalCardMessageSender(client: Pick<Client, "im
       },
       params: { receive_id_type: "chat_id" },
     });
-    return { messageId: messageId(response) };
+    return { messageId: messageId(response), cardId: id };
   };
 }
 
@@ -123,8 +123,28 @@ export function createOfficialTaskSettingsPinner(client: Pick<Client, "im">): (i
   };
 }
 
-/** Replaces an existing interactive settings message instead of posting another card. */
-export function createOfficialApprovalCardUpdater(client: Pick<Client, "im">): (input: { messageId: string; card: ApprovalCard }) => Promise<void> {
+/** Updates the CardKit entity referenced by an approval message. */
+export function createOfficialApprovalCardUpdater(client: Pick<Client, "cardkit">): (input: { messageId: string; cardId: string; card: ApprovalCard }) => Promise<void> {
+  let sequence = Math.floor(Date.now() / 1_000);
+  return async (input) => {
+    sequence = Math.max(sequence + 1, Math.floor(Date.now() / 1_000));
+    const response = await client.cardkit.v1.card.update({
+      path: { card_id: input.cardId },
+      data: {
+        card: { type: "card_json", data: JSON.stringify(input.card) },
+        sequence,
+        uuid: createHash("sha256").update(`approval-card-update:${input.cardId}:${sequence}`).digest("hex").slice(0, 50),
+      },
+    });
+    const value = response as { code?: unknown; msg?: unknown };
+    if (typeof value.code === "number" && value.code !== 0) {
+      throw new Error(`cardkit.v1.card.update failed (${value.code}): ${typeof value.msg === "string" ? value.msg : "unknown error"}`);
+    }
+  };
+}
+
+/** Replaces a directly embedded interactive message card. */
+export function createOfficialInteractiveMessageUpdater(client: Pick<Client, "im">): (input: { messageId: string; card: ApprovalCard }) => Promise<void> {
   return async (input) => {
     const response = await client.im.v1.message.patch({
       path: { message_id: input.messageId },

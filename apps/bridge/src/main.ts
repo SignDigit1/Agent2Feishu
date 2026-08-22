@@ -20,6 +20,7 @@ import { Client, type Logger } from "@larksuiteoapi/node-sdk";
 import {
   createOfficialApprovalCardMessageSender,
   createOfficialApprovalCardUpdater,
+  createOfficialInteractiveMessageUpdater,
   createOfficialDesktopOutboundSender,
   createOfficialMessageExistenceChecker,
   createOfficialTaskSettingsPinner,
@@ -301,13 +302,14 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       await sendApprovalCardMessage(input);
     };
     const updateApprovalCard = createOfficialApprovalCardUpdater(client);
+    const updateTaskSettingsCard = createOfficialInteractiveMessageUpdater(client);
     taskSettings = new TaskSettingsManager({
       store,
       codex: appServer,
       sendPersistentCard: createOfficialApprovalCardMessageSender(client),
       messageExists: createOfficialMessageExistenceChecker(client),
       pinCard: createOfficialTaskSettingsPinner(client),
-      updateCard: updateApprovalCard,
+      updateCard: updateTaskSettingsCard,
       warn: options.warn,
     });
     await taskSettings.start();

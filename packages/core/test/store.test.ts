@@ -352,9 +352,10 @@ describe("SyncStore", () => {
       payload: { expiresAt: 100, threadId: "thr-card" }, createdAt: 1,
     });
 
-    expect(store.recordApprovalCardDelivery(requestRef, generationRef, "om-card")).toBe(true);
+    expect(store.recordApprovalCardDelivery(requestRef, generationRef, "om-card", "card-entity")).toBe(true);
     expect(store.listUnterminalizedApprovalCardDeliveries()).toEqual([expect.objectContaining({
       requestRef, approvalGenerationRef: generationRef, messageId: "om-card",
+      cardId: "card-entity",
       expiresAt: 100, state: "pending",
     })]);
     expect(store.markApprovalCardTerminalUpdated(requestRef, generationRef)).toBe(true);
