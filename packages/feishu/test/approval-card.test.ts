@@ -62,6 +62,17 @@ describe("approval cards", () => {
     expect(card.body.elements.some((element) => element.tag === "button" || element.tag === "action")).toBe(false);
   });
 
+  it("shows that the task resumed after an approval is allowed", () => {
+    // Break caught: a successful approval only says "allowed", leaving the
+    // owner unsure whether Codex actually resumed the interrupted task.
+    const card = renderApprovalTerminalCard({ status: "allowed" });
+
+    expect(card.body.elements).toContainEqual({
+      tag: "markdown",
+      content: "任务正在运行…",
+    });
+  });
+
   it("keeps project identity opaque in mode callbacks", () => {
     // Break caught: a card callback exposing a workspace path/project key to Feishu.
     const picker = renderProjectModeCard({ threadId: "thr-1", projectRef: "project:9f1c", currentMode: "workspace-write" });

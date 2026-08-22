@@ -119,7 +119,7 @@ export function renderApprovalTerminalCard(input: { status: ApprovalTerminalStat
     schema: "2.0",
     config: { update_multi: true },
     header: { template: selected.template, title: { tag: "plain_text", content: selected.title } },
-    body: { elements: [{ tag: "markdown", content: selected.title }] },
+    body: { elements: [{ tag: "markdown", content: input.status === "allowed" ? "任务正在运行…" : selected.title }] },
   };
 }
 
