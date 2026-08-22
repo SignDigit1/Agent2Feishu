@@ -341,6 +341,26 @@ describe("SyncStore", () => {
     expect(store.findApprovalIntent(claimed.requestRef, claimed.approvalGenerationRef)?.state).toBe("pending");
   });
 
+  it("persists approval card delivery and terminal-update state across restart", () => {
+    // Break caught: a process restart losing the message ID needed to remove
+    // buttons from a completed or expired Feishu approval card.
+    const store = openStore();
+    const requestRef = `approval-request:${"4".repeat(64)}`;
+    const generationRef = `approval-generation:${"5".repeat(64)}`;
+    store.recordApprovalIntent({
+      requestRef, approvalGenerationRef: generationRef,
+      payload: { expiresAt: 100, threadId: "thr-card" }, createdAt: 1,
+    });
+
+    expect(store.recordApprovalCardDelivery(requestRef, generationRef, "om-card")).toBe(true);
+    expect(store.listUnterminalizedApprovalCardDeliveries()).toEqual([expect.objectContaining({
+      requestRef, approvalGenerationRef: generationRef, messageId: "om-card",
+      expiresAt: 100, state: "pending",
+    })]);
+    expect(store.markApprovalCardTerminalUpdated(requestRef, generationRef)).toBe(true);
+    expect(store.listUnterminalizedApprovalCardDeliveries()).toEqual([]);
+  });
+
   it("leaves an approval request lease untouched when its generation does not match", () => {
     // Break caught: exact-row UPDATE missing while a request-only cleanup
     // still deleted another generation's lease before throwing.

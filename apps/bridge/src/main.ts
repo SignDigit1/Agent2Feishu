@@ -357,6 +357,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       approvalConnectionId,
       recoverApprovalConnectionId: options.recoverApprovalConnectionId,
     });
+    await approvalManager.reconcileApprovalCards();
     const desktopApprovalIpc = options.desktopApprovalIpc ?? new CodexDesktopApprovalIpc();
     const desktopApprovalManagerFor = (ownerClientId: string) => {
       const existing = desktopApprovalManagers.get(ownerClientId);

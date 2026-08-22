@@ -47,7 +47,7 @@ export function requireSecondConfirmation(current: AccessMode, target: AccessMod
   return current !== "full-access" && target === "full-access";
 }
 
-type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "releaseUnsentApprovalIntent" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "claimExactApprovalResponse" | "markExactApprovalResponseWritten" | "commitExactRuleFromApproval" | "revokeExactApprovalCommit" | "revokeExactApprovalGeneration" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "findApprovalRule">;
+type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "releaseUnsentApprovalIntent" | "recordApprovalCardDelivery" | "listUnterminalizedApprovalCardDeliveries" | "markApprovalCardTerminalUpdated" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "claimExactApprovalResponse" | "markExactApprovalResponseWritten" | "commitExactRuleFromApproval" | "revokeExactApprovalCommit" | "revokeExactApprovalGeneration" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "findApprovalRule">;
 type RequestId = string | number;
 type ApprovalResponse = Record<string, unknown>;
 const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -482,6 +482,7 @@ export class ApprovalManager {
   readonly #pending = new Map<string, PendingApproval>();
   readonly #challenges = new Map<string, PendingChallenge>();
   readonly #latestChallengeByProject = new Map<string, string>();
+  #reconciliationTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: ApprovalManagerOptions) {
     this.#store = options.store;
@@ -612,6 +613,7 @@ export class ApprovalManager {
       const delivery = await this.#sendApprovalCard(pending, params);
       if (delivery !== undefined && typeof delivery.messageId === "string" && delivery.messageId.length > 0) {
         pending.cardMessageId = delivery.messageId;
+        this.#store.recordApprovalCardDelivery(pending.requestRef, pending.approvalGenerationRef, delivery.messageId);
         this.#scheduleExpiry(pending);
       }
       this.#applyFence(pending, "pending");
@@ -706,6 +708,8 @@ export class ApprovalManager {
 
   close(): void {
     const failures: unknown[] = [];
+    if (this.#reconciliationTimer !== null) clearTimeout(this.#reconciliationTimer);
+    this.#reconciliationTimer = null;
     try {
       this.#store.revokeExactApprovalGeneration(this.#approvalGenerationRef, "close", this.#now());
     } catch (error) {
@@ -741,6 +745,42 @@ export class ApprovalManager {
     if (policy === null) return { accepted: false, reason: "unmapped_chat" };
     await this.#sendCard({ chatId: input.chatId, idempotencyKey: `project-mode-picker:${input.threadId}`, card: renderProjectModeCard({ threadId: input.threadId, projectRef: projectRef(mapping.projectKey), currentMode: policy.accessMode }) });
     return { accepted: true };
+  }
+
+  async reconcileApprovalCards(): Promise<void> {
+    if (this.#reconciliationTimer !== null) clearTimeout(this.#reconciliationTimer);
+    this.#reconciliationTimer = null;
+    let nextExpiry = Number.POSITIVE_INFINITY;
+    for (const delivery of this.#store.listUnterminalizedApprovalCardDeliveries()) {
+      if (delivery.state === "pending" && delivery.expiresAt > this.#now()) {
+        nextExpiry = Math.min(nextExpiry, delivery.expiresAt);
+        continue;
+      }
+      if (delivery.state === "pending") {
+        try {
+          this.#store.markApprovalIntentNeedsConfirmation(delivery.requestRef, delivery.approvalGenerationRef);
+        } catch {
+          continue;
+        }
+      }
+      if (this.#updateCard === undefined) continue;
+      try {
+        await this.#updateCard({
+          messageId: delivery.messageId,
+          card: renderApprovalTerminalCard({ status: terminalStatusFromResult(delivery.state, delivery.result) }),
+        });
+        this.#store.markApprovalCardTerminalUpdated(delivery.requestRef, delivery.approvalGenerationRef);
+      } catch {
+        nextExpiry = Math.min(nextExpiry, this.#now() + 60_000);
+      }
+    }
+    if (Number.isFinite(nextExpiry)) {
+      this.#reconciliationTimer = setTimeout(() => {
+        this.#reconciliationTimer = null;
+        void this.reconcileApprovalCards();
+      }, Math.max(0, nextExpiry - this.#now()));
+      this.#reconciliationTimer.unref();
+    }
   }
 
   #mappingForThread(threadId: string): { chatId: string; projectKey: string; cwd: string | null } | null {
@@ -1062,10 +1102,21 @@ export class ApprovalManager {
     if (pending.cardMessageId === null || this.#updateCard === undefined) return;
     try {
       await this.#updateCard({ messageId: pending.cardMessageId, card: renderApprovalTerminalCard({ status }) });
+      this.#store.markApprovalCardTerminalUpdated(pending.requestRef, pending.approvalGenerationRef);
     } catch {
       // Visual feedback is best-effort and must never undo or replay a Codex
       // approval response that already crossed the transport boundary.
+      this.#scheduleReconciliationRetry();
     }
+  }
+
+  #scheduleReconciliationRetry(): void {
+    if (this.#reconciliationTimer !== null) return;
+    this.#reconciliationTimer = setTimeout(() => {
+      this.#reconciliationTimer = null;
+      void this.reconcileApprovalCards();
+    }, 60_000);
+    this.#reconciliationTimer.unref();
   }
 
   #persistPending(pending: PendingApproval): boolean {
@@ -1128,5 +1179,14 @@ function isApprovalButton(value: unknown): value is ApprovalCardButton {
 function terminalStatus(decision: ApprovalCardButton): ApprovalTerminalStatus {
   if (decision === "deny") return "denied";
   if (decision === "cancel") return "cancelled";
+  return "allowed";
+}
+
+function terminalStatusFromResult(state: "pending" | "completed" | "needs_confirmation", result: unknown): ApprovalTerminalStatus {
+  if (state !== "completed") return "expired";
+  const decision = isRecord(result) ? result.decision : null;
+  if (decision === "deny") return "denied";
+  if (decision === "cancel") return "cancelled";
+  if (decision === "server_resolved") return "expired";
   return "allowed";
 }

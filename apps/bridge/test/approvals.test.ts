@@ -187,6 +187,73 @@ describe("ApprovalManager", () => {
     });
   });
 
+  it("repairs a terminal card after an update failure and manager restart", async () => {
+    // Break caught: the Codex response completes while message.patch fails,
+    // leaving no durable way for the restarted bridge to remove the buttons.
+    const value = store();
+    const sendCard = vi.fn(async () => ({ messageId: "om-repair" }));
+    const first = new ApprovalManager({
+      store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
+      sendCard, updateCard: vi.fn(async () => { throw new Error("temporary patch failure"); }),
+      approvalConnectionId: "terminal-repair-first", now: () => 100,
+    });
+    await first.onNotification({ id: "terminal-repair", method: "item/fileChange/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
+    } });
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements
+      .flatMap(cardActions)
+      .find((button) => button.value.decision === "allow-once")?.value;
+    await expect(first.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
+
+    const updateCard = vi.fn(async () => undefined);
+    const restarted = new ApprovalManager({
+      store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
+      sendCard: vi.fn(async () => undefined), updateCard,
+      approvalConnectionId: "terminal-repair-second", now: () => 101,
+    });
+    await restarted.reconcileApprovalCards();
+
+    expect(updateCard).toHaveBeenCalledWith({
+      messageId: "om-repair",
+      card: expect.objectContaining({
+        header: expect.objectContaining({ title: { tag: "plain_text", content: "已允许" } }),
+      }),
+    });
+  });
+
+  it("retries a failed terminal card update without replaying the approval", async () => {
+    // Break caught: a transient Feishu message.patch failure leaving live
+    // buttons until the bridge happens to restart.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(100);
+      const value = store();
+      const respond = vi.fn();
+      const updateCard = vi.fn()
+        .mockRejectedValueOnce(new Error("temporary patch failure"))
+        .mockResolvedValueOnce(undefined);
+      const sendCard = vi.fn(async () => ({ messageId: "om-retry" }));
+      const manager = new ApprovalManager({
+        store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: respond },
+        sendCard, updateCard, now: Date.now,
+      });
+      await manager.onNotification({ id: "terminal-retry", method: "item/fileChange/requestApproval", params: {
+        threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
+      } });
+      const action = sendCard.mock.calls[0]?.[0].card.body.elements
+        .flatMap(cardActions)
+        .find((button) => button.value.decision === "allow-once")?.value;
+      await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
+
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(updateCard).toHaveBeenCalledTimes(2);
+      expect(respond).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("derives safe v2 capabilities from generated-shaped requests without availableDecisions", async () => {
     // Break caught: real generated command approvals hiding the operation the
     // owner must evaluate, or leaking its secret assignment value.

@@ -58,6 +58,15 @@ export interface ApprovalIntentCompletionResult {
   completed: boolean;
 }
 
+export interface ApprovalCardDeliveryRecord {
+  requestRef: string;
+  approvalGenerationRef: string;
+  messageId: string;
+  expiresAt: number;
+  state: OutboundIntent["state"];
+  result: unknown | null;
+}
+
 export interface OutboundIntent {
   idempotencyKey: string;
   kind: string;
@@ -1175,6 +1184,60 @@ export class SyncStore {
       return changed === 1;
     });
     return release.immediate();
+  }
+
+  recordApprovalCardDelivery(requestRef: string, approvalGenerationRef: string, messageId: string): boolean {
+    assertApprovalReference("requestRef", requestRef, "approval-request:");
+    assertApprovalReference("approvalGenerationRef", approvalGenerationRef, "approval-generation:");
+    if (messageId.length === 0) throw new TypeError("messageId must not be empty");
+    const record = this.#db.transaction(() => this.#db.prepare<[string, string, string]>(`
+      UPDATE outbound_intents
+      SET payload_json = json_set(payload_json, '$.cardMessageId', ?, '$.cardTerminalUpdated', 0)
+      WHERE idempotency_key = ? AND kind = 'feishu-approval' AND approval_generation_ref = ?
+    `).run(messageId, requestRef, approvalGenerationRef).changes === 1);
+    return record.immediate();
+  }
+
+  listUnterminalizedApprovalCardDeliveries(): ApprovalCardDeliveryRecord[] {
+    const rows = this.#db.prepare<[], {
+      idempotency_key: string;
+      approval_generation_ref: string;
+      payload_json: string;
+      state: OutboundIntent["state"];
+      result_json: string | null;
+    }>(`
+      SELECT idempotency_key, approval_generation_ref, payload_json, state, result_json
+      FROM outbound_intents
+      WHERE kind = 'feishu-approval'
+        AND approval_generation_ref IS NOT NULL
+        AND json_type(payload_json, '$.cardMessageId') = 'text'
+        AND COALESCE(json_extract(payload_json, '$.cardTerminalUpdated'), 0) <> 1
+      ORDER BY created_at ASC, idempotency_key COLLATE BINARY ASC
+    `).all();
+    return rows.flatMap((row) => {
+      const payload = JSON.parse(row.payload_json) as { cardMessageId?: unknown; expiresAt?: unknown };
+      if (typeof payload.cardMessageId !== "string" || typeof payload.expiresAt !== "number") return [];
+      return [{
+        requestRef: row.idempotency_key,
+        approvalGenerationRef: row.approval_generation_ref,
+        messageId: payload.cardMessageId,
+        expiresAt: payload.expiresAt,
+        state: row.state,
+        result: row.result_json === null ? null : JSON.parse(row.result_json),
+      }];
+    });
+  }
+
+  markApprovalCardTerminalUpdated(requestRef: string, approvalGenerationRef: string): boolean {
+    assertApprovalReference("requestRef", requestRef, "approval-request:");
+    assertApprovalReference("approvalGenerationRef", approvalGenerationRef, "approval-generation:");
+    const mark = this.#db.transaction(() => this.#db.prepare<[string, string]>(`
+      UPDATE outbound_intents
+      SET payload_json = json_set(payload_json, '$.cardTerminalUpdated', 1)
+      WHERE idempotency_key = ? AND kind = 'feishu-approval' AND approval_generation_ref = ?
+        AND json_type(payload_json, '$.cardMessageId') = 'text'
+    `).run(requestRef, approvalGenerationRef).changes === 1);
+    return mark.immediate();
   }
 
   markPendingApprovalGenerationNeedsConfirmation(approvalGenerationRef: string): number {
