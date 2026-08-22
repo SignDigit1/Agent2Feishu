@@ -8,11 +8,13 @@ import { redactSecretsForFeishu } from "@codex-feishu/core/redaction";
 import type { SyncStore } from "@codex-feishu/core/store";
 import {
   renderApprovalCard,
+  renderApprovalTerminalCard,
   renderProjectModeConfirmationCard,
   renderProjectModeCard,
   type ApprovalCard,
   type ApprovalCardButton,
   type ApprovalCardKind,
+  type ApprovalTerminalStatus,
 } from "@codex-feishu/feishu/cards/approval-card";
 
 export type TurnPolicy = {
@@ -56,7 +58,7 @@ export interface ApprovalCodexFacade {
 }
 
 export interface ApprovalCardSender {
-  sendApprovalCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<void>;
+  sendApprovalCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<void | { messageId: string }>;
 }
 
 export interface ApprovalManagerOptions {
@@ -64,6 +66,7 @@ export interface ApprovalManagerOptions {
   ownerOpenId: string;
   codex: ApprovalCodexFacade;
   sendCard: ApprovalCardSender["sendApprovalCard"];
+  updateCard?(input: { messageId: string; card: ApprovalCard }): Promise<void>;
   /** Opaque identity for one Codex App Server process/connection. */
   approvalConnectionId?: string;
   /** Explicit authority to fail-close one known disconnected generation. */
@@ -98,6 +101,8 @@ interface PendingApproval {
   operation: ExactOperation | null;
   mapping: ActiveMapping;
   expiresAt: number;
+  cardMessageId: string | null;
+  expiryTimer: ReturnType<typeof setTimeout> | null;
   state: "preparing" | "pending" | "validating" | "resolving" | "resolved" | "responded_needs_repair" | "expired" | "needs_confirmation";
 }
 
@@ -468,6 +473,7 @@ export class ApprovalManager {
   readonly #ownerOpenId: string;
   readonly #codex: ApprovalCodexFacade;
   readonly #sendCard: ApprovalCardSender["sendApprovalCard"];
+  readonly #updateCard: ApprovalManagerOptions["updateCard"];
   readonly #approvalGenerationRef: string;
   readonly #realpath: ApprovalCwdRealpath;
   readonly #now: () => number;
@@ -482,6 +488,7 @@ export class ApprovalManager {
     this.#ownerOpenId = options.ownerOpenId;
     this.#codex = options.codex;
     this.#sendCard = options.sendCard;
+    this.#updateCard = options.updateCard;
     this.#approvalGenerationRef = approvalGenerationRef(options.approvalConnectionId ?? randomUUID());
     this.#realpath = realpathWithDeadline(options.realpath ?? defaultApprovalRealpath, options.realpathDeadlineMs ?? 5_000);
     this.#now = options.now ?? Date.now;
@@ -517,6 +524,7 @@ export class ApprovalManager {
         const pending = this.#pending.get(requestRef);
         if (pending?.state === "preparing" || pending?.state === "pending" || pending?.state === "validating" || pending?.state === "resolving" || pending?.state === "responded_needs_repair") {
           pending.state = "resolved";
+          await this.#terminalizeCard(pending, "expired");
         }
         if (failures.length > 0) throw new AggregateError(failures, "Approval server resolution failed");
       }
@@ -548,7 +556,7 @@ export class ApprovalManager {
       requestedPermissions: kind === "permissions" && isRecord(params.permissions) ? params.permissions : null,
       operation: null,
       mapping: bound,
-      expiresAt, state: "preparing",
+      expiresAt, cardMessageId: null, expiryTimer: null, state: "preparing",
     };
     // Reserve before filesystem I/O so duplicate notifications and
     // serverRequest/resolved share one authorization lifecycle.
@@ -601,7 +609,11 @@ export class ApprovalManager {
     }
     if (!this.#applyFence(pending, "pending")) return;
     try {
-      await this.#sendApprovalCard(pending, params);
+      const delivery = await this.#sendApprovalCard(pending, params);
+      if (delivery !== undefined && typeof delivery.messageId === "string" && delivery.messageId.length > 0) {
+        pending.cardMessageId = delivery.messageId;
+        this.#scheduleExpiry(pending);
+      }
       this.#applyFence(pending, "pending");
     } catch (error) {
       this.#pending.delete(requestRef);
@@ -637,6 +649,7 @@ export class ApprovalManager {
     if (this.#now() >= pending.expiresAt) {
       this.#revokePending(pending, "expired", "expired");
       this.#store.appendAuditEvent({ kind: "approval_expired", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey } });
+      await this.#terminalizeCard(pending, "expired");
       return { accepted: false, reason: "expired" };
     }
     if (pending.kind === "permissions" && input.action.permissions !== undefined && !requestedPermissionSubset(input.action.permissions, pending.requestedPermissions)) {
@@ -664,7 +677,10 @@ export class ApprovalManager {
     const response = responseFor(pending, decision);
     if (response === null) return { accepted: false, reason: "unsupported" };
     const finalized = await this.#respondAndFinalize(pending, response, decision);
-    if (finalized.state === "responded") return { accepted: true };
+    if (finalized.state === "responded") {
+      await this.#terminalizeCard(pending, terminalStatus(decision));
+      return { accepted: true };
+    }
     if (finalized.state === "unresolved") return { accepted: false, reason: "unresolved" };
     throw finalized.error;
   }
@@ -701,6 +717,8 @@ export class ApprovalManager {
       failures.push(error);
     }
     for (const pending of this.#pending.values()) {
+      if (pending.expiryTimer !== null) clearTimeout(pending.expiryTimer);
+      pending.expiryTimer = null;
       if (pending.state === "preparing" || pending.state === "pending" || pending.state === "validating" || pending.state === "resolving" || pending.state === "responded_needs_repair") {
         pending.state = "expired";
         try {
@@ -999,8 +1017,8 @@ export class ApprovalManager {
     return { state: "responded" };
   }
 
-  async #sendApprovalCard(pending: PendingApproval, params: Record<string, unknown>): Promise<void> {
-    await this.#sendCard({
+  async #sendApprovalCard(pending: PendingApproval, params: Record<string, unknown>): Promise<void | { messageId: string }> {
+    return this.#sendCard({
       chatId: pending.chatId,
       idempotencyKey: `approval:${pending.requestRef}:${pending.nonce}`,
       card: renderApprovalCard({ requestId: pending.requestRef, nonce: pending.nonce, threadId: pending.threadId, turnId: pending.turnId, kind: pending.kind,
@@ -1008,6 +1026,46 @@ export class ApprovalManager {
         canPersistExactRule: pending.operation !== null && pending.proposedExecpolicyAmendment == null,
         expiresAt: pending.expiresAt, summary: summaryFor(pending.kind, params) }),
     });
+  }
+
+  #scheduleExpiry(pending: PendingApproval): void {
+    if (pending.expiryTimer !== null) clearTimeout(pending.expiryTimer);
+    const delay = Math.max(0, pending.expiresAt - this.#now());
+    pending.expiryTimer = setTimeout(() => {
+      pending.expiryTimer = null;
+      void this.#expireVisibleApproval(pending);
+    }, delay);
+    pending.expiryTimer.unref();
+  }
+
+  async #expireVisibleApproval(pending: PendingApproval): Promise<void> {
+    if (pending.state !== "pending" || this.#now() < pending.expiresAt) return;
+    try {
+      this.#revokePending(pending, "expired", "expired");
+      this.#store.appendAuditEvent({
+        kind: "approval_expired",
+        projectKey: projectRef(pending.projectKey),
+        threadId: pending.threadId,
+        chatId: pending.chatId,
+        details: { requestId: pending.requestIdKey },
+      });
+    } catch {
+      // The visible card must still be made non-actionable when durable
+      // bookkeeping has already reached an equivalent terminal state.
+    }
+    await this.#terminalizeCard(pending, "expired");
+  }
+
+  async #terminalizeCard(pending: PendingApproval, status: ApprovalTerminalStatus): Promise<void> {
+    if (pending.expiryTimer !== null) clearTimeout(pending.expiryTimer);
+    pending.expiryTimer = null;
+    if (pending.cardMessageId === null || this.#updateCard === undefined) return;
+    try {
+      await this.#updateCard({ messageId: pending.cardMessageId, card: renderApprovalTerminalCard({ status }) });
+    } catch {
+      // Visual feedback is best-effort and must never undo or replay a Codex
+      // approval response that already crossed the transport boundary.
+    }
   }
 
   #persistPending(pending: PendingApproval): boolean {
@@ -1065,4 +1123,10 @@ export class ApprovalManager {
 
 function isApprovalButton(value: unknown): value is ApprovalCardButton {
   return value === "allow-once" || value === "allow-session" || value === "always-allow" || value === "always-allow-exact" || value === "deny" || value === "cancel";
+}
+
+function terminalStatus(decision: ApprovalCardButton): ApprovalTerminalStatus {
+  if (decision === "deny") return "denied";
+  if (decision === "cancel") return "cancelled";
+  return "allowed";
 }

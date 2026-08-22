@@ -29,9 +29,11 @@ export interface ApprovalCardInput extends ApprovalDecisionCapabilities {
 export interface ApprovalCard {
   schema: "2.0";
   config: { update_multi: true };
-  header: { template: "orange" | "blue"; title: { tag: "plain_text"; content: string } };
+  header: { template: "orange" | "blue" | "green" | "grey"; title: { tag: "plain_text"; content: string } };
   body: { elements: Array<Record<string, unknown>> };
 }
+
+export type ApprovalTerminalStatus = "allowed" | "denied" | "cancelled" | "expired";
 
 const labels: Record<ApprovalCardButton, string> = {
   "allow-once": "允许一次",
@@ -88,6 +90,22 @@ export function renderApprovalCard(input: ApprovalCardInput): ApprovalCard {
         ...actions,
       ],
     },
+  };
+}
+
+export function renderApprovalTerminalCard(input: { status: ApprovalTerminalStatus }): ApprovalCard {
+  const presentation = {
+    allowed: { template: "green", title: "已允许" },
+    denied: { template: "grey", title: "已拒绝" },
+    cancelled: { template: "grey", title: "已取消" },
+    expired: { template: "grey", title: "审批已失效" },
+  } as const;
+  const selected = presentation[input.status];
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: { template: selected.template, title: { tag: "plain_text", content: selected.title } },
+    body: { elements: [{ tag: "markdown", content: selected.title }] },
   };
 }
 

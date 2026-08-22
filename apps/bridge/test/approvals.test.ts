@@ -106,6 +106,87 @@ describe("approval generation references", () => {
 });
 
 describe("ApprovalManager", () => {
+  it("replaces an accepted approval card with a non-actionable terminal card", async () => {
+    // Break caught: Codex receives the approval but the Feishu card keeps its
+    // live allow/deny buttons and gives no visible completion feedback.
+    const value = store();
+    const updateCard = vi.fn(async () => undefined);
+    const sendCard = vi.fn(async () => ({ messageId: "om-approval" }));
+    const manager = new ApprovalManager({
+      store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
+      sendCard, updateCard, now: () => 100,
+    });
+    await manager.onNotification({ id: "terminal-card", method: "item/fileChange/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
+    } });
+    const action = sendCard.mock.calls[0]?.[0].card.body.elements
+      .flatMap(cardActions)
+      .find((button) => button.value.decision === "allow-once")?.value;
+
+    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
+    expect(updateCard).toHaveBeenCalledWith({
+      messageId: "om-approval",
+      card: expect.objectContaining({
+        header: expect.objectContaining({ title: { tag: "plain_text", content: "已允许" } }),
+      }),
+    });
+    const updated = updateCard.mock.calls[0]?.[0].card;
+    expect(updated.body.elements.some((element: Record<string, unknown>) => element.tag === "button" || element.tag === "action")).toBe(false);
+  });
+
+  it("automatically replaces an expired approval card without waiting for another click", async () => {
+    // Break caught: an elapsed approval remains visually live forever unless
+    // the owner happens to click it.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(100);
+      const value = store();
+      const updateCard = vi.fn(async () => undefined);
+      const manager = new ApprovalManager({
+        store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
+        sendCard: vi.fn(async () => ({ messageId: "om-expiring" })), updateCard,
+        now: Date.now, approvalTtlMs: 10,
+      });
+      await manager.onNotification({ id: "expiring-card", method: "item/fileChange/requestApproval", params: {
+        threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
+      } });
+
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(updateCard).toHaveBeenCalledWith({
+        messageId: "om-expiring",
+        card: expect.objectContaining({
+          header: expect.objectContaining({ title: { tag: "plain_text", content: "审批已失效" } }),
+        }),
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("expires the visible card when Codex resolves the request elsewhere", async () => {
+    // Break caught: approving or cancelling in the desktop app leaves the
+    // corresponding Feishu card looking live.
+    const value = store();
+    const updateCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({
+      store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
+      sendCard: vi.fn(async () => ({ messageId: "om-resolved" })), updateCard, now: () => 100,
+    });
+    await manager.onNotification({ id: "resolved-card", method: "item/fileChange/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
+    } });
+
+    await manager.onNotification({ method: "serverRequest/resolved", params: { requestId: "resolved-card" } });
+
+    expect(updateCard).toHaveBeenCalledWith({
+      messageId: "om-resolved",
+      card: expect.objectContaining({
+        header: expect.objectContaining({ title: { tag: "plain_text", content: "审批已失效" } }),
+      }),
+    });
+  });
+
   it("derives safe v2 capabilities from generated-shaped requests without availableDecisions", async () => {
     // Break caught: real generated command approvals hiding the operation the
     // owner must evaluate, or leaking its secret assignment value.

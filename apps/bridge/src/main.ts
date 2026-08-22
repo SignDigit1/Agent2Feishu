@@ -19,7 +19,6 @@ import { Client, type Logger } from "@larksuiteoapi/node-sdk";
 
 import {
   createOfficialApprovalCardMessageSender,
-  createOfficialApprovalCardSender,
   createOfficialApprovalCardUpdater,
   createOfficialDesktopOutboundSender,
   createOfficialMessageExistenceChecker,
@@ -297,7 +296,10 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       ownerOpenId: options.ownerOpenId,
       warn: options.warn,
     });
-    const sendApprovalCard = createOfficialApprovalCardSender(client);
+    const sendApprovalCardMessage = createOfficialApprovalCardMessageSender(client);
+    const sendApprovalCard = async (input: Parameters<typeof sendApprovalCardMessage>[0]): Promise<void> => {
+      await sendApprovalCardMessage(input);
+    };
     const updateApprovalCard = createOfficialApprovalCardUpdater(client);
     taskSettings = new TaskSettingsManager({
       store,
@@ -350,7 +352,8 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       store,
       ownerOpenId: options.ownerOpenId,
       codex: appServer,
-      sendCard: sendApprovalCard,
+      sendCard: sendApprovalCardMessage,
+      updateCard: updateApprovalCard,
       approvalConnectionId,
       recoverApprovalConnectionId: options.recoverApprovalConnectionId,
     });
@@ -365,7 +368,8 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
           store,
           ownerOpenId: options.ownerOpenId,
           codex: responder,
-          sendCard: sendApprovalCard,
+          sendCard: sendApprovalCardMessage,
+          updateCard: updateApprovalCard,
           approvalConnectionId: `desktop-${approvalConnectionId}-${desktopApprovalManagers.size}`,
         }),
       };

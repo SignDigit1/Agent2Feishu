@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { decisionButtons, renderApprovalCard, renderNewTaskProjectCard, renderProjectModeConfirmationCard, renderProjectModeCard, renderTaskSettingsCard } from "../src/cards/approval-card.js";
+import { decisionButtons, renderApprovalCard, renderApprovalTerminalCard, renderNewTaskProjectCard, renderProjectModeConfirmationCard, renderProjectModeCard, renderTaskSettingsCard } from "../src/cards/approval-card.js";
 
 describe("approval cards", () => {
   it("only renders protocol decisions that this request supports", () => {
@@ -44,6 +44,22 @@ describe("approval cards", () => {
       expect.objectContaining({ behaviors: [expect.objectContaining({ type: "callback", value: expect.objectContaining({ action: "approval", decision: "deny" }) })] }),
       expect.objectContaining({ behaviors: [expect.objectContaining({ type: "callback", value: expect.objectContaining({ action: "approval", decision: "cancel" }) })] }),
     ]));
+  });
+
+  it.each([
+    ["allowed", "green", "已允许"],
+    ["denied", "grey", "已拒绝"],
+    ["cancelled", "grey", "已取消"],
+    ["expired", "grey", "审批已失效"],
+  ] as const)("renders terminal approval state %s without actionable buttons", (status, template, title) => {
+    // Break caught: a completed or stale approval still presents buttons that
+    // appear actionable and can be clicked again.
+    const card = renderApprovalTerminalCard({ status });
+    expect(card.header).toEqual(expect.objectContaining({
+      template,
+      title: { tag: "plain_text", content: title },
+    }));
+    expect(card.body.elements.some((element) => element.tag === "button" || element.tag === "action")).toBe(false);
   });
 
   it("keeps project identity opaque in mode callbacks", () => {
