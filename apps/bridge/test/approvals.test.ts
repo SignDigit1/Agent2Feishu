@@ -109,30 +109,45 @@ describe("ApprovalManager", () => {
   it("replaces an accepted approval card with a non-actionable terminal card", async () => {
     // Break caught: Codex receives the approval but the Feishu card keeps its
     // live allow/deny buttons and gives no visible completion feedback.
-    const value = store();
-    const updateCard = vi.fn(async () => undefined);
-    const sendCard = vi.fn(async () => ({ messageId: "om-approval", cardId: "card-approval" }));
-    const manager = new ApprovalManager({
-      store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
-      sendCard, updateCard, now: () => 100,
-    });
-    await manager.onNotification({ id: "terminal-card", method: "item/fileChange/requestApproval", params: {
-      threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
-    } });
-    const action = sendCard.mock.calls[0]?.[0].card.body.elements
-      .flatMap(cardActions)
-      .find((button) => button.value.decision === "allow-once")?.value;
+    vi.useFakeTimers();
+    try {
+      const value = store();
+      let callbackReturned = false;
+      let visibleTitle = "等待 Codex 授权";
+      const updateCard = vi.fn(async (input: { card: { header: { title: { content: string } } } }) => {
+        // Feishu overwrites mutations made before the callback response has
+        // returned to CardKit. This fake preserves that external behavior.
+        if (callbackReturned) visibleTitle = input.card.header.title.content;
+      });
+      const sendCard = vi.fn(async () => ({ messageId: "om-approval", cardId: "card-approval" }));
+      const manager = new ApprovalManager({
+        store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
+        sendCard, updateCard, now: () => 100, cardActionSettleDelayMs: 500,
+      });
+      await manager.onNotification({ id: "terminal-card", method: "item/fileChange/requestApproval", params: {
+        threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
+      } });
+      const action = sendCard.mock.calls[0]?.[0].card.body.elements
+        .flatMap(cardActions)
+        .find((button) => button.value.decision === "allow-once")?.value;
 
-    await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
-    expect(updateCard).toHaveBeenCalledWith({
-      messageId: "om-approval",
-      cardId: "card-approval",
-      card: expect.objectContaining({
-        header: expect.objectContaining({ title: { tag: "plain_text", content: "已允许" } }),
-      }),
-    });
-    const updated = updateCard.mock.calls[0]?.[0].card;
-    expect(updated.body.elements.some((element: Record<string, unknown>) => element.tag === "button" || element.tag === "action")).toBe(false);
+      await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
+      callbackReturned = true;
+      expect(updateCard).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(visibleTitle).toBe("已允许");
+      expect(updateCard).toHaveBeenCalledWith({
+        messageId: "om-approval",
+        cardId: "card-approval",
+        card: expect.objectContaining({
+          header: expect.objectContaining({ title: { tag: "plain_text", content: "已允许" } }),
+        }),
+      });
+      const updated = updateCard.mock.calls[0]?.[0].card;
+      expect(updated.body.elements.some((element: Record<string, unknown>) => element.tag === "button" || element.tag === "action")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("automatically replaces an expired approval card without waiting for another click", async () => {
@@ -249,7 +264,7 @@ describe("ApprovalManager", () => {
         .find((button) => button.value.decision === "allow-once")?.value;
       await expect(manager.onCardAction({ operatorOpenId: "ou-owner", chatId: "oc-1", action })).resolves.toEqual({ accepted: true });
 
-      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(60_500);
 
       expect(updateCard).toHaveBeenCalledTimes(2);
       expect(respond).toHaveBeenCalledOnce();

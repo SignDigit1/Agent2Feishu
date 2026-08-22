@@ -78,6 +78,8 @@ export interface ApprovalManagerOptions {
   now?: () => number;
   randomId?: () => string;
   approvalTtlMs?: number;
+  /** Lets Feishu finish the card-action callback before mutating its card. */
+  cardActionSettleDelayMs?: number;
 }
 
 export type ApprovalActionResult = { accepted: true } | { accepted: false; reason: "malformed" | "not_owner" | "unmapped_chat" | "mismatch" | "expired" | "unresolved" | "unsupported" };
@@ -480,9 +482,11 @@ export class ApprovalManager {
   readonly #now: () => number;
   readonly #randomId: () => string;
   readonly #approvalTtlMs: number;
+  readonly #cardActionSettleDelayMs: number;
   readonly #pending = new Map<string, PendingApproval>();
   readonly #challenges = new Map<string, PendingChallenge>();
   readonly #latestChallengeByProject = new Map<string, string>();
+  readonly #postActionCardTimers = new Map<string, ReturnType<typeof setTimeout>>();
   #reconciliationTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: ApprovalManagerOptions) {
@@ -496,6 +500,7 @@ export class ApprovalManager {
     this.#now = options.now ?? Date.now;
     this.#randomId = options.randomId ?? randomUUID;
     this.#approvalTtlMs = options.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS;
+    this.#cardActionSettleDelayMs = options.cardActionSettleDelayMs ?? 500;
     if (options.recoverApprovalConnectionId !== undefined) {
       const recoveredGenerationRef = approvalGenerationRef(options.recoverApprovalConnectionId);
       this.#store.revokeExactApprovalGeneration(recoveredGenerationRef, "disconnected_generation", this.#now());
@@ -653,7 +658,7 @@ export class ApprovalManager {
     if (this.#now() >= pending.expiresAt) {
       this.#revokePending(pending, "expired", "expired");
       this.#store.appendAuditEvent({ kind: "approval_expired", projectKey: projectRef(pending.projectKey), threadId, chatId: input.chatId, details: { requestId: pending.requestIdKey } });
-      await this.#terminalizeCard(pending, "expired");
+      this.#schedulePostActionCardUpdate(pending, "expired");
       return { accepted: false, reason: "expired" };
     }
     if (pending.kind === "permissions" && input.action.permissions !== undefined && !requestedPermissionSubset(input.action.permissions, pending.requestedPermissions)) {
@@ -682,7 +687,7 @@ export class ApprovalManager {
     if (response === null) return { accepted: false, reason: "unsupported" };
     const finalized = await this.#respondAndFinalize(pending, response, decision);
     if (finalized.state === "responded") {
-      await this.#terminalizeCard(pending, terminalStatus(decision));
+      this.#schedulePostActionCardUpdate(pending, terminalStatus(decision));
       return { accepted: true };
     }
     if (finalized.state === "unresolved") return { accepted: false, reason: "unresolved" };
@@ -712,6 +717,8 @@ export class ApprovalManager {
     const failures: unknown[] = [];
     if (this.#reconciliationTimer !== null) clearTimeout(this.#reconciliationTimer);
     this.#reconciliationTimer = null;
+    for (const timer of this.#postActionCardTimers.values()) clearTimeout(timer);
+    this.#postActionCardTimers.clear();
     try {
       this.#store.revokeExactApprovalGeneration(this.#approvalGenerationRef, "close", this.#now());
     } catch (error) {
@@ -1100,6 +1107,9 @@ export class ApprovalManager {
   }
 
   async #terminalizeCard(pending: PendingApproval, status: ApprovalTerminalStatus): Promise<void> {
+    const postActionTimer = this.#postActionCardTimers.get(pending.requestRef);
+    if (postActionTimer !== undefined) clearTimeout(postActionTimer);
+    this.#postActionCardTimers.delete(pending.requestRef);
     if (pending.expiryTimer !== null) clearTimeout(pending.expiryTimer);
     pending.expiryTimer = null;
     if (pending.cardMessageId === null || pending.cardId === null || this.#updateCard === undefined) return;
@@ -1111,6 +1121,20 @@ export class ApprovalManager {
       // approval response that already crossed the transport boundary.
       this.#scheduleReconciliationRetry();
     }
+  }
+
+  #schedulePostActionCardUpdate(pending: PendingApproval, status: ApprovalTerminalStatus): void {
+    if (pending.expiryTimer !== null) clearTimeout(pending.expiryTimer);
+    pending.expiryTimer = null;
+    if (pending.cardMessageId === null || pending.cardId === null || this.#updateCard === undefined) return;
+    const previous = this.#postActionCardTimers.get(pending.requestRef);
+    if (previous !== undefined) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      this.#postActionCardTimers.delete(pending.requestRef);
+      void this.#terminalizeCard(pending, status);
+    }, this.#cardActionSettleDelayMs);
+    timer.unref();
+    this.#postActionCardTimers.set(pending.requestRef, timer);
   }
 
   #scheduleReconciliationRetry(): void {
