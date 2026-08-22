@@ -47,7 +47,7 @@ export function requireSecondConfirmation(current: AccessMode, target: AccessMod
   return current !== "full-access" && target === "full-access";
 }
 
-type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "releaseUnsentApprovalIntent" | "recordApprovalCardDelivery" | "listUnterminalizedApprovalCardDeliveries" | "markApprovalCardTerminalUpdated" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "claimExactApprovalResponse" | "markExactApprovalResponseWritten" | "commitExactRuleFromApproval" | "revokeExactApprovalCommit" | "revokeExactApprovalGeneration" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "findApprovalRule">;
+type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "releaseUnsentApprovalIntent" | "recordApprovalCardDelivery" | "listUnterminalizedApprovalCardDeliveries" | "markApprovalCardTerminalUpdated" | "markApprovalTurnCompleted" | "listUnfinishedApprovalTurnCards" | "markApprovalTurnCardUpdated" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "claimExactApprovalResponse" | "markExactApprovalResponseWritten" | "commitExactRuleFromApproval" | "revokeExactApprovalCommit" | "revokeExactApprovalGeneration" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "findApprovalRule">;
 type RequestId = string | number;
 type ApprovalResponse = Record<string, unknown>;
 const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -510,6 +510,14 @@ export class ApprovalManager {
 
   async onNotification(notification: unknown): Promise<void> {
     if (!isRecord(notification) || typeof notification.method !== "string" || !isRecord(notification.params)) return;
+    if (notification.method === "turn/completed") {
+      const threadId = nonEmptyString(notification.params.threadId);
+      const turn = notification.params.turn;
+      const turnId = isRecord(turn) ? nonEmptyString(turn.id) : null;
+      const mapping = threadId === null ? null : this.#mappingForThread(threadId);
+      if (turnId !== null && mapping !== null) await this.onTurnCompleted({ chatId: mapping.chatId, turnId });
+      return;
+    }
     if (notification.method === "serverRequest/resolved") {
       const rawRequestId = notification.params.requestId;
       if (typeof rawRequestId === "string" || typeof rawRequestId === "number") {
@@ -790,6 +798,31 @@ export class ApprovalManager {
         void this.reconcileApprovalCards();
       }, Math.max(0, nextExpiry - this.#now()));
       this.#reconciliationTimer.unref();
+    }
+    await this.#reconcileFinishedApprovalTurnCards();
+  }
+
+  async onTurnCompleted(input: { chatId: string; turnId: string }): Promise<void> {
+    this.#store.markApprovalTurnCompleted(input.chatId, input.turnId);
+    await this.#reconcileFinishedApprovalTurnCards();
+  }
+
+  async #reconcileFinishedApprovalTurnCards(): Promise<void> {
+    for (const delivery of this.#store.listUnfinishedApprovalTurnCards()) {
+      const postActionTimer = this.#postActionCardTimers.get(delivery.requestRef);
+      if (postActionTimer !== undefined) clearTimeout(postActionTimer);
+      this.#postActionCardTimers.delete(delivery.requestRef);
+      if (this.#updateCard === undefined) continue;
+      try {
+        await this.#updateCard({
+          messageId: delivery.messageId,
+          cardId: delivery.cardId,
+          card: renderApprovalTerminalCard({ status: "allowed", taskFinished: true }),
+        });
+        this.#store.markApprovalTurnCardUpdated(delivery.requestRef, delivery.approvalGenerationRef);
+      } catch {
+        this.#scheduleReconciliationRetry();
+      }
     }
   }
 
@@ -1114,8 +1147,11 @@ export class ApprovalManager {
     pending.expiryTimer = null;
     if (pending.cardMessageId === null || pending.cardId === null || this.#updateCard === undefined) return;
     try {
-      await this.#updateCard({ messageId: pending.cardMessageId, cardId: pending.cardId, card: renderApprovalTerminalCard({ status }) });
+      const persisted = this.#store.findApprovalIntent(pending.requestRef, pending.approvalGenerationRef);
+      const taskFinished = isRecord(persisted?.payload) && persisted.payload.turnCompleted === 1;
+      await this.#updateCard({ messageId: pending.cardMessageId, cardId: pending.cardId, card: renderApprovalTerminalCard({ status, taskFinished }) });
       this.#store.markApprovalCardTerminalUpdated(pending.requestRef, pending.approvalGenerationRef);
+      if (taskFinished) this.#store.markApprovalTurnCardUpdated(pending.requestRef, pending.approvalGenerationRef);
     } catch {
       // Visual feedback is best-effort and must never undo or replay a Codex
       // approval response that already crossed the transport boundary.

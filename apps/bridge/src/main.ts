@@ -322,6 +322,9 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       onMuteError: () => options.warn?.("Unable to mute the Feishu task chat; message delivery continues"),
     }, {
       ensureTaskSettings: (chatId) => taskSettings!.ensureForReply({ chatId }),
+      onReplyFinished: async ({ chatId, turnId }) => {
+        await approvalManager?.onTurnCompleted({ chatId, turnId });
+      },
     });
     const resolveQuotedMessage = createOfficialFeishuQuotedMessageResolver(client);
     // Acquire/start the process-singleton Hook IPC first. Inbound recovery

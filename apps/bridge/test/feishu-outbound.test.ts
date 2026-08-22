@@ -366,7 +366,47 @@ describe("official desktop outbound sender", () => {
     expect(JSON.stringify(cards)).toContain("正在读取");
     expect(JSON.stringify(cards)).not.toContain("tool output");
     expect(create).toHaveBeenCalledOnce();
+    expect(store.findReplyCardDeliveries("turn-1")).toEqual([
+      expect.objectContaining({ streamState: "completed" }),
+    ]);
     store.close();
+  });
+
+  it("notifies the lifecycle only after the visible reply reaches a terminal state", async () => {
+    // Break caught: the approval card never learns that the reply finished,
+    // so its transient running label remains visible forever.
+    const onReplyFinished = vi.fn(async () => undefined);
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: {
+        create: vi.fn(),
+        reply: vi.fn(async () => ({ code: 0, data: { message_id: "om-reply" } })),
+      } } },
+      cardkit: { v1: {
+        card: {
+          create: vi.fn(async () => ({ code: 0, data: { card_id: "card-1" } })),
+          update: vi.fn(async () => ({ code: 0, data: {} })),
+          settings: vi.fn(async () => ({ code: 0, data: {} })),
+        },
+        cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) },
+      } },
+    } as never, undefined, undefined, {
+      ensureTaskSettings: vi.fn(async () => undefined),
+      onReplyFinished,
+    } as never);
+
+    const stream = await sender.createReplyStream({
+      chatId: "oc-1",
+      turnId: "turn-1",
+      sourceMessageId: "om-source",
+      idempotencyKey: "reply-1",
+    });
+    await stream.finish();
+
+    expect(onReplyFinished).toHaveBeenCalledWith({
+      chatId: "oc-1",
+      turnId: "turn-1",
+      state: "completed",
+    });
   });
 
   it("recovers the persisted visible card after reply intent completion is interrupted", async () => {
@@ -408,7 +448,13 @@ describe("official desktop outbound sender", () => {
     expect(cardCreate).not.toHaveBeenCalled();
     expect(reply).toHaveBeenCalledOnce();
     expect(cardUpdate.mock.calls.some((call) => call[0].path.card_id === "card-original")).toBe(true);
-    expect(store.findReplyCardDeliveries("turn-crash")).toEqual([{ turnId: "turn-crash", chunkIndex: 0, cardId: "card-original", messageId: "om-original" }]);
+    expect(store.findReplyCardDeliveries("turn-crash")).toEqual([{
+      turnId: "turn-crash",
+      chunkIndex: 0,
+      cardId: "card-original",
+      messageId: "om-original",
+      streamState: "completed",
+    }]);
     store.close();
   });
 });

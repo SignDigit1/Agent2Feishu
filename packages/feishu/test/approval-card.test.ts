@@ -73,6 +73,17 @@ describe("approval cards", () => {
     });
   });
 
+  it("shows that the approved task has ended after its reply finishes", () => {
+    // Break caught: an approval card permanently claiming the task is still
+    // running after the corresponding reply has already reached a terminal state.
+    const card = renderApprovalTerminalCard({ status: "allowed", taskFinished: true } as never);
+
+    expect(card.body.elements).toContainEqual({
+      tag: "markdown",
+      content: "本轮已结束",
+    });
+  });
+
   it("keeps project identity opaque in mode callbacks", () => {
     // Break caught: a card callback exposing a workspace path/project key to Feishu.
     const picker = renderProjectModeCard({ threadId: "thr-1", projectRef: "project:9f1c", currentMode: "workspace-write" });

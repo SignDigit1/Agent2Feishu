@@ -34,6 +34,7 @@ export interface DesktopNotificationPolicy {
 
 export interface DesktopReplyLifecycle {
   ensureTaskSettings(chatId: string): Promise<unknown>;
+  onReplyFinished?(input: { chatId: string; turnId: string; state: "completed" | "failed" | "interrupted" }): Promise<void>;
 }
 
 async function ensureChatMuted(policy: DesktopNotificationPolicy | undefined, chatId: string): Promise<void> {
@@ -160,12 +161,30 @@ export function createOfficialInteractiveMessageUpdater(client: Pick<Client, "im
 /** SDK-backed outbound boundary. Every visible request/reply gets a stable Feishu UUID. */
 export function createOfficialDesktopOutboundSender(
   client: Pick<Client, "im" | "cardkit">,
-  store?: Pick<SyncStore, "claimReplyCardSequence" | "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "recordDesktopMirrorMessage" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
+  store?: Pick<SyncStore, "claimReplyCardSequence" | "findOutboundIntent" | "findReplyCardDeliveries" | "findReservedReplyCards" | "markApprovalTurnCompleted" | "markReplyCardStreamState" | "recordDesktopMirrorMessage" | "recordOutboundIntent" | "reserveReplyCardDelivery" | "saveReplyCardDelivery" | "setOutboundIntentResult">,
   notificationPolicy?: DesktopNotificationPolicy,
   lifecycle?: DesktopReplyLifecycle,
 ): DesktopOutboundSender {
   const baseTransport = createOfficialReplyTransport(client);
   const streams = new Map<string, ReplyStream>();
+  const recordReplyFinished = async (input: { chatId: string; turnId: string; state: "completed" | "failed" | "interrupted" }): Promise<void> => {
+    try {
+      store?.markReplyCardStreamState(input.turnId, input.state);
+    } catch {
+      // The remote reply is already terminal; local recovery bookkeeping may
+      // retry later but must never make the visible delivery fail.
+    }
+    try {
+      store?.markApprovalTurnCompleted(input.chatId, input.turnId);
+    } catch {
+      // Approval-card status is supplementary to the completed reply.
+    }
+    try {
+      await lifecycle?.onReplyFinished?.(input);
+    } catch {
+      // A stale approval status must not replay an already-visible reply.
+    }
+  };
   return {
     async sendDesktopRequest(input) {
       await ensureChatMuted(notificationPolicy, input.chatId);
@@ -219,7 +238,10 @@ export function createOfficialDesktopOutboundSender(
       return {
         append: (text) => stream.append(text),
         setStopTurnId: (turnId) => stream.setStopTurnId(turnId),
-        terminate: (state, body) => stream.terminate(state, body),
+        terminate: async (state, body) => {
+          await stream.terminate(state, body);
+          await recordReplyFinished({ chatId: input.chatId, turnId: input.turnId, state });
+        },
         finish: async () => {
           let mentionOpenId: string | undefined;
           try {
@@ -230,6 +252,7 @@ export function createOfficialDesktopOutboundSender(
             // A lock-state or preference failure must never block reply delivery.
           }
           await stream.finish();
+          await recordReplyFinished({ chatId: input.chatId, turnId: input.turnId, state: "completed" });
           if (mentionOpenId !== undefined) {
             await ensureChatMuted(notificationPolicy, input.chatId);
             const response = await client.im.v1.message.create({

@@ -107,7 +107,7 @@ export function renderApprovalCard(input: ApprovalCardInput): ApprovalCard {
   };
 }
 
-export function renderApprovalTerminalCard(input: { status: ApprovalTerminalStatus }): ApprovalCard {
+export function renderApprovalTerminalCard(input: { status: ApprovalTerminalStatus; taskFinished?: boolean }): ApprovalCard {
   const presentation = {
     allowed: { template: "green", title: "已允许" },
     denied: { template: "grey", title: "已拒绝" },
@@ -119,7 +119,12 @@ export function renderApprovalTerminalCard(input: { status: ApprovalTerminalStat
     schema: "2.0",
     config: { update_multi: true },
     header: { template: selected.template, title: { tag: "plain_text", content: selected.title } },
-    body: { elements: [{ tag: "markdown", content: input.status === "allowed" ? "任务正在运行…" : selected.title }] },
+    body: { elements: [{
+      tag: "markdown",
+      content: input.status === "allowed"
+        ? input.taskFinished === true ? "本轮已结束" : "任务正在运行…"
+        : selected.title,
+    }] },
   };
 }
 

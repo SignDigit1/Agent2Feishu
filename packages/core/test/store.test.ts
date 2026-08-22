@@ -362,6 +362,29 @@ describe("SyncStore", () => {
     expect(store.listUnterminalizedApprovalCardDeliveries()).toEqual([]);
   });
 
+  it("persists approval-card turn completion until the visible card is updated", () => {
+    // Break caught: a process restart forgetting that an allowed approval's
+    // task already ended, leaving the card permanently labelled as running.
+    const store = openStore();
+    const requestRef = `approval-request:${"a".repeat(64)}`;
+    const generationRef = `approval-generation:${"b".repeat(64)}`;
+    store.recordApprovalIntent({
+      requestRef,
+      approvalGenerationRef: generationRef,
+      payload: { expiresAt: 100, threadId: "thr-card", turnId: "turn-card", chatId: "oc-card" },
+      createdAt: 1,
+    });
+    store.recordApprovalCardDelivery(requestRef, generationRef, "om-card", "card-entity");
+    store.completeApprovalIntent(requestRef, generationRef, { decision: "allow-once" }, 2);
+
+    expect(store.markApprovalTurnCompleted("oc-card", "turn-card")).toBe(1);
+    expect(store.listUnfinishedApprovalTurnCards()).toEqual([
+      expect.objectContaining({ requestRef, approvalGenerationRef: generationRef, messageId: "om-card", cardId: "card-entity" }),
+    ]);
+    expect(store.markApprovalTurnCardUpdated(requestRef, generationRef)).toBe(true);
+    expect(store.listUnfinishedApprovalTurnCards()).toEqual([]);
+  });
+
   it("leaves an approval request lease untouched when its generation does not match", () => {
     // Break caught: exact-row UPDATE missing while a request-only cleanup
     // still deleted another generation's lease before throwing.

@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 
-import type { AccessMode } from "../contracts.js";
+import type { AccessMode, ReplyState } from "../contracts.js";
 import { createSafePointQueue, type PendingInput, type SafePointQueue } from "../queue.js";
 import { migrateSchema } from "./schema.js";
 
@@ -353,6 +353,10 @@ export interface ReplyCardDelivery {
   chunkIndex: number;
   cardId: string;
   messageId: string;
+}
+
+export interface PersistedReplyCardDelivery extends ReplyCardDelivery {
+  streamState: ReplyState;
 }
 
 interface StopHookDeliveryRow {
@@ -1240,6 +1244,69 @@ export class SyncStore {
       SET payload_json = json_set(payload_json, '$.cardTerminalUpdated', 1)
       WHERE idempotency_key = ? AND kind = 'feishu-approval' AND approval_generation_ref = ?
         AND json_type(payload_json, '$.cardMessageId') = 'text'
+    `).run(requestRef, approvalGenerationRef).changes === 1);
+    return mark.immediate();
+  }
+
+  markApprovalTurnCompleted(chatId: string, turnId: string): number {
+    if (chatId.length === 0) throw new TypeError("chatId must not be empty");
+    if (turnId.length === 0) throw new TypeError("turnId must not be empty");
+    const mark = this.#db.transaction(() => this.#db.prepare<[string, string]>(`
+      UPDATE outbound_intents
+      SET payload_json = json_set(payload_json, '$.turnCompleted', 1, '$.cardTurnCompletedUpdated', 0)
+      WHERE kind = 'feishu-approval' AND state = 'completed'
+        AND json_extract(payload_json, '$.chatId') = ?
+        AND json_extract(payload_json, '$.turnId') = ?
+        AND json_type(payload_json, '$.cardMessageId') = 'text'
+        AND json_type(payload_json, '$.cardId') = 'text'
+        AND COALESCE(json_extract(result_json, '$.decision'), '') NOT IN ('deny', 'cancel', 'server_resolved')
+        AND COALESCE(json_extract(payload_json, '$.cardTurnCompletedUpdated'), 0) <> 1
+    `).run(chatId, turnId).changes);
+    return mark.immediate();
+  }
+
+  listUnfinishedApprovalTurnCards(): ApprovalCardDeliveryRecord[] {
+    const rows = this.#db.prepare<[], {
+      idempotency_key: string;
+      approval_generation_ref: string;
+      payload_json: string;
+      state: OutboundIntent["state"];
+      result_json: string | null;
+    }>(`
+      SELECT idempotency_key, approval_generation_ref, payload_json, state, result_json
+      FROM outbound_intents
+      WHERE kind = 'feishu-approval' AND state = 'completed'
+        AND approval_generation_ref IS NOT NULL
+        AND json_extract(payload_json, '$.turnCompleted') = 1
+        AND COALESCE(json_extract(payload_json, '$.cardTurnCompletedUpdated'), 0) <> 1
+        AND json_type(payload_json, '$.cardMessageId') = 'text'
+        AND json_type(payload_json, '$.cardId') = 'text'
+        AND COALESCE(json_extract(result_json, '$.decision'), '') NOT IN ('deny', 'cancel', 'server_resolved')
+      ORDER BY created_at ASC, idempotency_key COLLATE BINARY ASC
+    `).all();
+    return rows.flatMap((row) => {
+      const payload = JSON.parse(row.payload_json) as { cardMessageId?: unknown; cardId?: unknown; expiresAt?: unknown };
+      if (typeof payload.cardMessageId !== "string" || typeof payload.cardId !== "string" || typeof payload.expiresAt !== "number") return [];
+      return [{
+        requestRef: row.idempotency_key,
+        approvalGenerationRef: row.approval_generation_ref,
+        messageId: payload.cardMessageId,
+        cardId: payload.cardId,
+        expiresAt: payload.expiresAt,
+        state: row.state,
+        result: row.result_json === null ? null : JSON.parse(row.result_json),
+      }];
+    });
+  }
+
+  markApprovalTurnCardUpdated(requestRef: string, approvalGenerationRef: string): boolean {
+    assertApprovalReference("requestRef", requestRef, "approval-request:");
+    assertApprovalReference("approvalGenerationRef", approvalGenerationRef, "approval-generation:");
+    const mark = this.#db.transaction(() => this.#db.prepare<[string, string]>(`
+      UPDATE outbound_intents
+      SET payload_json = json_set(payload_json, '$.cardTurnCompletedUpdated', 1)
+      WHERE idempotency_key = ? AND kind = 'feishu-approval' AND approval_generation_ref = ?
+        AND json_extract(payload_json, '$.turnCompleted') = 1
     `).run(requestRef, approvalGenerationRef).changes === 1);
     return mark.immediate();
   }
@@ -2159,16 +2226,23 @@ export class SyncStore {
       .run(input.turnId, input.cardId, input.chunkIndex);
   }
 
-  findReplyCardDeliveries(turnId: string): ReplyCardDelivery[] {
+  findReplyCardDeliveries(turnId: string): PersistedReplyCardDelivery[] {
     return this.#db
-      .prepare<[string], { turn_id: string; chunk_index: number; card_id: string; message_id: string }>(`
-        SELECT turn_id, chunk_index, card_id, message_id
+      .prepare<[string], { turn_id: string; chunk_index: number; card_id: string; message_id: string; stream_state: ReplyState }>(`
+        SELECT turn_id, chunk_index, card_id, message_id, stream_state
         FROM reply_cards
         WHERE turn_id = ? AND card_id IS NOT NULL AND message_id <> ''
         ORDER BY chunk_index ASC
       `)
       .all(turnId)
-      .map((row) => ({ turnId: row.turn_id, chunkIndex: row.chunk_index, cardId: row.card_id, messageId: row.message_id }));
+      .map((row) => ({ turnId: row.turn_id, chunkIndex: row.chunk_index, cardId: row.card_id, messageId: row.message_id, streamState: row.stream_state }));
+  }
+
+  markReplyCardStreamState(turnId: string, streamState: ReplyState): number {
+    if (turnId.length === 0) throw new TypeError("turnId must not be empty");
+    return this.#db.prepare<[ReplyState, string]>(`
+      UPDATE reply_cards SET stream_state = ? WHERE turn_id = ?
+    `).run(streamState, turnId).changes;
   }
 
   findReservedReplyCards(turnId: string): Array<Omit<ReplyCardDelivery, "messageId">> {

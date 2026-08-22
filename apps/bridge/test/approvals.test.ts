@@ -145,6 +145,13 @@ describe("ApprovalManager", () => {
       });
       const updated = updateCard.mock.calls[0]?.[0].card;
       expect(updated.body.elements.some((element: Record<string, unknown>) => element.tag === "button" || element.tag === "action")).toBe(false);
+
+      await manager.onNotification({
+        method: "turn/completed",
+        params: { threadId: "thr-1", turn: { id: "turn-1", status: "completed" } },
+      });
+      const finished = updateCard.mock.calls.at(-1)?.[0].card;
+      expect(finished.body.elements).toContainEqual({ tag: "markdown", content: "本轮已结束" });
     } finally {
       vi.useRealTimers();
     }
