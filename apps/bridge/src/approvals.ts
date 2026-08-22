@@ -45,7 +45,7 @@ export function requireSecondConfirmation(current: AccessMode, target: AccessMod
   return current !== "full-access" && target === "full-access";
 }
 
-type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "claimExactApprovalResponse" | "markExactApprovalResponseWritten" | "commitExactRuleFromApproval" | "revokeExactApprovalCommit" | "revokeExactApprovalGeneration" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "findApprovalRule">;
+type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "releaseUnsentApprovalIntent" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "claimExactApprovalResponse" | "markExactApprovalResponseWritten" | "commitExactRuleFromApproval" | "revokeExactApprovalCommit" | "revokeExactApprovalGeneration" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "findApprovalRule">;
 type RequestId = string | number;
 type ApprovalResponse = Record<string, unknown>;
 
@@ -604,6 +604,7 @@ export class ApprovalManager {
       this.#applyFence(pending, "pending");
     } catch (error) {
       this.#pending.delete(requestRef);
+      this.#store.releaseUnsentApprovalIntent(requestRef, this.#approvalGenerationRef);
       throw error;
     }
   }

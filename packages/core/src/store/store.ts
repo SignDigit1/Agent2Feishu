@@ -1159,6 +1159,24 @@ export class SyncStore {
     `).all(approvalGenerationRef).map(outboundIntentFromRow);
   }
 
+  releaseUnsentApprovalIntent(requestRef: string, approvalGenerationRef: string): boolean {
+    assertApprovalReference("requestRef", requestRef, "approval-request:");
+    assertApprovalReference("approvalGenerationRef", approvalGenerationRef, "approval-generation:");
+    const release = this.#db.transaction(() => {
+      const changed = this.#db.prepare<[string, string]>(`
+        DELETE FROM outbound_intents
+        WHERE idempotency_key = ? AND kind = 'feishu-approval'
+          AND approval_generation_ref = ? AND state = 'pending'
+          AND NOT EXISTS (
+            SELECT 1 FROM approval_rule_commits
+            WHERE approval_rule_commits.request_ref = outbound_intents.idempotency_key
+          )
+      `).run(requestRef, approvalGenerationRef).changes;
+      return changed === 1;
+    });
+    return release.immediate();
+  }
+
   markPendingApprovalGenerationNeedsConfirmation(approvalGenerationRef: string): number {
     const mark = this.#db.transaction((generationRef: string) => {
       this.#db.prepare<[string]>(`

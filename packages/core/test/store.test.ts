@@ -324,6 +324,23 @@ describe("SyncStore", () => {
     expect(store.completeApprovalIntent(childRequest, childRef, { decision: "accept" }, 4).completed).toBe(false);
   });
 
+  it("releases only an unsent approval reservation for a safe delivery retry", () => {
+    // Break caught: a rejected Feishu card leaves the request permanently
+    // deduplicated, or cleanup deletes an approval whose response was claimed.
+    const store = openStore();
+    const requestRef = `approval-request:${"8".repeat(64)}`;
+    const generationRef = `approval-generation:${"9".repeat(64)}`;
+    store.recordApprovalIntent({ requestRef, approvalGenerationRef: generationRef, payload: {}, createdAt: 1 });
+
+    expect(store.releaseUnsentApprovalIntent(requestRef, generationRef)).toBe(true);
+    expect(store.findApprovalIntent(requestRef, generationRef)).toBeNull();
+
+    const claimed = prepareExactApproval(store, "6", "7");
+    expect(store.claimExactApprovalResponse(claimed.claim).claimed).toBe(true);
+    expect(store.releaseUnsentApprovalIntent(claimed.requestRef, claimed.approvalGenerationRef)).toBe(false);
+    expect(store.findApprovalIntent(claimed.requestRef, claimed.approvalGenerationRef)?.state).toBe("pending");
+  });
+
   it("leaves an approval request lease untouched when its generation does not match", () => {
     // Break caught: exact-row UPDATE missing while a request-only cleanup
     // still deleted another generation's lease before throwing.

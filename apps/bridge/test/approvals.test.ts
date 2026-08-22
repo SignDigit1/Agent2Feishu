@@ -634,25 +634,28 @@ describe("ApprovalManager", () => {
     expect(sendCard).toHaveBeenCalledTimes(2);
   });
 
-  it("marks a card-send remainder needs-confirmation on connection close", async () => {
-    // Break caught: deleting failed card state from memory while leaving its
-    // old-generation durable intent pending across a clean shutdown.
+  it("releases an unsent approval so the repeated desktop snapshot can retry the card", async () => {
+    // Break caught: CardKit rejecting a card after the durable reservation,
+    // leaving the still-pending desktop approval permanently invisible.
     const value = store();
+    const sendCard = vi.fn()
+      .mockRejectedValueOnce(new Error("card unavailable"))
+      .mockResolvedValueOnce(undefined);
     const manager = new ApprovalManager({
       store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
-      sendCard: vi.fn(async () => { throw new Error("card unavailable"); }),
+      sendCard,
       approvalConnectionId: "close-card-generation", now: () => 100,
     });
-    await expect(manager.onNotification({ id: "close-card", method: "item/fileChange/requestApproval", params: {
+    const notification = { id: "close-card", method: "item/fileChange/requestApproval", params: {
       threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
-    } })).rejects.toThrow("card unavailable");
+    } };
+    await expect(manager.onNotification(notification)).rejects.toThrow("card unavailable");
     const generationRef = approvalGenerationRef("close-card-generation");
-    const [intent] = value.findPendingApprovalIntents(generationRef);
-    expect(intent?.state).toBe("pending");
+    expect(value.findPendingApprovalIntents(generationRef)).toEqual([]);
 
-    manager.close();
-
-    expect(value.findApprovalIntent(intent?.idempotencyKey ?? "", generationRef)?.state).toBe("needs_confirmation");
+    await expect(manager.onNotification(notification)).resolves.toBeUndefined();
+    expect(sendCard).toHaveBeenCalledTimes(2);
+    expect(value.findPendingApprovalIntents(generationRef)).toHaveLength(1);
   });
 
   it("never reopens an approval after a successful async response write when bookkeeping fails", async () => {

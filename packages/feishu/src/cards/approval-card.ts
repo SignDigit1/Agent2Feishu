@@ -84,7 +84,7 @@ export function renderApprovalCard(input: ApprovalCardInput): ApprovalCard {
     body: {
       elements: [
         { tag: "markdown", content: input.summary },
-        { tag: "note", elements: [{ tag: "plain_text", content: `请求将在 ${input.expiresAt} 失效` }] },
+        { tag: "markdown", content: `请求将在 ${input.expiresAt} 失效` },
         ...actions,
       ],
     },

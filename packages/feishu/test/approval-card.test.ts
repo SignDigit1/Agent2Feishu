@@ -33,6 +33,11 @@ describe("approval cards", () => {
 
     expect(card.schema).toBe("2.0");
     expect(card.body.elements.some((element) => element.tag === "action")).toBe(false);
+    expect(card.body.elements.some((element) => element.tag === "note")).toBe(false);
+    expect(card.body.elements).toContainEqual(expect.objectContaining({
+      tag: "markdown",
+      content: expect.stringContaining("请求将在 1000 失效"),
+    }));
     expect(card.body.elements.filter((element) => element.tag === "button")).toEqual(expect.arrayContaining([
       expect.objectContaining({ behaviors: [expect.objectContaining({ type: "callback", value: expect.objectContaining({ action: "approval", decision: "allow-once", requestId: "req-1", nonce: "nonce-1", threadId: "thr-1", turnId: "turn-1" }) })] }),
       expect.objectContaining({ behaviors: [expect.objectContaining({ type: "callback", value: expect.objectContaining({ action: "approval", decision: "allow-session" }) })] }),
