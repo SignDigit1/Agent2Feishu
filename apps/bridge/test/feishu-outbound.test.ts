@@ -12,25 +12,35 @@ describe("official desktop outbound sender", () => {
   it("updates the CardKit entity behind an approval message", async () => {
     // Break caught: patching the interactive message wrapper leaves the
     // CardKit entity (and therefore the visible Feishu card) unchanged.
-    const cardUpdate = vi.fn(async () => ({ code: 0, data: {} }));
-    const update = createOfficialApprovalCardUpdater({
-      cardkit: { v1: { card: { update: cardUpdate } } },
-    } as never);
-    const card = {
-      schema: "2.0" as const,
-      config: { update_multi: true as const },
-      header: { template: "blue" as const, title: { tag: "plain_text" as const, content: "任务设置" } },
-      body: { elements: [] },
-    };
-    await update({ messageId: "om-settings", cardId: "card-settings", card });
-    expect(cardUpdate).toHaveBeenCalledWith({
-      path: { card_id: "card-settings" },
-      data: {
-        card: { type: "card_json", data: JSON.stringify(card) },
-        sequence: expect.any(Number),
-        uuid: expect.stringMatching(/^[a-f0-9]{50}$/u),
-      },
-    });
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const cardUpdate = vi.fn(async () => ({ code: 0, data: {} }));
+      const update = createOfficialApprovalCardUpdater({
+        cardkit: { v1: { card: { update: cardUpdate } } },
+      } as never);
+      const card = {
+        schema: "2.0" as const,
+        config: { update_multi: true as const },
+        header: { template: "blue" as const, title: { tag: "plain_text" as const, content: "任务设置" } },
+        body: { elements: [] },
+      };
+      // The updater can live much longer than the card. CardKit silently
+      // ignores a sequence equal to the card's creation-second version.
+      vi.setSystemTime(2_000_000);
+      await update({ messageId: "om-settings", cardId: "card-settings", card });
+      expect(cardUpdate).toHaveBeenCalledWith({
+        path: { card_id: "card-settings" },
+        data: {
+          card: { type: "card_json", data: JSON.stringify(card) },
+          sequence: expect.any(Number),
+          uuid: expect.stringMatching(/^[a-f0-9]{50}$/u),
+        },
+      });
+      expect(cardUpdate.mock.calls[0]?.[0].data.sequence).toBeGreaterThan(2_000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("checks the persisted card and pins it with the official chat top-notice API", async () => {

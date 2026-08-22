@@ -127,7 +127,7 @@ export function createOfficialTaskSettingsPinner(client: Pick<Client, "im">): (i
 export function createOfficialApprovalCardUpdater(client: Pick<Client, "cardkit">): (input: { messageId: string; cardId: string; card: ApprovalCard }) => Promise<void> {
   let sequence = Math.floor(Date.now() / 1_000);
   return async (input) => {
-    sequence = Math.max(sequence + 1, Math.floor(Date.now() / 1_000));
+    sequence = Math.max(sequence + 1, Math.floor(Date.now() / 1_000) + 1);
     const response = await client.cardkit.v1.card.update({
       path: { card_id: input.cardId },
       data: {
