@@ -123,6 +123,7 @@ describe("ApprovalManager", () => {
     expect(serializedCard).toContain("pnpm test /private/repo");
     expect(serializedCard).toContain("secret=[REDACTED]");
     expect(serializedCard).not.toContain("secret=abc");
+    expect(serializedCard).toContain("请求将在 86400100 失效");
   });
 
   it("derives generated file and permissions capability matrices without wire extras", async () => {
@@ -1354,7 +1355,7 @@ describe("ApprovalManager", () => {
     const value = store();
     const respondToApproval = vi.fn();
     const sendCard = vi.fn(async () => undefined);
-    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, realpath, now: () => now });
+    const manager = new ApprovalManager({ store: value, ownerOpenId: "ou-owner", codex: { respondToApproval }, sendCard, realpath, now: () => now, approvalTtlMs: 60_000 });
     const request = (id: string) => ({ id, method: "item/commandExecution/requestApproval", params: {
       threadId: "thr-1", turnId: `turn-${id}`, itemId: id, startedAtMs: 1,
       command: "pnpm test", cwd: "/repo", proposedExecpolicyAmendment: null,
@@ -1391,7 +1392,7 @@ describe("ApprovalManager", () => {
     const sendCard = vi.fn(async () => undefined);
     const manager = new ApprovalManager({
       store: value, ownerOpenId: "ou-owner", codex: { respondToApproval: vi.fn() },
-      sendCard, realpath, now: () => now,
+      sendCard, realpath, now: () => now, approvalTtlMs: 60_000,
     });
     const preparing = manager.onNotification({ id: "expired-before-card", method: "item/commandExecution/requestApproval", params: {
       threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,
@@ -1430,6 +1431,7 @@ describe("ApprovalManager", () => {
       sendCard,
       realpath,
       now: () => now,
+      approvalTtlMs: 60_000,
     });
     await manager.onNotification({ id: "expired-final-cwd", method: "item/commandExecution/requestApproval", params: {
       threadId: "thr-1", turnId: "turn-1", itemId: "item-1", startedAtMs: 1,

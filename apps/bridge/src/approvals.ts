@@ -48,6 +48,7 @@ export function requireSecondConfirmation(current: AccessMode, target: AccessMod
 type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "releaseUnsentApprovalIntent" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "claimExactApprovalResponse" | "markExactApprovalResponseWritten" | "commitExactRuleFromApproval" | "revokeExactApprovalCommit" | "revokeExactApprovalGeneration" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "findApprovalRule">;
 type RequestId = string | number;
 type ApprovalResponse = Record<string, unknown>;
+const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1_000;
 
 export interface ApprovalCodexFacade {
   respondToApproval(requestId: RequestId, response: ApprovalResponse): void;
@@ -485,7 +486,7 @@ export class ApprovalManager {
     this.#realpath = realpathWithDeadline(options.realpath ?? defaultApprovalRealpath, options.realpathDeadlineMs ?? 5_000);
     this.#now = options.now ?? Date.now;
     this.#randomId = options.randomId ?? randomUUID;
-    this.#approvalTtlMs = options.approvalTtlMs ?? 60_000;
+    this.#approvalTtlMs = options.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS;
     if (options.recoverApprovalConnectionId !== undefined) {
       const recoveredGenerationRef = approvalGenerationRef(options.recoverApprovalConnectionId);
       this.#store.revokeExactApprovalGeneration(recoveredGenerationRef, "disconnected_generation", this.#now());
