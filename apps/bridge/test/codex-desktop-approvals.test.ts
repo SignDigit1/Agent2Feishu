@@ -1,14 +1,39 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  APPROVAL_FOLLOW_SETTLE_MS,
+  APPROVAL_SNAPSHOT_TIMEOUT_MS,
   CodexDesktopApprovalIpc,
   CodexDesktopApprovalResponder,
   CodexDesktopApprovalWatcher,
+  buildDesktopApprovalSnapshotMessages,
   MAX_SNAPSHOT_FRAME_BYTES,
   type DesktopApprovalIpc,
 } from "../src/codex-desktop-approvals.js";
 
 describe("Codex desktop approval IPC", () => {
+  it("requests complete history after following a desktop task", () => {
+    const messages = buildDesktopApprovalSnapshotMessages("follower-client", "local", ["thr-1"]);
+
+    expect(APPROVAL_FOLLOW_SETTLE_MS).toBeGreaterThanOrEqual(250);
+    expect(APPROVAL_SNAPSHOT_TIMEOUT_MS).toBeGreaterThanOrEqual(30_000);
+    expect(messages.follow).toEqual([{
+      type: "broadcast",
+      method: "thread-stream-following-changed",
+      sourceClientId: "follower-client",
+      version: 1,
+      params: { conversationId: "thr-1", hostId: "local", following: true },
+    }]);
+    expect(messages.load).toEqual([expect.objectContaining({
+      type: "request",
+      method: "thread-follower-load-complete-history",
+      sourceClientId: "follower-client",
+      version: 1,
+      params: { conversationId: "thr-1" },
+    })]);
+    expect(messages.load[0]).not.toHaveProperty("targetClientId");
+  });
+
   it("accepts the desktop's large conversation snapshot envelope", () => {
     // Real long-running Codex tasks can carry a snapshot above 30 MiB before
     // the small pending approval request at the end of the state object.
@@ -16,33 +41,52 @@ describe("Codex desktop approval IPC", () => {
     expect(MAX_SNAPSHOT_FRAME_BYTES).toBeLessThanOrEqual(64 * 1_048_576);
   });
 
-  it("collects approval snapshots through one shared follower connection", async () => {
-    // Break caught: opening one follower socket per mapped task overloads the
-    // desktop IPC router, so most approval snapshots disappear from a batch.
-    const discoverOwners = vi.fn(async () => new Map([
-      ["thr-1", "desktop-owner"],
-      ["thr-2", "desktop-owner"],
-    ]));
+  it("uses the snapshot source as the authoritative desktop owner", async () => {
+    // A stale desktop client can still answer owner discovery while being
+    // unable to serve the task snapshot. The client that actually emits the
+    // snapshot is the only safe destination for the approval response.
     const followSnapshots = vi.fn(async () => new Map([
-      ["thr-1", [{
-        id: 17,
-        method: "item/commandExecution/requestApproval" as const,
-        params: { threadId: "thr-1", turnId: "turn-1" },
-      }]],
-      ["thr-2", []],
+      ["thr-1", { ownerClientId: "actual-owner", requests: [{
+          id: 17,
+          method: "item/commandExecution/requestApproval" as const,
+          params: { threadId: "thr-1", turnId: "turn-1" },
+        }] }],
+      ["thr-2", { ownerClientId: "actual-owner", requests: [] }],
+    ]));
+    const discoverOwners = vi.fn(async () => new Map([
+      ["thr-1", "stale-owner"],
+      ["thr-2", "stale-owner"],
     ]));
     const ipc = new CodexDesktopApprovalIpc({ discoverOwners, followSnapshots });
 
     await expect(ipc.snapshotMany(["thr-1", "thr-2"])).resolves.toEqual(new Map([
-      ["thr-1", { ownerClientId: "desktop-owner", requests: [{
+      ["thr-1", { ownerClientId: "actual-owner", requests: [{
         id: 17,
         method: "item/commandExecution/requestApproval",
         params: { threadId: "thr-1", turnId: "turn-1" },
       }] }],
-      ["thr-2", { ownerClientId: "desktop-owner", requests: [] }],
+      ["thr-2", { ownerClientId: "actual-owner", requests: [] }],
     ]));
-    expect(discoverOwners).toHaveBeenCalledOnce();
-    expect(followSnapshots).toHaveBeenCalledOnce();
+    expect(discoverOwners).toHaveBeenCalledWith(expect.any(String), "local", ["thr-1", "thr-2"]);
+    expect(followSnapshots).toHaveBeenCalledWith(expect.any(String), "local", ["thr-1", "thr-2"]);
+  });
+
+  it("sends an approval response directly to the owner that emitted the snapshot", async () => {
+    const request = vi.fn(async () => ({ resultType: "success" as const }));
+    const ipc = new CodexDesktopApprovalIpc({ request });
+
+    await ipc.respond({
+      ownerClientId: "actual-owner",
+      method: "thread-follower-command-approval-decision",
+      params: { conversationId: "thr-1", requestId: 17, decision: "accept" },
+    });
+
+    expect(request).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledWith(
+      "thread-follower-command-approval-decision",
+      { conversationId: "thr-1", requestId: 17, decision: "accept" },
+      { targetClientId: "actual-owner" },
+    );
   });
 
   it("discovers a pending desktop approval for an active mapped task", async () => {
