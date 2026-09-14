@@ -7,6 +7,7 @@ import {
   renderTaskSettingsCard,
   STANDARD_SERVICE_TIER_OPTION,
   type ApprovalCard,
+  type ProcessDisplayMode,
   type TaskSettingsModelOption,
 } from "@codex-feishu/feishu/cards/approval-card";
 
@@ -88,9 +89,14 @@ export class TaskSettingsManager {
   }
 
   async start(): Promise<void> {
-    await Promise.all(this.#store.listActiveThreadChatMappings()
-      .filter((mapping) => this.#persistentCard(mapping.chatId) !== null)
-      .map((mapping) => this.#watchThread(mapping.threadId)));
+    // Restoring watchers can require one Codex read per historical task. Do
+    // not keep the Feishu channel offline while those independent reads run.
+    for (const mapping of this.#store.listActiveThreadChatMappings()) {
+      if (this.#persistentCard(mapping.chatId) === null) continue;
+      const watching = this.#watchThread(mapping.threadId);
+      this.#settingsInflight.add(watching);
+      void watching.finally(() => this.#settingsInflight.delete(watching)).catch(() => undefined);
+    }
   }
 
   async open(input: { chatId: string; eventId: string }): Promise<void> {
@@ -149,7 +155,7 @@ export class TaskSettingsManager {
     this.#pendingSettings.clear();
     for (const watcher of this.#rolloutWatchers.values()) watcher.close();
     this.#rolloutWatchers.clear();
-    await Promise.allSettled([...this.#settingsInflight]);
+    await Promise.allSettled([...this.#ensuring.values(), ...this.#watching.values(), ...this.#settingsInflight]);
   }
 
   async previewModel(input: { chatId: string; messageId: string; model: string }): Promise<void> {
@@ -167,11 +173,11 @@ export class TaskSettingsManager {
       : null;
     await this.#updateCard({
       messageId: input.messageId,
-      card: this.#card(models, selected.model, effort, serviceTier),
+      card: this.#card(models, selected.model, effort, serviceTier, preference?.processDisplayMode ?? "compact"),
     });
   }
 
-  async save(input: { chatId: string; messageId: string; model: string; effort: string | null; serviceTier: string | null }): Promise<void> {
+  async save(input: { chatId: string; messageId: string; model: string; effort: string | null; serviceTier: string | null; processDisplayMode: ProcessDisplayMode }): Promise<void> {
     const mapping = this.#store.findActiveThreadByChatId(input.chatId);
     if (mapping === null) return;
     const models = await this.#models();
@@ -193,10 +199,11 @@ export class TaskSettingsManager {
       model: selected.model,
       reasoningEffort: effort,
       serviceTier,
+      processDisplayMode: input.processDisplayMode,
     });
     await this.#updateCard({
       messageId: input.messageId,
-      card: this.#card(models, selected.model, effort, serviceTier, true),
+      card: this.#card(models, selected.model, effort, serviceTier, input.processDisplayMode, true),
     });
   }
 
@@ -205,12 +212,14 @@ export class TaskSettingsManager {
     model: string | null,
     effort: string | null,
     serviceTier: string | null,
+    processDisplayMode: ProcessDisplayMode = "compact",
     saved = false,
   ): ApprovalCard {
     return renderTaskSettingsCard({
       currentModel: model,
       currentEffort: effort,
       currentServiceTier: serviceTier,
+      currentProcessDisplayMode: processDisplayMode,
       models,
       saved,
     });
@@ -258,7 +267,7 @@ export class TaskSettingsManager {
           try {
             await this.#updateCard({
               messageId: existingResult.messageId,
-              card: this.#card(models, current?.model ?? null, current?.reasoningEffort ?? null, current?.serviceTier ?? null),
+              card: this.#card(models, current?.model ?? null, current?.reasoningEffort ?? null, current?.serviceTier ?? null, this.#store.findThreadModelPreference(mapping.threadId)?.processDisplayMode ?? "compact"),
             });
           } catch (error) {
             this.#warn(`Unable to refresh the task settings card; reply delivery continues: ${errorMessage(error)}`);
@@ -278,7 +287,7 @@ export class TaskSettingsManager {
     const sent = await this.#sendPersistentCard({
       chatId,
       idempotencyKey: `task-settings:${existingResult?.messageId ?? "initial"}:${intentKey}`,
-      card: this.#card(models, current?.model ?? null, current?.reasoningEffort ?? null, current?.serviceTier ?? null),
+      card: this.#card(models, current?.model ?? null, current?.reasoningEffort ?? null, current?.serviceTier ?? null, this.#store.findThreadModelPreference(mapping.threadId)?.processDisplayMode ?? "compact"),
     });
     this.#store.setOutboundIntentResult(intentKey, { messageId: sent.messageId, pinned: false });
     await this.#tryPin(chatId, sent.messageId, intentKey);
@@ -305,7 +314,7 @@ export class TaskSettingsManager {
     if (existing === null) return;
     await this.#updateCard({
       messageId: existing.messageId,
-      card: this.#card(await this.#models(), current.model, current.reasoningEffort, current.serviceTier),
+      card: this.#card(await this.#models(), current.model, current.reasoningEffort, current.serviceTier, this.#store.findThreadModelPreference(threadId)?.processDisplayMode ?? "compact"),
     });
   }
 

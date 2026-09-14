@@ -10,6 +10,27 @@ const footer = {
 };
 
 describe("renderReplyCard", () => {
+  it("renders a secret-redacted process panel expanded while running and collapsed after completion", () => {
+    const processing = renderReplyCard({
+      state: "processing",
+      body: "",
+      footer: {},
+      process: { content: "**思考摘要**\n正在检查\n\n- 执行 token=secret-value", expanded: true },
+    });
+    const panel = processing.body.elements.find((element) => element.tag === "collapsible_panel");
+    expect(panel).toMatchObject({ tag: "collapsible_panel", expanded: true });
+    expect(JSON.stringify(panel)).toContain("处理过程");
+    expect(JSON.stringify(panel)).not.toContain("secret-value");
+
+    const completed = renderReplyCard({
+      state: "completed",
+      body: "完成",
+      footer: {},
+      process: { content: "**执行轨迹**\n- ✓ 测试通过", expanded: false },
+    });
+    expect(completed.body.elements.find((element) => element.tag === "collapsible_panel")).toMatchObject({ expanded: false });
+  });
+
   it("renders the Card JSON 2.0 body and structured footer with the state theme", () => {
     // Break caught: a state renders the wrong title/theme or flattens the footer into unstructured body Markdown.
     expect(renderReplyCard({ state: "processing", body: "", footer }).header.template).toBe("blue");

@@ -32,7 +32,7 @@ describe("installed Feishu user authorization", () => {
       refresh_token: "ur-refresh",
       expires_in: 7_200,
       refresh_token_expires_in: 2_592_000,
-      scope: "im:chat.user_setting:write im:message im:message.send_as_user offline_access",
+      scope: "im:chat.user_setting:write im:chat im:message im:message.send_as_user offline_access",
     }));
 
     await expect(runInstalledUserAuthorization({

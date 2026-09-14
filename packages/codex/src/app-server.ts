@@ -25,7 +25,10 @@ import { JsonRpcClient, type JsonlProcess, type JsonRpcInboundMethod } from "./j
 
 const STABLE_SERVER_NOTIFICATION_METHODS = new Set([
   "turn/started",
+  "item/started",
+  "item/completed",
   "item/agentMessage/delta",
+  "item/reasoning/summaryTextDelta",
   "turn/completed",
   "thread/archived",
   "thread/unarchived",
@@ -44,7 +47,10 @@ const STABLE_APPROVAL_METHODS = new Set([
 
 type StableServerNotificationMethod =
   | "turn/started"
+  | "item/started"
+  | "item/completed"
   | "item/agentMessage/delta"
+  | "item/reasoning/summaryTextDelta"
   | "turn/completed"
   | "thread/archived"
   | "thread/unarchived"

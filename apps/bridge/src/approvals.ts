@@ -47,7 +47,7 @@ export function requireSecondConfirmation(current: AccessMode, target: AccessMod
   return current !== "full-access" && target === "full-access";
 }
 
-type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "releaseUnsentApprovalIntent" | "recordApprovalCardDelivery" | "listUnterminalizedApprovalCardDeliveries" | "markApprovalCardTerminalUpdated" | "markApprovalTurnCompleted" | "listUnfinishedApprovalTurnCards" | "markApprovalTurnCardUpdated" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "claimExactApprovalResponse" | "markExactApprovalResponseWritten" | "commitExactRuleFromApproval" | "revokeExactApprovalCommit" | "revokeExactApprovalGeneration" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "findApprovalRule">;
+type ApprovalStore = Pick<SyncStore, "findThreadChatMapping" | "findProjectPolicy" | "saveProjectPolicy" | "appendAuditEvent" | "recordApprovalIntent" | "findApprovalIntent" | "completeApprovalIntent" | "findPendingApprovalIntents" | "releaseUnsentApprovalIntent" | "recordApprovalCardDelivery" | "listUnterminalizedApprovalCardDeliveries" | "markApprovalCardTerminalUpdated" | "markPendingApprovalGenerationNeedsConfirmation" | "markApprovalIntentNeedsConfirmation" | "claimExactApprovalResponse" | "markExactApprovalResponseWritten" | "commitExactRuleFromApproval" | "revokeExactApprovalCommit" | "revokeExactApprovalGeneration" | "createLatestProjectModeChallenge" | "consumeLatestChallengeAndCompareSetPolicy" | "revokeLatestProjectModeChallenge" | "findApprovalRule">;
 type RequestId = string | number;
 type ApprovalResponse = Record<string, unknown>;
 const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -58,7 +58,7 @@ export interface ApprovalCodexFacade {
 }
 
 export interface ApprovalCardSender {
-  sendApprovalCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<void | { messageId: string; cardId: string }>;
+  sendApprovalCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string; mentionOpenId?: string }): Promise<void | { messageId: string; cardId: string }>;
 }
 
 export interface ApprovalManagerOptions {
@@ -511,11 +511,6 @@ export class ApprovalManager {
   async onNotification(notification: unknown): Promise<void> {
     if (!isRecord(notification) || typeof notification.method !== "string" || !isRecord(notification.params)) return;
     if (notification.method === "turn/completed") {
-      const threadId = nonEmptyString(notification.params.threadId);
-      const turn = notification.params.turn;
-      const turnId = isRecord(turn) ? nonEmptyString(turn.id) : null;
-      const mapping = threadId === null ? null : this.#mappingForThread(threadId);
-      if (turnId !== null && mapping !== null) await this.onTurnCompleted({ chatId: mapping.chatId, turnId });
       return;
     }
     if (notification.method === "serverRequest/resolved") {
@@ -539,7 +534,7 @@ export class ApprovalManager {
         const pending = this.#pending.get(requestRef);
         if (pending?.state === "preparing" || pending?.state === "pending" || pending?.state === "validating" || pending?.state === "resolving" || pending?.state === "responded_needs_repair") {
           pending.state = "resolved";
-          await this.#terminalizeCard(pending, "expired");
+          await this.#terminalizeCard(pending, "resolved");
         }
         if (failures.length > 0) throw new AggregateError(failures, "Approval server resolution failed");
       }
@@ -581,9 +576,14 @@ export class ApprovalManager {
         ? await operationFor(notification.method, params, bound.cwd, this.#realpath)
         : null;
     } catch (error) {
-      if (!isApprovalRealpathDeadlineError(error)) throw error;
-      pending.state = "resolved";
-      return;
+      if (!isApprovalRealpathDeadlineError(error)) {
+        this.#pending.delete(requestRef);
+        throw error;
+      }
+      // Exact-operation persistence depends on a canonical local cwd, but a
+      // slow filesystem must not suppress the protocol-native one-shot,
+      // session, deny, or cancel choices.
+      pending.operation = null;
     }
     if (!this.#applyFence(pending, "preparing")) return;
     pending.state = "pending";
@@ -780,6 +780,12 @@ export class ApprovalManager {
           continue;
         }
       }
+      if (delivery.expiresAt + DEFAULT_APPROVAL_TTL_MS <= this.#now()) {
+        // Do not let an obsolete CardKit repair block live startup on a remote
+        // timeout. The old card is already non-authoritative locally.
+        this.#store.markApprovalCardTerminalUpdated(delivery.requestRef, delivery.approvalGenerationRef);
+        continue;
+      }
       if (this.#updateCard === undefined) continue;
       try {
         await this.#updateCard({
@@ -798,31 +804,6 @@ export class ApprovalManager {
         void this.reconcileApprovalCards();
       }, Math.max(0, nextExpiry - this.#now()));
       this.#reconciliationTimer.unref();
-    }
-    await this.#reconcileFinishedApprovalTurnCards();
-  }
-
-  async onTurnCompleted(input: { chatId: string; turnId: string }): Promise<void> {
-    this.#store.markApprovalTurnCompleted(input.chatId, input.turnId);
-    await this.#reconcileFinishedApprovalTurnCards();
-  }
-
-  async #reconcileFinishedApprovalTurnCards(): Promise<void> {
-    for (const delivery of this.#store.listUnfinishedApprovalTurnCards()) {
-      const postActionTimer = this.#postActionCardTimers.get(delivery.requestRef);
-      if (postActionTimer !== undefined) clearTimeout(postActionTimer);
-      this.#postActionCardTimers.delete(delivery.requestRef);
-      if (this.#updateCard === undefined) continue;
-      try {
-        await this.#updateCard({
-          messageId: delivery.messageId,
-          cardId: delivery.cardId,
-          card: renderApprovalTerminalCard({ status: "allowed", taskFinished: true }),
-        });
-        this.#store.markApprovalTurnCardUpdated(delivery.requestRef, delivery.approvalGenerationRef);
-      } catch {
-        this.#scheduleReconciliationRetry();
-      }
     }
   }
 
@@ -1104,6 +1085,7 @@ export class ApprovalManager {
     return this.#sendCard({
       chatId: pending.chatId,
       idempotencyKey: `approval:${pending.requestRef}:${pending.nonce}`,
+      mentionOpenId: pending.ownerOpenId,
       card: renderApprovalCard({ requestId: pending.requestRef, nonce: pending.nonce, threadId: pending.threadId, turnId: pending.turnId, kind: pending.kind,
         availableDecisions: pending.availableDecisions, proposedExecpolicyAmendment: pending.proposedExecpolicyAmendment,
         canPersistExactRule: pending.operation !== null && pending.proposedExecpolicyAmendment == null,
@@ -1147,11 +1129,8 @@ export class ApprovalManager {
     pending.expiryTimer = null;
     if (pending.cardMessageId === null || pending.cardId === null || this.#updateCard === undefined) return;
     try {
-      const persisted = this.#store.findApprovalIntent(pending.requestRef, pending.approvalGenerationRef);
-      const taskFinished = isRecord(persisted?.payload) && persisted.payload.turnCompleted === 1;
-      await this.#updateCard({ messageId: pending.cardMessageId, cardId: pending.cardId, card: renderApprovalTerminalCard({ status, taskFinished }) });
+      await this.#updateCard({ messageId: pending.cardMessageId, cardId: pending.cardId, card: renderApprovalTerminalCard({ status }) });
       this.#store.markApprovalCardTerminalUpdated(pending.requestRef, pending.approvalGenerationRef);
-      if (taskFinished) this.#store.markApprovalTurnCardUpdated(pending.requestRef, pending.approvalGenerationRef);
     } catch {
       // Visual feedback is best-effort and must never undo or replay a Codex
       // approval response that already crossed the transport boundary.
@@ -1250,6 +1229,6 @@ function terminalStatusFromResult(state: "pending" | "completed" | "needs_confir
   const decision = isRecord(result) ? result.decision : null;
   if (decision === "deny") return "denied";
   if (decision === "cancel") return "cancelled";
-  if (decision === "server_resolved") return "expired";
+  if (decision === "server_resolved") return "resolved";
   return "allowed";
 }

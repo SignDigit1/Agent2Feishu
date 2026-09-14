@@ -83,6 +83,56 @@ afterEach(() => {
 });
 
 describe("InboundRunner", () => {
+  it("does not finish a safety-paused turn as success", async () => {
+    const store = openStore();
+    const codex = new FakeCodex();
+    const finish = vi.fn(async () => undefined);
+    const runner = new InboundRunner({
+      store, codex, compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn(async () => ({ append: vi.fn(), finish })) },
+    });
+    await runner.onMessage(message("om-review", "work"));
+    await runner.onNotification({ method: "turn/completed", params: { threadId: "thr-1", turn: {
+      id: "turn-feishu-1", status: "failed", error: { codexErrorInfo: "misalignmentPolicyViolation" },
+    } } });
+    expect(finish).not.toHaveBeenCalled();
+    expect(codex.startTurn).toHaveBeenCalledOnce();
+  });
+
+  it("does not drain queued input when a desktop turn pauses for safety review", async () => {
+    const store = openStore();
+    const codex = new FakeCodex();
+    codex.setThreadStatus("active");
+    const send = vi.fn(async () => ({ status: "retryable" as const }));
+    const runner = new InboundRunner({
+      store, codex, compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn() }, uiDelivery: { send },
+    });
+    await runner.onMessage({ ...message("om-safety-queued", "follow up"), attachments: [] });
+    send.mockClear();
+    await runner.onNotification({ method: "turn/completed", params: { threadId: "thr-1", turn: {
+      id: "turn-desktop", status: "failed", error: { codexErrorInfo: "misalignmentPolicyViolation" },
+    } } });
+    expect(send).not.toHaveBeenCalled();
+    expect(store.claimNextInput("thr-1")?.messageId).toBe("om-safety-queued");
+  });
+
+  it("starts the first turn of a freshly created task without trying to resume a missing rollout", async () => {
+    const store = openStore();
+    const codex = new FakeCodex();
+    const runner = new InboundRunner({
+      store,
+      codex,
+      compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn(async () => ({ append: vi.fn(async () => undefined), finish: vi.fn(async () => undefined) })) },
+    });
+
+    await runner.onMessage(message("om-fresh", "start the new task"), { freshThreadId: "thr-1" });
+
+    expect(codex.calls).toEqual(["turn/start"]);
+    expect(codex.startTurn).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr-1" }));
+  });
+
   it("resumes the exact mapped idle thread, starts one Feishu-origin turn, and opens its reply stream", async () => {
     // Break caught: routing an admitted request to a new/wrong thread, losing its source anchor, or using desktop policy.
     const store = openStore();
@@ -151,6 +201,149 @@ describe("InboundRunner", () => {
     await expect(runner.stop("thr-1", "stale-turn")).resolves.toEqual({ interrupted: false, reason: "stale_turn" });
     await expect(runner.stop("thr-1", "turn-feishu-1")).resolves.toEqual({ interrupted: true, turnId: "turn-feishu-1" });
     expect(codex.calls.at(-1)).toBe("turn/interrupt");
+  });
+
+  it("delivers the oldest queued Feishu input when the active desktop turn completes", async () => {
+    // Break caught: messages received while the desktop task is active remain
+    // pending forever when no Stop hook reaches the bridge.
+    const store = openStore();
+    const codex = new FakeCodex();
+    codex.setThreadStatus("active");
+    const send = vi.fn(async () => ({ status: "retryable" as const }));
+    const uiDelivery = { send };
+    const onUiTurnBound = vi.fn();
+    const runner = new InboundRunner({
+      store,
+      codex,
+      compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn() },
+      uiDelivery,
+      onUiTurnBound,
+    });
+
+    await runner.onMessage({ ...message("om-queued-1", "first queued input"), attachments: [], createdAt: 100 });
+    await runner.onMessage({ ...message("om-queued-2", "second queued input"), attachments: [], createdAt: 101 });
+    send.mockClear();
+    send.mockResolvedValue({ status: "sent" as const, turnId: "turn-from-queue" });
+    await runner.onNotification({ method: "turn/completed", params: { threadId: "thr-1", turn: { id: "turn-desktop" } } });
+
+    expect(uiDelivery.send).toHaveBeenCalledOnce();
+    expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: "thr-1",
+      text: "first queued input",
+      clientUserMessageId: "feishu:om-queued-1",
+    }));
+    expect(onUiTurnBound).toHaveBeenCalledWith({ threadId: "thr-1", turnId: "turn-from-queue", sourceMessageId: "om-queued-1" });
+    expect(store.findOutboundIntent("feishu-origin:turn-from-queue")).not.toBeNull();
+    expect(store.claimNextInput("thr-1")?.messageId).toBe("om-queued-2");
+  });
+
+  it("places a text-only Feishu input into the active desktop task immediately", async () => {
+    // Break caught: an input received while Codex is running is persisted only
+    // in the bridge database and never appears in the desktop task queue.
+    const store = openStore();
+    const codex = new FakeCodex();
+    codex.setThreadStatus("active");
+    const uiDelivery = { send: vi.fn(async () => ({ status: "accepted" as const })) };
+    const runner = new InboundRunner({
+      store,
+      codex,
+      compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn() },
+      uiDelivery,
+    });
+
+    await expect(runner.onMessage({ ...message("om-active-text", "queue in Codex"), attachments: [] })).resolves.toEqual({
+      accepted: true,
+      state: "queued",
+      threadId: "thr-1",
+    });
+
+    expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: "thr-1",
+      text: "queue in Codex",
+      clientUserMessageId: "feishu:om-active-text",
+    }));
+    expect(store.claimNextInput("thr-1")).toBeNull();
+  });
+
+  it("retries a queued Feishu input after desktop IPC is temporarily unavailable", async () => {
+    // Break caught: a definite pre-send IPC failure resets the input to
+    // pending but never wakes it again, leaving a received message stranded.
+    vi.useFakeTimers();
+    try {
+      const store = openStore();
+      const codex = new FakeCodex();
+      codex.setThreadStatus("active");
+      const send = vi.fn()
+        .mockResolvedValueOnce({ status: "retryable" as const })
+        .mockResolvedValueOnce({ status: "accepted" as const });
+      const runner = new InboundRunner({
+        store,
+        codex,
+        compatibility: { mode: "full" },
+        sender: { createReplyStream: vi.fn() },
+        uiDelivery: { send },
+      });
+
+      await runner.onMessage({ ...message("om-ipc-retry", "retry after IPC reconnects"), attachments: [] });
+      expect(send).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(store.claimNextInput("thr-1")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recovers one persisted Feishu input per task when the bridge starts", async () => {
+    // Break caught: a bridge restart leaves already-received inputs stranded
+    // because their original turn/completed notification cannot be replayed.
+    const store = openStore();
+    store.enqueueInput({ threadId: "thr-1", messageId: "om-before-restart-1", createdAt: 900, text: "recover first", attachments: [] });
+    store.enqueueInput({ threadId: "thr-1", messageId: "om-before-restart-2", createdAt: 901, text: "recover second", attachments: [] });
+    const codex = new FakeCodex();
+    const uiDelivery = { send: vi.fn(async () => ({ status: "accepted" as const })) };
+    const runner = new InboundRunner({
+      store,
+      codex,
+      compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn() },
+      uiDelivery,
+      now: () => 1_000,
+    });
+
+    await runner.recoverQueuedInputs();
+
+    expect(uiDelivery.send).toHaveBeenCalledOnce();
+    expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({ text: "recover first" }));
+    expect(store.claimNextInput("thr-1")?.messageId).toBe("om-before-restart-2");
+  });
+
+  it("does not inject persisted inputs older than twelve hours during recovery", async () => {
+    // Break caught: restarting the bridge replays obsolete test messages from
+    // days earlier into an unrelated current Codex turn.
+    const now = 20 * 60 * 60 * 1_000;
+    const store = openStore();
+    store.enqueueInput({ threadId: "thr-1", messageId: "om-stale", createdAt: now - 13 * 60 * 60 * 1_000, text: "obsolete", attachments: [] });
+    store.enqueueInput({ threadId: "thr-1", messageId: "om-fresh", createdAt: now - 60_000, text: "current", attachments: [] });
+    const uiDelivery = { send: vi.fn(async () => ({ status: "accepted" as const })) };
+    const runner = new InboundRunner({
+      store,
+      codex: new FakeCodex(),
+      compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn() },
+      uiDelivery,
+      now: () => now,
+    });
+
+    await runner.recoverQueuedInputs();
+
+    expect(uiDelivery.send).toHaveBeenCalledOnce();
+    expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({ text: "current" }));
+    expect(store.claimNextInput("thr-1")).toBeNull();
   });
 
   it("queues when resume discovers a desktop active-writer conflict", async () => {
@@ -367,19 +560,23 @@ describe("InboundRunner", () => {
     const codex = new FakeCodex();
     let resolveStart: ((value: { turn: { id: string; status: string } }) => void) | undefined;
     codex.startTurn.mockImplementationOnce(() => new Promise((resolve) => { resolveStart = resolve; }));
-    const stream = { append: vi.fn(async () => undefined), finish: vi.fn(async () => undefined) };
+    const stream = { append: vi.fn(async () => undefined), finish: vi.fn(async () => undefined), updateProcess: vi.fn(async () => undefined) };
     const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn(async () => stream) } });
 
     const started = runner.onMessage(message("om-early", "start"));
     await vi.waitFor(() => expect(codex.startTurn).toHaveBeenCalledOnce());
     await runner.onNotification({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-desktop", delta: "must not bind" } });
     await runner.onNotification({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-early", delta: "first" } });
+    await runner.onNotification({ method: "item/reasoning/summaryTextDelta", params: { threadId: "thr-1", turnId: "turn-early", delta: "正在检查" } });
+    await runner.onNotification({ method: "item/started", params: { threadId: "thr-1", turnId: "turn-early", item: { type: "commandExecution", command: "pnpm test" } } });
     await runner.onNotification({ method: "turn/completed", params: { threadId: "thr-1", turn: { id: "turn-early" } } });
     resolveStart?.({ turn: { id: "turn-early", status: "completed" } });
 
     await expect(started).resolves.toMatchObject({ accepted: true, turnId: "turn-early" });
     expect(stream.append).toHaveBeenCalledWith("first");
     expect(stream.append).not.toHaveBeenCalledWith("must not bind");
+    expect(stream.updateProcess).toHaveBeenCalledWith({ summaryDelta: "正在检查", stage: undefined });
+    expect(stream.updateProcess).toHaveBeenCalledWith({ summaryDelta: undefined, stage: "→ 执行命令：pnpm test" });
     expect(store.findOutboundIntent("feishu-origin:turn-desktop")).toBeNull();
     expect(stream.finish).toHaveBeenCalledOnce();
     expect(store.findOutboundIntent("feishu-origin:turn-early")?.state).toBe("completed");

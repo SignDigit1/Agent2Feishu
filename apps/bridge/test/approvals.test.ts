@@ -127,6 +127,7 @@ describe("ApprovalManager", () => {
       await manager.onNotification({ id: "terminal-card", method: "item/fileChange/requestApproval", params: {
         threadId: "thr-1", turnId: "turn-1", itemId: "item", startedAtMs: 1,
       } });
+      expect(sendCard.mock.calls[0]?.[0].mentionOpenId).toBe("ou-owner");
       const action = sendCard.mock.calls[0]?.[0].card.body.elements
         .flatMap(cardActions)
         .find((button) => button.value.decision === "allow-once")?.value;
@@ -150,8 +151,9 @@ describe("ApprovalManager", () => {
         method: "turn/completed",
         params: { threadId: "thr-1", turn: { id: "turn-1", status: "completed" } },
       });
-      const finished = updateCard.mock.calls.at(-1)?.[0].card;
-      expect(finished.body.elements).toContainEqual({ tag: "markdown", content: "本轮已结束" });
+      expect(updateCard).toHaveBeenCalledOnce();
+      const approved = updateCard.mock.calls[0]?.[0].card;
+      expect(approved.body.elements).toContainEqual({ tag: "markdown", content: "已允许" });
     } finally {
       vi.useRealTimers();
     }
@@ -188,7 +190,38 @@ describe("ApprovalManager", () => {
     }
   });
 
-  it("expires the visible card when Codex resolves the request elsewhere", async () => {
+  it("does not block startup trying to repair a very old approval card", async () => {
+    const value = store();
+    const updateCard = vi.fn(async () => undefined);
+    const manager = new ApprovalManager({
+      store: value,
+      ownerOpenId: "ou-owner",
+      codex: { respondToApproval: vi.fn() },
+      sendCard: vi.fn(async () => ({ messageId: "om-old", cardId: "card-old" })),
+      updateCard,
+      approvalConnectionId: "old-card-startup-repair",
+      now: () => 100,
+      approvalTtlMs: 10,
+    });
+    await manager.onNotification({ id: "old-card", method: "item/fileChange/requestApproval", params: {
+      threadId: "thr-1", turnId: "turn-old", itemId: "item", startedAtMs: 1,
+    } });
+
+    const restarted = new ApprovalManager({
+      store: value,
+      ownerOpenId: "ou-owner",
+      codex: { respondToApproval: vi.fn() },
+      sendCard: vi.fn(async () => undefined),
+      updateCard,
+      approvalConnectionId: "old-card-startup-repair-next",
+      now: () => 24 * 60 * 60 * 1_000 + 111,
+    });
+    await restarted.reconcileApprovalCards();
+
+    expect(updateCard).not.toHaveBeenCalled();
+  });
+
+  it("ends the visible card without calling it expired when Codex resolves the request elsewhere", async () => {
     // Break caught: approving or cancelling in the desktop app leaves the
     // corresponding Feishu card looking live.
     const value = store();
@@ -207,7 +240,7 @@ describe("ApprovalManager", () => {
       messageId: "om-resolved",
       cardId: "card-resolved",
       card: expect.objectContaining({
-        header: expect.objectContaining({ title: { tag: "plain_text", content: "审批已失效" } }),
+        header: expect.objectContaining({ title: { tag: "plain_text", content: "审批已结束" } }),
       }),
     });
   });
@@ -976,7 +1009,7 @@ describe("ApprovalManager", () => {
     expect(decisions).toContain("always-allow");
   });
 
-  it("settles a pre-card hanging realpath at its deadline without sending a card", async () => {
+  it("falls back to non-persistent approval choices when pre-card realpath reaches its deadline", async () => {
     // Break caught: local exact preparation pinning notification drain forever
     // because a host realpath never settles and has no abort/deadline boundary.
     vi.useFakeTimers();
@@ -1002,9 +1035,13 @@ describe("ApprovalManager", () => {
 
       expect(settled).toBe(true);
       await expect(preparing).resolves.toBeUndefined();
-      expect(sendCard).not.toHaveBeenCalled();
+      expect(sendCard).toHaveBeenCalledOnce();
+      const decisions = sendCard.mock.calls[0]?.[0].card.body.elements
+        .flatMap(cardActions)
+        .map((button) => button.value.decision);
+      expect(decisions).toContain("allow-once");
+      expect(decisions).not.toContain("always-allow-exact");
       expect(signal?.aborted).toBe(true);
-      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }

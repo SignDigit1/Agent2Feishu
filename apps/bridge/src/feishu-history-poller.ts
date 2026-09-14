@@ -4,6 +4,9 @@ import { admitMessage, type ActiveChatMappingLookup } from "@codex-feishu/feishu
 import type { Client } from "@larksuiteoapi/node-sdk";
 
 const DEFAULT_INTERVAL_MS = 5_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_CONCURRENT_CHATS = 8;
+const DEFAULT_STARTUP_LOOKBACK_MS = 15 * 60_000;
 const HISTORY_OVERLAP_MS = 60_000;
 const SEEN_RETENTION_MS = 2 * HISTORY_OVERLAP_MS;
 const MAX_PAGES_PER_CHAT = 10;
@@ -59,6 +62,9 @@ export interface FeishuHistoryPollerOptions {
   onMessage(message: InboundFeishuMessage): Promise<void> | void;
   now?: () => number;
   intervalMs?: number;
+  requestTimeoutMs?: number;
+  maxConcurrentChats?: number;
+  startupLookbackMs?: number;
   timers?: FeishuHistoryTimers;
   warn?(message: string): void;
 }
@@ -235,6 +241,7 @@ export class FeishuHistoryPoller {
   readonly #startedAt: number;
   readonly #watermarks = new Map<string, number>();
   readonly #seen = new Map<string, number>();
+  readonly #inFlightChats = new Map<string, Promise<void>>();
   #interval: ReturnType<typeof setInterval> | undefined;
   #polling: Promise<void> | undefined;
   #accepting = true;
@@ -243,7 +250,7 @@ export class FeishuHistoryPoller {
     this.#options = options;
     this.#now = options.now ?? Date.now;
     this.#timers = options.timers ?? { setInterval, clearInterval };
-    this.#startedAt = this.#now();
+    this.#startedAt = this.#now() - (options.startupLookbackMs ?? DEFAULT_STARTUP_LOOKBACK_MS);
   }
 
   async start(): Promise<void> {
@@ -281,16 +288,46 @@ export class FeishuHistoryPoller {
     for (const chatId of this.#watermarks.keys()) {
       if (!active.has(chatId)) this.#watermarks.delete(chatId);
     }
-    const results = await Promise.all(activeChatIds.map(async (chatId) => {
-      try {
-        await this.#pollChat(chatId, now);
-        return true;
-      } catch {
-        return false;
+    const results: boolean[] = [];
+    let nextChat = 0;
+    const workerCount = Math.min(
+      activeChatIds.length,
+      Math.max(1, this.#options.maxConcurrentChats ?? DEFAULT_MAX_CONCURRENT_CHATS),
+    );
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        const chatId = activeChatIds[nextChat];
+        nextChat += 1;
+        if (chatId === undefined) return;
+        results.push(await this.#pollChatWithDeadline(chatId, now));
       }
     }));
     if (results.some((succeeded) => !succeeded)) {
       this.#options.warn?.("Feishu message history polling failed; WebSocket delivery remains active");
+    }
+  }
+
+  async #pollChatWithDeadline(chatId: string, now: number): Promise<boolean> {
+    if (this.#inFlightChats.has(chatId)) return false;
+    const poll = this.#pollChat(chatId, now);
+    this.#inFlightChats.set(chatId, poll);
+    void poll.finally(() => {
+      if (this.#inFlightChats.get(chatId) === poll) this.#inFlightChats.delete(chatId);
+    }).catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        poll,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("Feishu history request timed out")), this.#options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 

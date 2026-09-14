@@ -5,9 +5,13 @@ const MUTE_URL = "https://open.feishu.cn/open-apis/im/v1/chat_user_setting/batch
 const SEND_MESSAGE_URL = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id";
 const AUTHORIZE_URL = "https://accounts.feishu.cn/open-apis/authen/v1/authorize";
 const USER_SETTING_SCOPE = "im:chat.user_setting:write";
+const CHAT_SCOPE = "im:chat";
 const MESSAGE_SCOPE = "im:message";
 const SEND_AS_USER_SCOPE = "im:message.send_as_user";
+// Keep chat-description access additive. Existing users authorized before that
+// feature was introduced must still be able to rotate their message token.
 const REQUIRED_SCOPES = [USER_SETTING_SCOPE, MESSAGE_SCOPE, SEND_AS_USER_SCOPE] as const;
+const AUTHORIZATION_SCOPES = [...REQUIRED_SCOPES, CHAT_SCOPE] as const;
 const REFRESH_SKEW_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const POST_CONTENT_MAX_BYTES = 30_000;
@@ -17,6 +21,7 @@ const INPUT_HEADER = "\n\n💬 输入\n";
 const EXTRA_INPUT_HEADER = "\n\n💬 补充输入\n";
 
 export interface JsonRequestOptions {
+  method?: "POST" | "PUT";
   headers: Record<string, string>;
   body: Record<string, unknown>;
 }
@@ -49,6 +54,18 @@ export class UserAuthorizationRequiredError extends Error {
   }
 }
 
+class FeishuUserApiError extends Error {
+  constructor(readonly status: number) {
+    super(`Feishu user API request failed (${status})`);
+    this.name = "FeishuUserApiError";
+  }
+}
+
+export function isUserAuthorizationRequiredError(error: unknown): error is UserAuthorizationRequiredError {
+  return error instanceof UserAuthorizationRequiredError ||
+    (typeof error === "object" && error !== null && "code" in error && error.code === "USER_AUTHORIZATION_REQUIRED");
+}
+
 export function createFeishuAuthorizationUrl(input: {
   appId: string;
   redirectUri: string;
@@ -59,7 +76,7 @@ export function createFeishuAuthorizationUrl(input: {
   url.searchParams.set("client_id", input.appId);
   url.searchParams.set("redirect_uri", input.redirectUri);
   url.searchParams.set("response_type", "code");
-  url.searchParams.set("scope", `${REQUIRED_SCOPES.join(" ")} offline_access`);
+  url.searchParams.set("scope", `${AUTHORIZATION_SCOPES.join(" ")} offline_access`);
   url.searchParams.set("prompt", "consent");
   url.searchParams.set("state", input.state);
   url.searchParams.set("code_challenge", input.codeChallenge);
@@ -136,14 +153,15 @@ async function defaultJsonRequest(url: string, options: JsonRequestOptions): Pro
   timeout.unref?.();
   try {
     const response = await fetch(url, {
-      method: "POST",
+      method: options.method ?? "POST",
       headers: options.headers,
       body: JSON.stringify(options.body),
       signal: controller.signal,
     });
-    if (!response.ok) throw new Error("Feishu user API request failed");
+    if (!response.ok) throw new FeishuUserApiError(response.status);
     return await response.json();
-  } catch {
+  } catch (error) {
+    if (error instanceof FeishuUserApiError) throw error;
     throw new Error("Feishu user API request failed");
   } finally {
     clearTimeout(timeout);
@@ -248,17 +266,46 @@ export class FeishuUserAuth {
     throw new Error("Unable to send Feishu message as the authorized user");
   }
 
-  async #refresh(bundle: UserOAuthBundle): Promise<string> {
-    const response = await this.#requestJson(TOKEN_URL, {
-      headers: { "content-type": "application/json; charset=utf-8" },
-      body: {
-        grant_type: "refresh_token",
-        client_id: this.#appId,
-        client_secret: this.#appSecret,
-        refresh_token: bundle.refreshToken,
+  async updateChatDescription(chatId: string, description: string): Promise<void> {
+    if (!/^oc_[A-Za-z0-9_-]+$/u.test(chatId) && !/^oc-[A-Za-z0-9_-]+$/u.test(chatId)) {
+      throw new Error("Invalid Feishu chat ID");
+    }
+    const accessToken = await this.#accessTokenFor([CHAT_SCOPE]);
+    const response = await this.#requestJson(
+      `https://open.feishu.cn/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`,
+      {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: { description },
       },
-    });
-    return (await this.#saveTokenResponse(response)).accessToken;
+    );
+    if (!isRecord(response) || response.code !== 0) throw new Error("Unable to update Feishu task chat description");
+  }
+
+  async #refresh(bundle: UserOAuthBundle): Promise<string> {
+    try {
+      const response = await this.#requestJson(TOKEN_URL, {
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: {
+          grant_type: "refresh_token",
+          client_id: this.#appId,
+          client_secret: this.#appSecret,
+          refresh_token: bundle.refreshToken,
+        },
+      });
+      return (await this.#saveTokenResponse(response)).accessToken;
+    } catch (error) {
+      // Invalid or already-rotated refresh tokens cannot recover by retrying.
+      // Convert them to a stable signal so the outbound path can notify once
+      // through the bot instead of silently dropping every desktop input.
+      if (error instanceof FeishuUserApiError && [400, 401, 403].includes(error.status)) {
+        throw new UserAuthorizationRequiredError();
+      }
+      throw error;
+    }
   }
 
   async #saveTokenResponse(response: unknown): Promise<UserOAuthBundle> {

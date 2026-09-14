@@ -32,6 +32,17 @@ export interface ThreadChatMapping {
   state: ThreadChatMappingState;
 }
 
+export interface ChatProjectAvatar {
+  chatId: string;
+  projectKey: string;
+  imageKey: string;
+}
+
+export interface ProjectGroupAvatar {
+  projectKey: string;
+  imageKey: string;
+}
+
 export interface OutboundIntentInput {
   idempotencyKey: string;
   kind: string;
@@ -128,6 +139,8 @@ export interface UiInputClaimInput {
   ownerToken: string;
   now: number;
 }
+
+export type UiInputQueueClaimInput = Omit<UiInputClaimInput, "messageId">;
 
 export interface UiInputTurnBinding {
   threadId: string;
@@ -229,6 +242,7 @@ export interface ThreadModelPreferenceInput {
   model: string;
   reasoningEffort?: string | null;
   serviceTier?: string | null;
+  processDisplayMode?: ProcessDisplayMode;
   updatedAt?: number;
 }
 
@@ -237,8 +251,11 @@ export interface ThreadModelPreference {
   model: string;
   reasoningEffort: string | null;
   serviceTier: string | null;
+  processDisplayMode: ProcessDisplayMode;
   updatedAt: number;
 }
+
+export type ProcessDisplayMode = "off" | "compact" | "detailed";
 
 export interface ApprovalRuleInput {
   /** Opaque SHA-256 project reference; raw project keys/cwds are never stored here. */
@@ -630,6 +647,15 @@ export class SyncStore {
         expectedName: row.expected_name,
         state: row.state,
       }));
+  }
+
+  touchThreadObservation(threadId: string, observedAt = Date.now()): boolean {
+    if (threadId.length === 0) throw new TypeError("threadId must not be empty");
+    return this.#db.prepare<[number, string]>(`
+      UPDATE threads
+      SET last_observed_at = MAX(last_observed_at, ?)
+      WHERE thread_id = ?
+    `).run(observedAt, threadId).changes === 1;
   }
 
   deactivateActiveChatMappings(): string[] {
@@ -1067,6 +1093,54 @@ export class SyncStore {
     );
   }
 
+  findChatProjectAvatar(chatId: string): ChatProjectAvatar | null {
+    const row = this.#db
+      .prepare<[string], { chat_id: string; project_key: string; image_key: string }>(`
+        SELECT chat_id, project_key, image_key
+        FROM chat_project_avatars
+        WHERE chat_id = ?
+      `)
+      .get(chatId);
+    return row === undefined
+      ? null
+      : { chatId: row.chat_id, projectKey: row.project_key, imageKey: row.image_key };
+  }
+
+  findProjectGroupAvatar(projectKey: string): ProjectGroupAvatar | null {
+    const row = this.#db
+      .prepare<[string], { project_key: string; image_key: string }>(`
+        SELECT project_key, image_key
+        FROM project_group_avatars
+        WHERE project_key = ?
+      `)
+      .get(projectKey);
+    return row === undefined ? null : { projectKey: row.project_key, imageKey: row.image_key };
+  }
+
+  setProjectGroupAvatar(input: ProjectGroupAvatar): void {
+    this.#db
+      .prepare<[string, string]>(`
+        INSERT INTO project_group_avatars (project_key, image_key)
+        VALUES (?, ?)
+        ON CONFLICT(project_key) DO UPDATE SET image_key = excluded.image_key
+      `)
+      .run(input.projectKey, input.imageKey);
+  }
+
+  setChatProjectAvatar(input: ChatProjectAvatar): void {
+    const persist = this.#db.transaction((avatar: ChatProjectAvatar) => {
+      this.setProjectGroupAvatar({ projectKey: avatar.projectKey, imageKey: avatar.imageKey });
+      this.#db.prepare<[string, string, string]>(`
+        INSERT INTO chat_project_avatars (chat_id, project_key, image_key)
+        VALUES (?, ?, ?)
+        ON CONFLICT(chat_id) DO UPDATE SET
+          project_key = excluded.project_key,
+          image_key = excluded.image_key
+      `).run(avatar.chatId, avatar.projectKey, avatar.imageKey);
+    });
+    persist.immediate(input);
+  }
+
   recordOutboundIntent(input: OutboundIntentInput): OutboundIntent {
     const find = this.#db.prepare<[string], OutboundIntentRow>(`
       SELECT idempotency_key, kind, payload_json, state, result_json, created_at, completed_at
@@ -1137,22 +1211,6 @@ export class SyncStore {
       `)
       .get(idempotencyKey);
     return row === undefined ? null : outboundIntentFromRow(row);
-  }
-
-  hasIncompleteDesktopReply(threadId: string): boolean {
-    const prefix = `desktop-processing:${threadId}:`;
-    const row = this.#db.prepare<[number, string], { found: number }>(`
-      SELECT 1 AS found
-      FROM outbound_intents AS processing
-      LEFT JOIN outbound_intents AS reply
-        ON reply.idempotency_key = 'desktop-reply:' || substr(processing.idempotency_key, length('desktop-processing:') + 1)
-      WHERE processing.kind = 'desktop-processing'
-        AND processing.state = 'completed'
-        AND substr(processing.idempotency_key, 1, ?) = ?
-        AND (reply.idempotency_key IS NULL OR reply.state <> 'completed')
-      LIMIT 1
-    `).get(prefix.length, prefix);
-    return row !== undefined;
   }
 
   findApprovalIntent(requestRef: string, approvalGenerationRef: string): OutboundIntent | null {
@@ -2070,6 +2128,22 @@ export class SyncStore {
     this.#queue.enqueue(input);
   }
 
+  discardPendingInputsBefore(cutoff: number): number {
+    return this.#db.prepare<[number]>(`
+      DELETE FROM pending_inputs
+      WHERE state = 'pending' AND created_at < ?
+    `).run(cutoff).changes;
+  }
+
+  listPendingInputThreadIds(): string[] {
+    return this.#db.prepare<[], { thread_id: string }>(`
+      SELECT DISTINCT thread_id
+      FROM pending_inputs
+      WHERE state = 'pending'
+      ORDER BY thread_id COLLATE BINARY ASC
+    `).all().map((row) => row.thread_id);
+  }
+
   claimPendingInputForUi(input: UiInputClaimInput): PendingInput | null {
     type Row = { thread_id: string; message_id: string; created_at: number; text: string; attachments_json: string };
     const claim = this.#db.transaction((value: UiInputClaimInput): PendingInput | null => {
@@ -2090,6 +2164,32 @@ export class SyncStore {
         INSERT INTO ui_input_deliveries(message_id, thread_id, prompt_fingerprint, state, owner_token, created_at)
         VALUES (?, ?, ?, 'ui_issuing', ?, ?)
       `).run(value.messageId, value.threadId, uiPromptFingerprint(row.text), value.ownerToken, value.now);
+      return { threadId: row.thread_id, messageId: row.message_id, createdAt: row.created_at, text: row.text, attachments };
+    });
+    return claim.immediate(input);
+  }
+
+  claimNextPendingInputForUi(input: UiInputQueueClaimInput): PendingInput | null {
+    type Row = { thread_id: string; message_id: string; created_at: number; text: string; attachments_json: string };
+    const claim = this.#db.transaction((value: UiInputQueueClaimInput): PendingInput | null => {
+      const row = this.#db.prepare<[string], Row>(`
+        SELECT thread_id, message_id, created_at, text, attachments_json
+        FROM pending_inputs
+        WHERE thread_id = ? AND state = 'pending'
+        ORDER BY created_at ASC, message_id COLLATE BINARY ASC LIMIT 1
+      `).get(value.threadId);
+      if (row === undefined) return null;
+      const attachments = JSON.parse(row.attachments_json) as PendingInput["attachments"];
+      if (attachments.length !== 0) return null;
+      const updated = this.#db.prepare<[number, string]>(`
+        UPDATE pending_inputs SET state = 'claimed', claimed_at = ?
+        WHERE message_id = ? AND state = 'pending'
+      `).run(value.now, row.message_id);
+      if (updated.changes !== 1) return null;
+      this.#db.prepare<[string, string, string, string, number]>(`
+        INSERT INTO ui_input_deliveries(message_id, thread_id, prompt_fingerprint, state, owner_token, created_at)
+        VALUES (?, ?, ?, 'ui_issuing', ?, ?)
+      `).run(row.message_id, value.threadId, uiPromptFingerprint(row.text), value.ownerToken, value.now);
       return { threadId: row.thread_id, messageId: row.message_id, createdAt: row.created_at, text: row.text, attachments };
     });
     return claim.immediate(input);
@@ -2238,6 +2338,20 @@ export class SyncStore {
       .map((row) => ({ turnId: row.turn_id, chunkIndex: row.chunk_index, cardId: row.card_id, messageId: row.message_id, streamState: row.stream_state }));
   }
 
+  listProcessingReplyTurnIds(limit = 100): string[] {
+    if (!Number.isSafeInteger(limit) || limit <= 0) throw new TypeError("limit must be a positive safe integer");
+    return this.#db
+      .prepare<[number], { turn_id: string }>(`
+        SELECT DISTINCT turn_id
+        FROM reply_cards
+        WHERE stream_state = 'processing'
+        ORDER BY id DESC
+        LIMIT ?
+      `)
+      .all(limit)
+      .map((row) => row.turn_id);
+  }
+
   markReplyCardStreamState(turnId: string, streamState: ReplyState): number {
     if (turnId.length === 0) throw new TypeError("turnId must not be empty");
     return this.#db.prepare<[ReplyState, string]>(`
@@ -2345,30 +2459,34 @@ export class SyncStore {
     if (input.threadId.trim() === "" || input.model.trim() === "") throw new Error("Thread model preference requires a thread and model");
     if (input.reasoningEffort !== undefined && input.reasoningEffort !== null && input.reasoningEffort.trim() === "") throw new Error("Reasoning effort must be non-empty");
     if (input.serviceTier !== undefined && input.serviceTier !== null && input.serviceTier.trim() === "") throw new Error("Service tier must be non-empty");
+    if (input.processDisplayMode !== undefined && !["off", "compact", "detailed"].includes(input.processDisplayMode)) throw new Error("Process display mode is invalid");
     const updatedAt = input.updatedAt ?? Date.now();
     const reasoningEffort = input.reasoningEffort ?? null;
     const serviceTier = input.serviceTier ?? null;
-    this.#db.prepare<[string, string, string | null, string | null, number]>(`
-      INSERT INTO thread_preferences (thread_id, model, reasoning_effort, service_tier, updated_at)
-      VALUES (?, ?, ?, ?, ?)
+    const processDisplayMode = input.processDisplayMode ?? this.findThreadModelPreference(input.threadId)?.processDisplayMode ?? "compact";
+    this.#db.prepare<[string, string, string | null, string | null, ProcessDisplayMode, number]>(`
+      INSERT INTO thread_preferences (thread_id, model, reasoning_effort, service_tier, process_display_mode, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(thread_id) DO UPDATE SET
         model = excluded.model,
         reasoning_effort = excluded.reasoning_effort,
         service_tier = excluded.service_tier,
+        process_display_mode = excluded.process_display_mode,
         updated_at = excluded.updated_at
-    `).run(input.threadId, input.model, reasoningEffort, serviceTier, updatedAt);
-    return { threadId: input.threadId, model: input.model, reasoningEffort, serviceTier, updatedAt };
+    `).run(input.threadId, input.model, reasoningEffort, serviceTier, processDisplayMode, updatedAt);
+    return { threadId: input.threadId, model: input.model, reasoningEffort, serviceTier, processDisplayMode, updatedAt };
   }
 
   findThreadModelPreference(threadId: string): ThreadModelPreference | null {
-    const row = this.#db.prepare<[string], { thread_id: string; model: string; reasoning_effort: string | null; service_tier: string | null; updated_at: number }>(`
-      SELECT thread_id, model, reasoning_effort, service_tier, updated_at FROM thread_preferences WHERE thread_id = ?
+    const row = this.#db.prepare<[string], { thread_id: string; model: string; reasoning_effort: string | null; service_tier: string | null; process_display_mode: string; updated_at: number }>(`
+      SELECT thread_id, model, reasoning_effort, service_tier, process_display_mode, updated_at FROM thread_preferences WHERE thread_id = ?
     `).get(threadId);
     return row === undefined ? null : {
       threadId: row.thread_id,
       model: row.model,
       reasoningEffort: row.reasoning_effort,
       serviceTier: row.service_tier,
+      processDisplayMode: row.process_display_mode === "off" || row.process_display_mode === "detailed" ? row.process_display_mode : "compact",
       updatedAt: row.updated_at,
     };
   }

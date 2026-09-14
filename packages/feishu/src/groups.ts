@@ -4,6 +4,8 @@ import { expectedChatName } from "@codex-feishu/core/naming";
 import type { ChatRenameOperation, OutboundIntent, SyncStore, ThreadChatMapping } from "@codex-feishu/core/store";
 import type { Client } from "@larksuiteoapi/node-sdk";
 
+import { projectAvatarIdentity, projectAvatarPng } from "./project-avatar.js";
+
 const CREATE_RECONCILIATION_WINDOW_MS = 60_000;
 const CREATE_ATTEMPT_LEASE_MS = 15_000;
 const CREATE_ATTEMPT_HEARTBEAT_MS = 5_000;
@@ -15,6 +17,8 @@ const CHAT_MUTATION_RECOVERY_READS = 3;
 const DEFAULT_API_CALL_TIMEOUT_MS = 10_000;
 const NAME_DEBOUNCE_MS = 5_000;
 const MAX_SEARCH_PAGES = 20;
+const PROJECT_DESCRIPTION_PREFIX = "项目：";
+const PROJECT_DESCRIPTION_RETRY_MS = 5 * 60_000;
 
 export interface ThreadGroupSummary {
   threadId: string;
@@ -25,10 +29,13 @@ export interface ThreadGroupSummary {
 }
 
 export interface FeishuGroupApi {
-  createChat(input: { name: string; memberOpenIds: string[]; uuid: string }): Promise<{ chatId: string }>;
+  createChat(input: { name: string; description: string; memberOpenIds: string[]; uuid: string }): Promise<{ chatId: string }>;
   searchBotChats(input: { exactName: string }): Promise<Array<{ chatId: string; name: string }>>;
-  getChat(input: { chatId: string }): Promise<{ name: string }>;
+  getChat(input: { chatId: string }): Promise<{ name: string; description: string }>;
   updateChat(input: { chatId: string; name: string }): Promise<void>;
+  updateChatDescription(input: { chatId: string; description: string }): Promise<void>;
+  uploadChatAvatar(input: { image: Buffer }): Promise<{ imageKey: string }>;
+  updateChatAvatar(input: { chatId: string; imageKey: string }): Promise<void>;
 }
 
 export type NameReconcileResult = "updated" | "unchanged" | "frozen" | "inactive" | "unmapped";
@@ -135,11 +142,13 @@ interface FeishuGroupsOptions {
   api: FeishuGroupApi;
   ownerOpenId: string;
   muteChat?(chatId: string): Promise<void>;
+  updateChatDescriptionAsUser?(chatId: string, description: string): Promise<void>;
   warn?(message: string): void;
   now?: () => number;
   ownerToken?: string;
   timers?: FeishuGroupTimers;
   apiCallTimeoutMs?: number;
+  projectDescriptionApiIntervalMs?: number;
 }
 
 function unrefTimer(handle: unknown): void {
@@ -212,6 +221,42 @@ function expectedName(summary: ThreadGroupSummary): string {
   return expectedChatName({ project: summary.project, thread: summary.thread, archived: summary.archived });
 }
 
+function initialProjectDescription(project: string | null): string {
+  const normalized = project?.trim() || null;
+  return normalized === null ? "" : `${PROJECT_DESCRIPTION_PREFIX}${normalized}`;
+}
+
+function expectedProjectDescription(project: string | null, current: string): string {
+  const preserved = current
+    .split(/\r?\n/u)
+    .filter((line) => !line.startsWith(PROJECT_DESCRIPTION_PREFIX))
+    .join("\n")
+    .trim();
+  return [initialProjectDescription(project), preserved].filter((part) => part.length > 0).join("\n");
+}
+
+function projectDescriptionIntentKey(summary: ThreadGroupSummary, chatId: string): string {
+  const chatRef = createHash("sha256").update(chatId).digest("hex");
+  const projectRef = createHash("sha256").update(projectAvatarIdentity(summary.project)).digest("hex");
+  return `project-description-sync-v2:${chatRef}:${projectRef}`;
+}
+
+function projectDescriptionRetryAfter(intent: OutboundIntent | null): number | null {
+  if (intent?.state !== "completed" || !isRecord(intent.result)) return null;
+  return typeof intent.result.retryAfter === "number" && Number.isFinite(intent.result.retryAfter)
+    ? intent.result.retryAfter
+    : null;
+}
+
+function projectDescriptionIsSynced(intent: OutboundIntent | null): boolean {
+  return intent?.state === "completed" && isRecord(intent.result) && intent.result.outcome === "synced";
+}
+
+function feishuErrorCode(error: unknown): string | null {
+  const code = nestedErrorProperty(error, ["response", "data", "code"]) ?? errorProperty(error, "code");
+  return typeof code === "number" || typeof code === "string" ? String(code) : null;
+}
+
 function createIntentKey(summary: ThreadGroupSummary, mapping: ThreadChatMapping | null): string {
   return mapping?.state === "inactive"
     ? `create-chat:${summary.threadId}:replacement:${mapping.chatId}`
@@ -226,25 +271,37 @@ export class FeishuGroups {
   readonly #ownerToken: string;
   readonly #timers: FeishuGroupTimers;
   readonly #apiCallTimeoutMs: number;
+  readonly #projectDescriptionApiIntervalMs: number;
   readonly #muteChat: ((chatId: string) => Promise<void>) | undefined;
+  readonly #updateChatDescriptionAsUser: ((chatId: string, description: string) => Promise<void>) | undefined;
   readonly #warn: ((message: string) => void) | undefined;
   readonly #pendingMuteChats = new Set<string>();
   readonly #muteInFlight = new Map<string, Promise<void>>();
   readonly #creates = new Map<string, Promise<{ chatId: string }>>();
   readonly #renames = new Map<string, RenameJob>();
+  readonly #avatarSyncs = new Map<string, Promise<void>>();
+  readonly #avatarUploads = new Map<string, Promise<{ projectKey: string; imageKey: string }>>();
+  readonly #descriptionSyncs = new Map<string, Promise<void>>();
+  #descriptionApiTail: Promise<void> = Promise.resolve();
+  #descriptionLastApiCallAt = 0;
 
   constructor(options: FeishuGroupsOptions) {
     this.#store = options.store;
     this.#api = options.api;
     this.#ownerOpenId = options.ownerOpenId;
     this.#muteChat = options.muteChat;
-    this.#warn = options.warn;
+    this.#updateChatDescriptionAsUser = options.updateChatDescriptionAsUser;
+    this.#warn = options.warn ?? ((message) => console.warn(message));
     this.#now = options.now ?? Date.now;
     this.#ownerToken = options.ownerToken ?? randomUUID();
     this.#timers = options.timers ?? { setInterval, clearInterval };
     this.#apiCallTimeoutMs = options.apiCallTimeoutMs ?? DEFAULT_API_CALL_TIMEOUT_MS;
+    this.#projectDescriptionApiIntervalMs = options.projectDescriptionApiIntervalMs ?? 0;
     if (!Number.isFinite(this.#apiCallTimeoutMs) || this.#apiCallTimeoutMs <= 0) {
       throw new RangeError("apiCallTimeoutMs must be a positive finite number");
+    }
+    if (!Number.isFinite(this.#projectDescriptionApiIntervalMs) || this.#projectDescriptionApiIntervalMs < 0) {
+      throw new RangeError("projectDescriptionApiIntervalMs must be a non-negative finite number");
     }
   }
 
@@ -262,6 +319,8 @@ export class FeishuGroups {
     const mapping = this.#store.findThreadChatMapping(summary.threadId);
     if (mapping?.state === "active") {
       await this.#ensureMuted(mapping.chatId, false);
+      await this.#syncProjectAvatar(summary, mapping.chatId);
+      await this.#syncProjectDescription(summary, mapping.chatId);
       return { chatId: mapping.chatId };
     }
     if (mapping?.state === "frozen") return { chatId: mapping.chatId };
@@ -313,6 +372,7 @@ export class FeishuGroups {
         created = await this.#withApiDeadline("createChat", () =>
           this.#api.createChat({
             name: payload.expectedName,
+            description: initialProjectDescription(summary.project),
             memberOpenIds: [this.#ownerOpenId],
             uuid: payload.uuid,
           }),
@@ -444,10 +504,14 @@ export class FeishuGroups {
     });
     if (finalized.status === "mapped") {
       await this.#ensureMuted(chatId, true);
+      await this.#syncProjectAvatar(summary, chatId);
+      this.#recordProjectDescriptionResult(summary, chatId, { outcome: "synced" });
       return { chatId };
     }
     if (finalized.mapping?.state === "active") {
       await this.#ensureMuted(finalized.mapping.chatId, true);
+      await this.#syncProjectAvatar(summary, finalized.mapping.chatId);
+      await this.#syncProjectDescription(summary, finalized.mapping.chatId);
       return { chatId: finalized.mapping.chatId };
     }
     throw new GroupCreationNeedsConfirmationError(summary.threadId);
@@ -467,6 +531,137 @@ export class FeishuGroups {
       });
     this.#muteInFlight.set(chatId, muting);
     return muting;
+  }
+
+  async #syncProjectAvatar(summary: ThreadGroupSummary, chatId: string): Promise<void> {
+    const predecessor = this.#avatarSyncs.get(chatId) ?? Promise.resolve();
+    const sync = predecessor
+      .catch(() => undefined)
+      .then(() => this.#applyProjectAvatar(summary, chatId))
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? `: ${error.message}` : "";
+        this.#warn?.(`Unable to synchronize the Feishu project avatar${detail}`);
+      })
+      .finally(() => {
+        if (this.#avatarSyncs.get(chatId) === sync) this.#avatarSyncs.delete(chatId);
+      });
+    this.#avatarSyncs.set(chatId, sync);
+    await sync;
+  }
+
+  async #applyProjectAvatar(summary: ThreadGroupSummary, chatId: string): Promise<void> {
+    const projectKey = projectAvatarIdentity(summary.project);
+    const current = this.#store.findChatProjectAvatar(chatId);
+    if (current?.projectKey === projectKey) return;
+    const avatar = await this.#ensureProjectAvatar(projectKey, summary.project);
+    await this.#withApiDeadline("updateChatAvatar", () =>
+      this.#api.updateChatAvatar({ chatId, imageKey: avatar.imageKey }),
+    );
+    this.#store.setChatProjectAvatar({ chatId, projectKey, imageKey: avatar.imageKey });
+  }
+
+  async #ensureProjectAvatar(projectKey: string, project: string | null): Promise<{ projectKey: string; imageKey: string }> {
+    const known = this.#store.findProjectGroupAvatar(projectKey);
+    if (known !== null) return known;
+    const existing = this.#avatarUploads.get(projectKey);
+    if (existing !== undefined) return existing;
+    const upload = this.#withApiDeadline("uploadChatAvatar", async () =>
+      this.#api.uploadChatAvatar({ image: await projectAvatarPng(project) }),
+    ).then((result) => {
+      const avatar = { projectKey, imageKey: result.imageKey };
+      this.#store.setProjectGroupAvatar(avatar);
+      return avatar;
+    }).finally(() => {
+      if (this.#avatarUploads.get(projectKey) === upload) this.#avatarUploads.delete(projectKey);
+    });
+    this.#avatarUploads.set(projectKey, upload);
+    return upload;
+  }
+
+  async #syncProjectDescription(summary: ThreadGroupSummary, chatId: string): Promise<void> {
+    const intentKey = projectDescriptionIntentKey(summary, chatId);
+    const predecessor = this.#descriptionSyncs.get(chatId) ?? Promise.resolve();
+    const sync = predecessor
+      .catch(() => undefined)
+      .then(async () => {
+        const intent = this.#store.findOutboundIntent(intentKey);
+        if (projectDescriptionIsSynced(intent)) return;
+        const retryAfter = projectDescriptionRetryAfter(intent);
+        if (retryAfter !== null && retryAfter > this.#now()) return;
+        const chat = await this.#withProjectDescriptionApiLimit(() =>
+          this.#withApiDeadline("getChat", () => this.#api.getChat({ chatId })),
+        );
+        const description = expectedProjectDescription(summary.project, chat.description);
+        if (description === chat.description) {
+          this.#recordProjectDescriptionResult(summary, chatId, { outcome: "synced" });
+          return;
+        }
+        try {
+          await this.#withProjectDescriptionApiLimit(() =>
+            this.#withApiDeadline("updateChatDescription", () =>
+              this.#api.updateChatDescription({ chatId, description }),
+            ),
+          );
+        } catch (appError: unknown) {
+          if (this.#updateChatDescriptionAsUser === undefined) throw appError;
+          try {
+            await this.#withProjectDescriptionApiLimit(() =>
+              this.#withApiDeadline("updateChatDescriptionAsUser", () =>
+                this.#updateChatDescriptionAsUser!(chatId, description),
+              ),
+            );
+          } catch (userError: unknown) {
+            const error = new Error("Both Feishu identities rejected the group description update");
+            Object.assign(error, { code: feishuErrorCode(userError) ?? feishuErrorCode(appError) });
+            throw error;
+          }
+        }
+        this.#recordProjectDescriptionResult(summary, chatId, { outcome: "synced" });
+      })
+      .catch((error: unknown) => {
+        const now = this.#now();
+        this.#recordProjectDescriptionResult(summary, chatId, {
+          outcome: "failed",
+          retryAfter: now + PROJECT_DESCRIPTION_RETRY_MS,
+        });
+        const code = feishuErrorCode(error);
+        this.#warn?.(`Unable to synchronize the Feishu project description${code === null ? "" : ` (code ${code})`}`);
+      })
+      .finally(() => {
+        if (this.#descriptionSyncs.get(chatId) === sync) this.#descriptionSyncs.delete(chatId);
+      });
+    this.#descriptionSyncs.set(chatId, sync);
+    await sync;
+  }
+
+  #recordProjectDescriptionResult(
+    summary: ThreadGroupSummary,
+    chatId: string,
+    result: { outcome: "synced" } | { outcome: "failed"; retryAfter: number },
+  ): void {
+    const now = this.#now();
+    const intentKey = projectDescriptionIntentKey(summary, chatId);
+    this.#store.recordOutboundIntent({
+      idempotencyKey: intentKey,
+      kind: "project-description-sync-v2",
+      payload: { schemaVersion: 1 },
+      createdAt: now,
+    });
+    this.#store.setOutboundIntentResult(intentKey, result, now);
+  }
+
+  async #withProjectDescriptionApiLimit<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.#descriptionApiTail.catch(() => undefined).then(async () => {
+      const waitMs = Math.max(
+        0,
+        this.#descriptionLastApiCallAt + this.#projectDescriptionApiIntervalMs - this.#now(),
+      );
+      if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+      this.#descriptionLastApiCallAt = this.#now();
+      return operation();
+    });
+    this.#descriptionApiTail = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   reconcileChatName(summary: ThreadGroupSummary): Promise<NameReconcileResult> {
@@ -526,6 +721,16 @@ export class FeishuGroups {
         void this.#flushRename(summary.threadId, job, scheduledVersion);
       }, NAME_DEBOUNCE_MS);
     });
+  }
+
+  async reconcileProjectAppearance(summary: ThreadGroupSummary): Promise<NameReconcileResult> {
+    const mapping = this.#store.findThreadChatMapping(summary.threadId);
+    if (mapping === null) return "unmapped";
+    if (mapping.state === "frozen") return "frozen";
+    if (mapping.state === "inactive") return "inactive";
+    await this.#syncProjectAvatar(summary, mapping.chatId);
+    await this.#syncProjectDescription(summary, mapping.chatId);
+    return "unchanged";
   }
 
   async freezeChatMapping(chatId: string): Promise<boolean> {
@@ -921,7 +1126,10 @@ function responseData(operation: string, response: Record<string, unknown>): Rec
   return response.data;
 }
 
-export function createOfficialFeishuGroupApi(client: Pick<Client, "im">): FeishuGroupApi {
+export function createOfficialFeishuGroupApi(
+  client: Pick<Client, "im">,
+  _options: { botOpenId?: string } = {},
+): FeishuGroupApi {
   return {
     async createChat(input) {
       const operation = "im.chat.create";
@@ -930,6 +1138,7 @@ export function createOfficialFeishuGroupApi(client: Pick<Client, "im">): Feishu
         await client.im.chat.create({
           data: {
             name: input.name,
+            description: input.description,
             user_id_list: input.memberOpenIds,
             chat_mode: "group",
             chat_type: "private",
@@ -981,15 +1190,44 @@ export function createOfficialFeishuGroupApi(client: Pick<Client, "im">): Feishu
     async getChat(input) {
       const operation = "im.chat.get";
       const response = successfulResponse(operation, await client.im.chat.get({ path: { chat_id: input.chatId } }));
-      const name = responseData(operation, response).name;
+      const data = responseData(operation, response);
+      const name = data.name;
       if (typeof name !== "string") throw new FeishuApiResponseError(operation, "data.name is missing");
-      return { name };
+      const description = data.description;
+      if (description !== undefined && typeof description !== "string") {
+        throw new FeishuApiResponseError(operation, "data.description is malformed");
+      }
+      return { name, description: description ?? "" };
     },
     async updateChat(input) {
       const operation = "im.chat.update";
       successfulResponse(
         operation,
         await client.im.chat.update({ path: { chat_id: input.chatId }, data: { name: input.name } }),
+      );
+    },
+    async updateChatDescription(input) {
+      const operation = "im.chat.update";
+      successfulResponse(
+        operation,
+        await client.im.chat.update({ path: { chat_id: input.chatId }, data: { description: input.description } }),
+      );
+    },
+    async uploadChatAvatar(input) {
+      const operation = "im.image.create";
+      const response = await client.im.image.create({ data: { image_type: "avatar", image: input.image } });
+      if (!isRecord(response)) throw new FeishuApiResponseError(operation, "response is missing");
+      const imageKey = response.image_key;
+      if (typeof imageKey !== "string" || imageKey.length === 0) {
+        throw new FeishuApiResponseError(operation, "data.image_key is missing");
+      }
+      return { imageKey };
+    },
+    async updateChatAvatar(input) {
+      const operation = "im.chat.update";
+      successfulResponse(
+        operation,
+        await client.im.chat.update({ path: { chat_id: input.chatId }, data: { avatar: input.imageKey } }),
       );
     },
   };

@@ -1,6 +1,6 @@
 import type { RequestId } from "./generated/RequestId.js";
 
-export const JSONL_MAX_LINE_BYTES = 8 * 1024 * 1024;
+export const JSONL_MAX_LINE_BYTES = 32 * 1024 * 1024;
 
 export interface JsonlProcess {
   readonly stdin: {
@@ -52,10 +52,10 @@ export class JsonRpcError extends Error {
 export class JsonRpcProtocolError extends Error {
   readonly maxLineBytes: number;
 
-  constructor(message: string, maxLineBytes = JSONL_MAX_LINE_BYTES) {
+  constructor(message: string) {
     super(message);
     this.name = "JsonRpcProtocolError";
-    this.maxLineBytes = maxLineBytes;
+    this.maxLineBytes = JSONL_MAX_LINE_BYTES;
   }
 }
 
@@ -90,6 +90,7 @@ export class JsonRpcClient {
   private readonly notificationListeners = new Set<(notification: JsonRpcInboundMethod) => void>();
   private partialChunks: Buffer[] = [];
   private partialBytes = 0;
+  private discardingOversizeLine = false;
   private terminalError: Error | null = null;
   private readonly pendingWrites = new Set<PendingWrite>();
 
@@ -215,16 +216,33 @@ export class JsonRpcClient {
 
     while (offset < bytes.length && this.terminalError === null) {
       const newline = bytes.indexOf(0x0a, offset);
+      if (this.discardingOversizeLine) {
+        if (newline === -1) return;
+        this.discardingOversizeLine = false;
+        offset = newline + 1;
+        continue;
+      }
       const end = newline === -1 ? bytes.length : newline;
       const segment = bytes.subarray(offset, end);
 
       if (this.partialBytes + segment.length > JSONL_MAX_LINE_BYTES) {
-        this.close(
-          new JsonRpcProtocolError(
-            `Codex App Server JSONL line exceeds ${JSONL_MAX_LINE_BYTES} bytes`,
-          ),
-        );
-        return;
+        const prefix = this.partialChunks.length > 0
+          ? this.partialChunks[0]!.subarray(0, 512).toString("utf8")
+          : segment.subarray(0, 512).toString("utf8");
+        const requestId = responseIdFromPrefix(prefix);
+        const error = new JsonRpcProtocolError(`Codex App Server JSONL response exceeds ${JSONL_MAX_LINE_BYTES} bytes`);
+        if (requestId !== null) {
+          this.pending.get(requestId)?.reject(error);
+          this.pending.delete(requestId);
+        }
+        this.partialChunks = [];
+        this.partialBytes = 0;
+        if (newline === -1) {
+          this.discardingOversizeLine = true;
+          return;
+        }
+        offset = newline + 1;
+        continue;
       }
 
       if (segment.length > 0) {
@@ -348,6 +366,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function hasOwn(value: object, key: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+function responseIdFromPrefix(prefix: string): RequestId | null {
+  const match = /["']id["']\s*:\s*(?:"([^"]+)"|(\d+))/u.exec(prefix);
+  if (match?.[1] !== undefined) return match[1];
+  if (match?.[2] !== undefined) return Number(match[2]);
+  return null;
 }
 
 function isRequestId(value: unknown): value is RequestId {

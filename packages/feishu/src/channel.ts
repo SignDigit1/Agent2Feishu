@@ -29,6 +29,8 @@ export interface FeishuCardAction {
   eventId: string;
   chatId: string;
   messageId: string;
+  /** One-time token supplied by Feishu for replacing the interacted card. */
+  updateToken?: string;
   operatorOpenId: string;
   action: unknown;
   createdAt: number;
@@ -352,6 +354,7 @@ export class FeishuChannelAdapter {
     const createdAt = timestamp(raw.create_time);
     const normalizedValue = normalized?.action.value;
     const rawAction = isRecord(raw.action) ? raw.action : {};
+    const updateToken = requiredString(raw.token);
     const formValue = isRecord(rawAction.form_value) ? rawAction.form_value : null;
     const option = requiredString(normalized?.action.option);
     const actionValue = isRecord(normalizedValue)
@@ -376,6 +379,7 @@ export class FeishuChannelAdapter {
         eventId,
         chatId: normalized.chatId,
         messageId: normalized.messageId,
+        ...(updateToken === null ? {} : { updateToken }),
         operatorOpenId: normalized.operator.openId,
         action: actionValue,
         createdAt,

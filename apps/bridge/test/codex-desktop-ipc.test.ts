@@ -80,7 +80,10 @@ describe("CodexDesktopIpcDelivery", () => {
     })).resolves.toEqual({ status: "accepted" });
   });
 
-  it("starts a desktop-owned idle thread when steering is definitely rejected", async () => {
+  it("starts a desktop-owned idle thread through the current version-two protocol", async () => {
+    // Break caught: Codex 26.818 rejects the former version-one
+    // turnStartParams request and rejects a version-two request without its
+    // matching threadId before issuing turn/start.
     const request = vi.fn()
       .mockResolvedValueOnce({ resultType: "success", result: {}, handledByClientId: "owner-1" })
       .mockResolvedValueOnce({ resultType: "error", error: "Conversation thr-1 is not being streamed." })
@@ -101,18 +104,57 @@ describe("CodexDesktopIpcDelivery", () => {
 
     expect(request).toHaveBeenNthCalledWith(3, "thread-follower-start-turn", {
       conversationId: "thr-1",
+      turnStart: {
+        request: {
+          threadId: "thr-1",
+          input: [{ type: "text", text: "继续", text_elements: [] }],
+          clientUserMessageId: "feishu:om-2",
+          cwd: "/repo",
+          approvalPolicy: "untrusted",
+          sandboxPolicy: { type: "readOnly", networkAccess: false },
+          model: "gpt-fast",
+          effort: "high",
+          serviceTier: "fast",
+        },
+        context: {
+          attachments: [],
+          commentAttachments: [],
+          mcpAppModelContextAttachments: [],
+        },
+      },
+    }, { targetClientId: "owner-1", version: 2 });
+  });
+
+  it("falls back to the former idle-thread protocol when version two is unavailable", async () => {
+    // Break caught: supporting the current Codex app must not strand users who
+    // still run a desktop build that only registered start-turn version one.
+    const request = vi.fn()
+      .mockResolvedValueOnce({ resultType: "success", result: {}, handledByClientId: "owner-1" })
+      .mockResolvedValueOnce({ resultType: "error", error: "Conversation thr-1 is not being streamed." })
+      .mockResolvedValueOnce({ resultType: "error", error: "no-client-found" })
+      .mockResolvedValueOnce({ resultType: "success", result: { result: { turn: { id: "turn-legacy" } } } });
+    const delivery = new CodexDesktopIpcDelivery({ request });
+
+    await expect(delivery.send({
+      threadId: "thr-1",
+      text: "继续",
+      cwd: "/repo",
+      clientUserMessageId: "feishu:om-legacy",
+      approvalPolicy: "untrusted",
+      sandboxPolicy: { type: "readOnly", networkAccess: false },
+    })).resolves.toEqual({ status: "sent", turnId: "turn-legacy" });
+
+    expect(request).toHaveBeenNthCalledWith(4, "thread-follower-start-turn", {
+      conversationId: "thr-1",
       turnStartParams: {
         input: [{ type: "text", text: "继续", text_elements: [] }],
-        clientUserMessageId: "feishu:om-2",
+        clientUserMessageId: "feishu:om-legacy",
         cwd: "/repo",
         approvalPolicy: "untrusted",
         sandboxPolicy: { type: "readOnly", networkAccess: false },
-        model: "gpt-fast",
-        effort: "high",
-        serviceTier: "fast",
       },
       mcpAppModelContextAttachments: [],
-    }, { targetClientId: "owner-1" });
+    }, { targetClientId: "owner-1", version: 1 });
   });
 
   it("does not retry an issued request whose outcome is unknown", async () => {

@@ -9,7 +9,6 @@ import type { Client } from "@larksuiteoapi/node-sdk";
 import {
   REPLY_BODY_ELEMENT_ID,
   renderReplyCard,
-  replySummary,
   sanitizeReplyMarkdown,
   type ReplyCard,
   type ReplyCardFooter,
@@ -168,6 +167,13 @@ export interface ReplyStreamOptions {
   onCardReserved?(input: { chunkIndex: number; cardId: string }): Promise<void> | void;
   onCardVisible?(input: { chunkIndex: number; cardId: string; messageId: string }): Promise<void> | void;
   claimSequence?(cardId: string): number;
+  processDisplayMode?: "off" | "compact" | "detailed";
+}
+
+export interface ReplyProcessUpdate {
+  summary?: string;
+  summaryDelta?: string;
+  stage?: string;
 }
 
 export interface ReplyFinishOptions {
@@ -245,17 +251,6 @@ function contentEnvelope(cardId: string, content: string, sequence: number): Car
   return {
     path: { card_id: cardId, element_id: REPLY_BODY_ELEMENT_ID },
     data: { content, sequence, uuid: uuid("content", cardId, sequence) },
-  };
-}
-
-function settingsEnvelope(cardId: string, summary: string, sequence: number): CardSettingsEnvelope {
-  return {
-    path: { card_id: cardId },
-    data: {
-      settings: JSON.stringify({ config: { streaming_mode: false, summary: { content: summary } } }),
-      sequence,
-      uuid: uuid("settings", cardId, sequence),
-    },
   };
 }
 
@@ -444,6 +439,11 @@ export class ReplyStream {
   #terminalMentionOpenId: string | undefined;
   #stopTurnId: string | undefined;
   #redactionMode: "default" | "secrets-only" = "default";
+  #terminalTitle: string | undefined;
+  readonly #processDisplayMode: "off" | "compact" | "detailed";
+  #processSummary = "";
+  #processStages: string[] = [];
+  #processTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(options: ReplyStreamOptions) {
     this.#transport = options.transport;
@@ -463,12 +463,13 @@ export class ReplyStream {
     this.#cards = options.existingCards?.map((card) => ({ ...card })) ?? [];
     this.#footer = options.footer ?? {};
     this.#state = options.initialState ?? "processing";
+    this.#processDisplayMode = options.processDisplayMode ?? "compact";
   }
 
   start(): Promise<void> {
     this.#startPromise ??= this.#enqueue(async () => {
       if (this.#cards.length > 0) return;
-      const card = renderReplyCard({ state: this.#state, body: "", footer: this.#footer, streamingMode: true, stopTurnId: this.#stopTurnId, redactionMode: this.#redactionMode });
+      const card = renderReplyCard({ state: this.#state, body: "", footer: this.#footer, streamingMode: true, stopTurnId: this.#stopTurnId, redactionMode: this.#redactionMode, process: this.#process() });
       try {
         await this.#createAndReply(card);
       } catch (error) {
@@ -496,14 +497,45 @@ export class ReplyStream {
   async setStatus(state: ReplyState, footer?: Partial<ReplyCardFooter>): Promise<void> {
     if (terminal(state)) return this.#finish(state, footer);
     if (this.#finished) throw new Error("Reply stream is already finished");
+    if (this.#processTimer !== undefined) {
+      clearTimeout(this.#processTimer);
+      this.#processTimer = undefined;
+    }
+    this.#state = state;
+    this.#footer = { ...this.#footer, ...footer };
+    if (this.#startPromise === undefined && this.#cards.length === 0) {
+      await this.start();
+      return;
+    }
     const started = this.start();
     await this.#enqueue(async () => {
       await started;
-      this.#state = state;
-      this.#footer = { ...this.#footer, ...footer };
       await this.#flushBody();
       if (!this.#fallback) await this.#replaceCards();
     });
+  }
+
+  async updateProcess(update: ReplyProcessUpdate): Promise<void> {
+    if (this.#finished || this.#processDisplayMode === "off") return;
+    if (typeof update.summaryDelta === "string" && update.summaryDelta.length > 0) {
+      this.#processSummary += update.summaryDelta;
+    }
+    if (typeof update.summary === "string") this.#processSummary = update.summary;
+    if (typeof update.stage === "string" && update.stage.trim().length > 0) {
+      const stage = update.stage.trim();
+      if (this.#processStages.at(-1) !== stage) this.#processStages.push(stage);
+    }
+    // Fold process details into the first visible card when it has not been
+    // created yet instead of creating an empty card and immediately patching it.
+    if (this.#startPromise === undefined && this.#cards.length === 0) return;
+    await this.start();
+    if (this.#processTimer === undefined) {
+      this.#processTimer = setTimeout(() => {
+        this.#processTimer = undefined;
+        void this.#enqueue(() => this.#replaceCards());
+      }, UPDATE_INTERVAL_MS);
+      this.#processTimer.unref?.();
+    }
   }
 
   async setStopTurnId(turnId: string): Promise<void> {
@@ -518,10 +550,11 @@ export class ReplyStream {
     await this.#finish("completed");
   }
 
-  async terminate(state: "failed" | "interrupted", body: string): Promise<void> {
+  async terminate(state: "failed" | "interrupted", body: string, options: { title?: string } = {}): Promise<void> {
+    this.#terminalTitle = options.title;
     this.#redactionMode = "secrets-only";
     await this.append(body);
-    await this.#finish(state);
+    await this.#finish(state, options.title === undefined ? undefined : { step: options.title });
   }
 
   async fail(): Promise<void> {
@@ -539,6 +572,10 @@ export class ReplyStream {
       clearTimeout(this.#timer);
       this.#timer = undefined;
     }
+    if (this.#processTimer !== undefined) {
+      clearTimeout(this.#processTimer);
+      this.#processTimer = undefined;
+    }
     this.#terminalPromise = this.#enqueue(async () => {
       await started;
       this.#state = state;
@@ -549,17 +586,9 @@ export class ReplyStream {
       }
       try {
         await this.#replaceCards();
-        const safeBody = this.#safeBody(this.#rawBody);
-        for (let index = 0; index < this.#cards.length; index += 1) {
-          const fallbackSummary =
-            state === "completed" ? "Codex 回复" : state === "failed" ? "执行失败" : "执行已中断";
-          const summary = replySummary(index === 0 ? safeBody : this.#chunks[index] ?? "", fallbackSummary);
-          const sequence = this.#nextSequence(this.#cards[index]!.cardId);
-          await this.#send({
-            operation: "card.settings",
-            envelope: settingsEnvelope(this.#cards[index]!.cardId, summary, sequence),
-          });
-        }
+        // The terminal full-card update already carries streaming_mode=false
+        // and the final summary. A second card.settings request duplicated the
+        // same state and delayed every final reply by another network round trip.
       } catch (error) {
         if (fallbackReason(error) === null) throw error;
         this.#fallback = true;
@@ -591,6 +620,19 @@ export class ReplyStream {
     return sanitizeReplyMarkdown(redacted);
   }
 
+  #process(): { content: string; expanded: boolean } | undefined {
+    if (this.#processDisplayMode === "off") return undefined;
+    const summaryLimit = this.#processDisplayMode === "compact" ? 1_500 : 8_000;
+    const stageLimit = this.#processDisplayMode === "compact" ? 4 : 20;
+    const summary = this.#safeBody(Array.from(this.#processSummary.trim()).slice(-summaryLimit).join(""));
+    const stages = this.#processStages.slice(-stageLimit).map((stage) => this.#safeBody(stage));
+    const sections = [
+      summary.length === 0 ? "" : `**思考摘要**\n${summary}`,
+      stages.length === 0 ? "" : `**执行轨迹**\n${stages.map((stage) => `- ${stage}`).join("\n")}`,
+    ].filter((section) => section.length > 0);
+    return sections.length === 0 ? undefined : { content: sections.join("\n\n"), expanded: !terminal(this.#state) };
+  }
+
   async #send(request: ReplyTransportRequest): Promise<ReplyTransportResponse> {
     const bytes = envelopeBytes(request.envelope);
     if (bytes > REPLY_TRANSPORT_BUDGET_BYTES) throw new ReplyTransportBudgetError(bytes);
@@ -616,10 +658,11 @@ export class ReplyStream {
         state: this.#state,
         body: chunk,
         footer: this.#footer,
-        title: titleForChunk(index, total),
+        title: this.#terminalTitle ?? titleForChunk(index, total),
         streamingMode: !terminal(this.#state),
         mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
         stopTurnId: index === 0 ? this.#stopTurnId : undefined,
+        process: index === 0 ? this.#process() : undefined,
       });
       const createFits = envelopeBytes(createEnvelope(card)) <= REPLY_TRANSPORT_BUDGET_BYTES;
       const updateFits =
@@ -646,10 +689,11 @@ export class ReplyStream {
             state: this.#state,
             body: chunks[index]!,
             footer: this.#footer,
-            title: titleForChunk(index, chunks.length),
+            title: this.#terminalTitle ?? titleForChunk(index, chunks.length),
             streamingMode: !terminal(this.#state),
             mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
             stopTurnId: index === 0 ? this.#stopTurnId : undefined,
+            process: index === 0 ? this.#process() : undefined,
           });
           const sequence = this.#nextSequence(this.#cards[index]!.cardId);
           await this.#send({
@@ -663,10 +707,11 @@ export class ReplyStream {
             state: this.#state,
             body: chunks[index]!,
             footer: this.#footer,
-            title: titleForChunk(index, chunks.length),
+            title: this.#terminalTitle ?? titleForChunk(index, chunks.length),
             streamingMode: !terminal(this.#state),
             mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
             stopTurnId: index === 0 ? this.#stopTurnId : undefined,
+            process: index === 0 ? this.#process() : undefined,
           });
           await this.#createAndReply(card);
         }
@@ -695,10 +740,11 @@ export class ReplyStream {
         state: this.#state,
         body: this.#chunks[index] ?? "",
         footer: this.#footer,
-        title: this.#chunks.length > 1 ? titleForChunk(index, this.#chunks.length) : undefined,
+        title: this.#terminalTitle ?? (this.#chunks.length > 1 ? titleForChunk(index, this.#chunks.length) : undefined),
         streamingMode: !terminal(this.#state),
         mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
         stopTurnId: index === 0 ? this.#stopTurnId : undefined,
+        process: index === 0 ? this.#process() : undefined,
       });
       const sequence = this.#nextSequence(this.#cards[index]!.cardId);
       await this.#send({
@@ -712,10 +758,11 @@ export class ReplyStream {
         state: this.#state,
         body: this.#chunks[index]!,
         footer: this.#footer,
-        title: titleForChunk(index, this.#chunks.length),
+        title: this.#terminalTitle ?? titleForChunk(index, this.#chunks.length),
         streamingMode: !terminal(this.#state),
         mentionOpenId: index === 0 ? this.#terminalMentionOpenId : undefined,
         stopTurnId: index === 0 ? this.#stopTurnId : undefined,
+        process: index === 0 ? this.#process() : undefined,
       });
       await this.#createAndReply(card);
     }
@@ -748,7 +795,7 @@ export class ReplyStream {
       ? body
       : `<at id="${this.#terminalMentionOpenId}"></at>\n${body}`;
     const chunks = splitToFit(safeBody, (chunk, index, total) => {
-      const title = titleForChunk(index, total);
+      const title = this.#terminalTitle ?? titleForChunk(index, total);
       const replyUuid = this.#replyUuidFor("fallback-post", index);
       const envelope = this.#sourceMessageId === null
         ? postCreateEnvelope(this.#chatId!, title, chunk, replyUuid)
@@ -756,7 +803,7 @@ export class ReplyStream {
       return envelopeBytes(envelope) <= REPLY_TRANSPORT_BUDGET_BYTES;
     });
     for (let index = 0; index < chunks.length; index += 1) {
-      const title = titleForChunk(index, chunks.length);
+      const title = this.#terminalTitle ?? titleForChunk(index, chunks.length);
       const replyUuid = this.#replyUuidFor("fallback-post", index);
       await this.#send(this.#sourceMessageId === null
         ? { operation: "message.create", envelope: postCreateEnvelope(this.#chatId!, title, chunks[index]!, replyUuid) }

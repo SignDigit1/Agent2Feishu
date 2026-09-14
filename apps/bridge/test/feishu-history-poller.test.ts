@@ -45,6 +45,74 @@ function textMessage(input: {
 }
 
 describe("FeishuHistoryPoller", () => {
+  it("continues polling healthy chats when one history request never settles", async () => {
+    // Break caught: one hung Feishu history request keeps the global poll
+    // promise pending forever, so every other task group stops receiving.
+    const onMessage = vi.fn(async () => undefined);
+    let active = 0;
+    let maximumActive = 0;
+    const listMessages = vi.fn(async (input: { chatId: string }) => {
+      active += 1;
+      maximumActive = Math.max(maximumActive, active);
+      if (input.chatId === "oc-hung") return new Promise<never>(() => undefined);
+      active -= 1;
+      return {
+        items: input.chatId === "oc-healthy"
+          ? [{ ...textMessage({ messageId: "om-healthy", createdAt: 100_000 }), chat_id: input.chatId }]
+          : [],
+        hasMore: false,
+      };
+    });
+    const poller = new FeishuHistoryPoller({
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      mappingLookup: { findActiveThreadByChatId: (chatId) => ({ threadId: `thr-${chatId}`, chatId, projectKey: "p-active" }) },
+      listActiveChatIds: () => ["oc-hung", "oc-empty", "oc-healthy"],
+      listMessages,
+      onMessage,
+      now: () => 100_000,
+      timers: new ManualTimers(),
+      requestTimeoutMs: 10,
+      maxConcurrentChats: 2,
+    });
+
+    const completed = await Promise.race([
+      poller.flush().then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 100)),
+    ]);
+
+    expect(completed).toBe(true);
+    expect(maximumActive).toBeLessThanOrEqual(2);
+    expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ messageId: "om-healthy", chatId: "oc-healthy" }));
+  });
+
+  it("looks back fifteen minutes on startup so messages sent during a restart are recovered", async () => {
+    // Break caught: resetting the polling watermark to the exact process start
+    // permanently skips messages sent while the bridge was restarting.
+    const now = 1_000_000;
+    const onMessage = vi.fn(async () => undefined);
+    const listMessages = vi.fn(async () => ({
+      items: [textMessage({ messageId: "om-during-restart", createdAt: now - 5 * 60_000 })],
+      hasMore: false,
+    }));
+    const poller = new FeishuHistoryPoller({
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      mappingLookup: { findActiveThreadByChatId: () => ({ threadId: "thr-active", chatId: "oc-active", projectKey: "p-active" }) },
+      listActiveChatIds: () => ["oc-active"],
+      listMessages,
+      onMessage,
+      now: () => now,
+      timers: new ManualTimers(),
+      startupLookbackMs: 15 * 60_000,
+    });
+
+    await poller.flush();
+
+    expect(listMessages).toHaveBeenCalledWith(expect.objectContaining({ startTimeSeconds: "100" }));
+    expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ messageId: "om-during-restart" }));
+  });
+
   it("maps the official SDK history request and response", async () => {
     // Break caught: production queries the wrong container/time direction or
     // drops the pagination token returned by Feishu.
@@ -96,6 +164,7 @@ describe("FeishuHistoryPoller", () => {
       onMessage,
       now: () => now,
       timers,
+      startupLookbackMs: 0,
     });
 
     await poller.start();

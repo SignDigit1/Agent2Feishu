@@ -20,6 +20,7 @@ export interface RenderReplyCardInput {
   mentionOpenId?: string;
   stopTurnId?: string;
   redactionMode?: "default" | "secrets-only";
+  process?: { content: string; expanded: boolean };
 }
 
 export interface ReplyCard {
@@ -128,6 +129,20 @@ export function renderReplyCard(input: RenderReplyCardInput): ReplyCard {
   const elements: Array<Record<string, unknown>> = [
     { tag: "markdown", element_id: REPLY_BODY_ELEMENT_ID, content: `${mention}${body}` },
   ];
+  if (input.process !== undefined && input.process.content.trim().length > 0) {
+    elements.push({
+      tag: "collapsible_panel",
+      expanded: input.process.expanded,
+      header: {
+        title: { tag: "plain_text", content: "处理过程" },
+        vertical_align: "center",
+      },
+      elements: [{
+        tag: "markdown",
+        content: sanitizeReplyMarkdown(redactSecretsForFeishu(input.process.content)),
+      }],
+    });
+  }
   if (columns.length > 0) {
     elements.push(
       { tag: "hr" },

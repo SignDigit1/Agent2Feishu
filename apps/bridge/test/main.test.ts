@@ -53,10 +53,14 @@ describe("startProductionBridge", () => {
         data: input.archived ? [] : [{ id: "thr-existing", cwd: "/workspace/VoiceApp", updatedAt: 1 }],
         nextCursor: null,
       })),
+      listModels: vi.fn(async () => ({ data: [{
+        model: "gpt-default", displayName: "Default", isDefault: true, hidden: false,
+        supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null,
+      }], nextCursor: null })),
       startThread: vi.fn(async () => ({ thread: { id: "thr-created", cwd: "/workspace/VoiceApp" }, cwd: "/workspace/VoiceApp" })),
       readThread: vi.fn(async () => ({ thread: { id: "thr-created", cwd: "/workspace/VoiceApp", status: { type: "idle" } } })),
       resumeThread: vi.fn(async () => { throw Object.assign(new Error("thread thr-created already has an active writer"), { name: "JsonRpcError" }); }),
-      startTurn: vi.fn(),
+      startTurn: vi.fn(async () => ({ turn: { id: "turn-created" } })),
       interruptTurn: vi.fn(),
     };
     const bridge = await startProductionBridge({
@@ -67,6 +71,11 @@ describe("startProductionBridge", () => {
       paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
       startAppServer: async () => appServer as never,
       probeCompatibility: async () => ({ mode: "full" }),
+      projectNames: {
+        refresh: vi.fn(async () => false),
+        nameForThread: vi.fn(() => "VoiceApp"),
+        listProjects: vi.fn(() => [{ id: "project-voice", name: "VoiceApp", rootPaths: ["/workspace/VoiceApp"] }]),
+      },
       createClient: (() => ({
         im: { v1: { message: { create: messageCreate }, messageResource: {} } },
         cardkit: { v1: { card: { create: cardCreate }, cardElement: {} } },
@@ -93,7 +102,9 @@ describe("startProductionBridge", () => {
     await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-manual", action: projectAction });
 
     expect(appServer.startThread).toHaveBeenCalledWith({ cwd: "/workspace/VoiceApp", approvalPolicy: "on-request", sandbox: "workspace-write", threadSource: "vscode" });
-    expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr-created", text: "实现登录页", cwd: "/workspace/VoiceApp" }));
+    expect(appServer.resumeThread).not.toHaveBeenCalled();
+    expect(appServer.startTurn).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr-created", cwd: "/workspace/VoiceApp" }));
+    expect(uiDelivery.send).not.toHaveBeenCalled();
     const peer = SyncStore.open(databasePath);
     expect(peer.findActiveThreadByChatId("oc-manual")).toEqual({ threadId: "thr-created", chatId: "oc-manual", projectKey: "voice", cwd: "/workspace/VoiceApp" });
     peer.close();
@@ -298,7 +309,10 @@ describe("startProductionBridge", () => {
     await bridge.close();
   });
 
-  it("provides completed assistant turns to the existing task observer", async () => {
+  it.each(["completed", "failed"])("provides %s turns and their error details to the existing task observer", async (status) => {
+    const error = status === "failed" ? {
+      codexErrorInfo: "misalignmentPolicyViolation", misalignment: { detailedExplanation: "审查说明" },
+    } : null;
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-existing-task-reader-"));
     directories.push(root);
     const appServer = {
@@ -316,7 +330,8 @@ describe("startProductionBridge", () => {
           updatedAt: 2_001,
           turns: [{
             id: "turn-new",
-            status: "completed",
+            status,
+            error,
             completedAt: 2_001,
             items: [{ type: "agentMessage", text: "New reply", phase: "final_answer" }],
           }],
@@ -346,7 +361,8 @@ describe("startProductionBridge", () => {
       updatedAt: 2_001,
       turns: [{
         id: "turn-new",
-        status: "completed",
+        status,
+        error,
         completedAt: 2_001,
         items: [{ type: "agentMessage", text: "New reply", phase: "final_answer" }],
       }],
@@ -378,6 +394,8 @@ describe("startProductionBridge", () => {
     const bridge = await startProductionBridge({
       installationNonce: "0123456789abcdef0123456789abcdef", ownerOpenId: "ou-owner", botOpenId: "ou-bot",
       credentials: { appId: "app-id", appSecret: "app-secret" },
+      notificationMode: "smart",
+      readLockState: async () => true,
       paths: { applicationSupportDirectory: root, databasePath: path.join(root, "sync.sqlite"), runDirectory: root },
       startAppServer: async () => appServer as never, probeCompatibility: async () => ({ mode: "full" }),
       createClient: (() => ({ im: { v1: { message: { create: messageCreate, reply: vi.fn() } } }, cardkit: { v1: { card: { create: cardCreate, update: vi.fn(), settings: vi.fn() }, cardElement: { content: vi.fn() } } } })) as never,
@@ -399,6 +417,10 @@ describe("startProductionBridge", () => {
     await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action });
 
     expect(messageCreate).toHaveBeenCalledOnce();
+    expect(card.body.elements[0]).toMatchObject({
+      tag: "markdown",
+      content: '<at id="ou-owner"></at> 有操作等待批准',
+    });
     expect(appServer.respondToApproval).toHaveBeenCalledTimes(1);
     expect(appServer.respondToApproval).toHaveBeenCalledWith("approval-7", { decision: "accept" });
     await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action: { action: "project-mode-open", threadId: "thr-1" } });
@@ -417,9 +439,10 @@ describe("startProductionBridge", () => {
     seed.bindThreadChat({ threadId: "thr-desktop", chatId: "oc-desktop", projectKey: root, cwd: root });
     seed.saveProjectPolicy({ projectKey: root, accessMode: "workspace-write" });
     seed.close();
-    let cardActionHandler: ((action: { operatorOpenId: string; chatId: string; action: unknown }) => Promise<void>) | undefined;
+    let cardActionHandler: ((action: { operatorOpenId: string; chatId: string; updateToken?: string; action: unknown }) => Promise<void>) | undefined;
     const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-desktop-approval" } }));
     const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-desktop-approval" } }));
+    const request = vi.fn(async () => ({ code: 0, data: {} }));
     const desktopApprovalIpc = {
       snapshot: vi.fn(async () => ({ ownerClientId: "desktop-owner", requests: [{
         id: 29,
@@ -449,10 +472,11 @@ describe("startProductionBridge", () => {
       probeCompatibility: async () => ({ mode: "full" }),
       desktopApprovalIpc,
       createClient: (() => ({
+        request,
         im: { v1: { message: { create: messageCreate } } },
         cardkit: { v1: { card: { create: cardCreate }, cardElement: {} } },
       })) as never,
-      createChannel: ((input: { handlers: { cardAction(action: { operatorOpenId: string; chatId: string; action: unknown }): Promise<void> } }) => {
+      createChannel: ((input: { handlers: { cardAction(action: { operatorOpenId: string; chatId: string; updateToken?: string; action: unknown }): Promise<void> } }) => {
         cardActionHandler = input.handlers.cardAction;
         return { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
       }) as never,
@@ -468,7 +492,7 @@ describe("startProductionBridge", () => {
     expect(cardCreate).toHaveBeenCalledOnce();
     const card = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: unknown }> }> } };
     const action = card.body.elements.flatMap(cardActions).find((button) => (button.value as { decision?: string }).decision === "allow-once")?.value;
-    await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-desktop", action });
+    await cardActionHandler?.({ operatorOpenId: "ou-owner", chatId: "oc-desktop", updateToken: "token-redacted", action });
 
     expect(desktopApprovalIpc.respond).toHaveBeenCalledWith({
       ownerClientId: "desktop-owner",
@@ -476,6 +500,11 @@ describe("startProductionBridge", () => {
       params: { conversationId: "thr-desktop", requestId: 29, decision: "accept" },
     });
     expect(appServer.respondToApproval).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({
+      method: "POST",
+      url: "open-apis/interactive/v1/card/update",
+      data: expect.objectContaining({ token: "token-redacted", card: expect.objectContaining({ schema: "2.0" }) }),
+    }));
     await bridge.close();
   });
 
@@ -493,6 +522,7 @@ describe("startProductionBridge", () => {
 
     const cardCreate = vi.fn(async () => ({ code: 0, data: { card_id: "card-generation" } }));
     const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-generation" } }));
+    const cardActionUpdate = vi.fn(async () => ({ code: 0, data: {} }));
     const notificationHandlers: Array<(notification: unknown) => void> = [];
     const responseWriters = [vi.fn(), vi.fn()];
     let serverIndex = 0;
@@ -504,8 +534,8 @@ describe("startProductionBridge", () => {
         respondToApproval: responseWriters[index],
       } as never;
     });
-    let currentCardAction: ((action: { operatorOpenId: string; chatId: string; action: unknown }) => Promise<void>) | undefined;
-    const createChannel = ((input: { handlers: { cardAction(action: { operatorOpenId: string; chatId: string; action: unknown }): Promise<void> } }) => {
+    let currentCardAction: ((action: { operatorOpenId: string; chatId: string; updateToken?: string; action: unknown }) => Promise<void>) | undefined;
+    const createChannel = ((input: { handlers: { cardAction(action: { operatorOpenId: string; chatId: string; updateToken?: string; action: unknown }): Promise<void> } }) => {
       currentCardAction = input.handlers.cardAction;
       return { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
     }) as never;
@@ -516,7 +546,7 @@ describe("startProductionBridge", () => {
       credentials: { appId: "app-id", appSecret: "app-secret" },
       paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
       startAppServer, createApprovalConnectionId, probeCompatibility: async () => ({ mode: "outbound-only" as const }),
-      createClient: (() => ({ im: { v1: { message: { create: messageCreate, reply: vi.fn() } } }, cardkit: { v1: { card: { create: cardCreate, update: vi.fn(), settings: vi.fn() }, cardElement: { content: vi.fn() } } } })) as never,
+      createClient: (() => ({ request: cardActionUpdate, im: { v1: { message: { create: messageCreate, reply: vi.fn() } } }, cardkit: { v1: { card: { create: cardCreate, update: vi.fn(), settings: vi.fn() }, cardElement: { content: vi.fn() } } } })) as never,
       createChannel,
       startBridge: vi.fn(async (input: { onClose?(): Promise<void> | void }) => ({ orchestrator: { onNotification: vi.fn(async () => undefined) }, close: async () => { await input.onClose?.(); } })) as never,
     };
@@ -539,8 +569,18 @@ describe("startProductionBridge", () => {
     const newCard = JSON.parse(cardCreate.mock.calls[1]?.[0].data.data as string) as { body: { elements: Array<{ actions?: Array<{ value: Record<string, unknown> }> }> } };
     const currentAction = newCard.body.elements.flatMap(cardActions).find((button) => button.value.decision === "allow-once")?.value;
     expect(JSON.stringify(currentAction)).not.toContain("production-generation-new");
-    await secondCardAction?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action: staleAction });
+    await secondCardAction?.({ operatorOpenId: "ou-owner", chatId: "oc-1", updateToken: "stale-action-token", action: staleAction });
     expect(responseWriters[1]).not.toHaveBeenCalled();
+    expect(cardActionUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      method: "POST",
+      url: "open-apis/interactive/v1/card/update",
+      data: expect.objectContaining({
+        token: "stale-action-token",
+        card: expect.objectContaining({
+          header: expect.objectContaining({ title: { tag: "plain_text", content: "审批已结束" } }),
+        }),
+      }),
+    }));
     await secondCardAction?.({ operatorOpenId: "ou-owner", chatId: "oc-1", action: currentAction });
     expect(responseWriters[1]).toHaveBeenCalledWith("reused-id", { decision: "accept" });
     expect(responseWriters[0]).not.toHaveBeenCalled();

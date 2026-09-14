@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 19;
+export const SCHEMA_VERSION = 23;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -326,6 +326,40 @@ const SCHEMA_V18 = `
   );
 `;
 
+const SCHEMA_V20 = `
+  CREATE TABLE chat_project_tags (
+    chat_id TEXT PRIMARY KEY,
+    tag_id TEXT NOT NULL,
+    tag_name TEXT NOT NULL
+  );
+`;
+
+const SCHEMA_V21 = `
+  CREATE TABLE tenant_project_tags (
+    tag_name TEXT PRIMARY KEY,
+    tag_id TEXT NOT NULL
+  );
+
+  INSERT OR IGNORE INTO tenant_project_tags (tag_name, tag_id)
+  SELECT tag_name, tag_id FROM chat_project_tags;
+`;
+
+const SCHEMA_V22 = `
+  DROP TABLE IF EXISTS chat_project_tags;
+  DROP TABLE IF EXISTS tenant_project_tags;
+
+  CREATE TABLE project_group_avatars (
+    project_key TEXT PRIMARY KEY,
+    image_key TEXT NOT NULL
+  );
+
+  CREATE TABLE chat_project_avatars (
+    chat_id TEXT PRIMARY KEY,
+    project_key TEXT NOT NULL,
+    image_key TEXT NOT NULL
+  );
+`;
+
 function hasTable(db: Database.Database, name: string): boolean {
   return (
     db.prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
@@ -334,9 +368,9 @@ function hasTable(db: Database.Database, name: string): boolean {
 }
 
 function hasColumn(db: Database.Database, table: string, column: string): boolean {
-  if (table !== "thread_preferences") return false;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(table)) return false;
   return db.prepare<[string], { found: number }>(`
-    SELECT 1 AS found FROM pragma_table_info('thread_preferences') WHERE name = ?
+    SELECT 1 AS found FROM pragma_table_info('${table}') WHERE name = ?
   `).get(column) !== undefined;
 }
 
@@ -522,6 +556,32 @@ export function migrateSchema(db: Database.Database): void {
         if (!hasColumn(db, "thread_preferences", "service_tier")) db.exec("ALTER TABLE thread_preferences ADD COLUMN service_tier TEXT");
       }
       db.pragma("user_version = 19");
+    })();
+  }
+  if (version < 20) {
+    db.transaction(() => {
+      if (!hasTable(db, "chat_project_tags")) db.exec(SCHEMA_V20);
+      db.pragma("user_version = 20");
+    })();
+  }
+  if (version < 21) {
+    db.transaction(() => {
+      if (!hasTable(db, "tenant_project_tags")) db.exec(SCHEMA_V21);
+      db.pragma("user_version = 21");
+    })();
+  }
+  if (version < 22) {
+    db.transaction(() => {
+      if (!hasTable(db, "project_group_avatars")) db.exec(SCHEMA_V22);
+      db.pragma("user_version = 22");
+    })();
+  }
+  if (version < 23) {
+    db.transaction(() => {
+      if (hasTable(db, "thread_preferences") && !hasColumn(db, "thread_preferences", "process_display_mode")) {
+        db.exec("ALTER TABLE thread_preferences ADD COLUMN process_display_mode TEXT NOT NULL DEFAULT 'compact'");
+      }
+      db.pragma("user_version = 23");
     })();
   }
 }

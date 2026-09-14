@@ -21,7 +21,7 @@ function tokenResponse(overrides: Record<string, unknown> = {}): Record<string, 
     refresh_token: "ur-refresh-new",
     expires_in: 7_200,
     refresh_token_expires_in: 2_592_000,
-    scope: "im:chat.user_setting:write im:message im:message.send_as_user offline_access",
+    scope: "im:chat.user_setting:write im:chat im:message im:message.send_as_user offline_access",
     ...overrides,
   };
 }
@@ -40,6 +40,7 @@ describe("Feishu user authorization", () => {
     expect(url.searchParams.has("app_id")).toBe(false);
     expect(url.searchParams.get("prompt")).toBe("consent");
     expect(url.searchParams.get("scope")?.split(" ").sort()).toEqual([
+      "im:chat",
       "im:chat.user_setting:write",
       "im:message",
       "im:message.send_as_user",
@@ -101,6 +102,30 @@ describe("Feishu user authorization", () => {
     expect(saved).not.toContain("ur-refresh-old");
   });
 
+  it("keeps rotating a legacy message grant that predates chat-description access", async () => {
+    const store = new MemoryCredentials();
+    await store.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      accessToken: "u-access-old",
+      refreshToken: "ur-refresh-old",
+      accessExpiresAt: 1_000,
+      refreshExpiresAt: 9_999_999,
+      scopes: ["im:chat.user_setting:write", "im:message", "im:message.send_as_user", "offline_access"],
+    })));
+    const requestJson = vi.fn()
+      .mockResolvedValueOnce(tokenResponse({
+        scope: "im:chat.user_setting:write im:message im:message.send_as_user offline_access",
+      }))
+      .mockResolvedValueOnce({ code: 0, data: { message_id: "om-user" } });
+    const auth = new FeishuUserAuth({ store, appId: "cli-app", appSecret: "app-secret", now: () => 2_000, requestJson });
+
+    await expect(auth.sendTextMessage("oc-task", "继续", "a".repeat(50))).resolves.toEqual({ messageId: "om-user" });
+
+    const saved = JSON.parse(Buffer.from(store.values.get(KEYCHAIN_SERVICES.userOAuth)!).toString("utf8"));
+    expect(saved.refreshToken).toBe("ur-refresh-new");
+    expect(saved.scopes).not.toContain("im:chat");
+  });
+
   it("uses the user token to mute only the requested task chat", async () => {
     const store = new MemoryCredentials();
     await store.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from(JSON.stringify({
@@ -158,6 +183,34 @@ describe("Feishu user authorization", () => {
           content: JSON.stringify({ text: "继续" }),
           uuid: "a".repeat(50),
         },
+      },
+    );
+  });
+
+  it("updates a task chat description as the authorized Feishu user", async () => {
+    const store = new MemoryCredentials();
+    await store.set(KEYCHAIN_SERVICES.userOAuth, Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      accessToken: "u-access-live",
+      refreshToken: "ur-refresh-live",
+      accessExpiresAt: 9_999_999,
+      refreshExpiresAt: 99_999_999,
+      scopes: ["im:chat", "offline_access"],
+    })));
+    const requestJson = vi.fn(async () => ({ code: 0, msg: "success" }));
+    const auth = new FeishuUserAuth({ store, appId: "cli-app", appSecret: "app-secret", now: () => 1_000, requestJson });
+
+    await auth.updateChatDescription("oc-task", "项目：harness");
+
+    expect(requestJson).toHaveBeenCalledWith(
+      "https://open.feishu.cn/open-apis/im/v1/chats/oc-task",
+      {
+        method: "PUT",
+        headers: {
+          authorization: "Bearer u-access-live",
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: { description: "项目：harness" },
       },
     );
   });

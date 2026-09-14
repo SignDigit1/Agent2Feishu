@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import path from "node:path";
 import net from "node:net";
 
+import { DesktopIpcFrameDecoder } from "./codex-desktop-ipc-framing.js";
+
 type SandboxPolicy =
   | { type: "readOnly"; networkAccess: boolean }
   | { type: "workspaceWrite"; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean }
@@ -158,20 +160,39 @@ export class CodexDesktopIpcDelivery {
         return definitelyNotIssued(steered.error) ? { status: "retryable" } : { status: "ambiguous" };
       }
 
-      const started = await this.#request("thread-follower-start-turn", {
+      const turnStartRequest = {
+        input: userInput,
+        clientUserMessageId: input.clientUserMessageId,
+        cwd: input.cwd,
+        approvalPolicy: input.approvalPolicy,
+        sandboxPolicy: input.sandboxPolicy,
+        ...(input.model === undefined ? {} : { model: input.model }),
+        ...(input.effort === undefined ? {} : { effort: input.effort }),
+        ...(input.serviceTier === undefined ? {} : { serviceTier: input.serviceTier }),
+      };
+      let started = await this.#request("thread-follower-start-turn", {
+        conversationId: input.threadId,
+        turnStart: {
+          request: {
+            threadId: input.threadId,
+            ...turnStartRequest,
+          },
+          context: {
+            attachments: [],
+            commentAttachments: [],
+            mcpAppModelContextAttachments: [],
+          },
+        },
+      }, { targetClientId, version: 2 });
+      if (started.resultType === "error" && definitelyNotIssued(started.error)) {
+        started = await this.#request("thread-follower-start-turn", {
         conversationId: input.threadId,
         turnStartParams: {
-          input: userInput,
-          clientUserMessageId: input.clientUserMessageId,
-          cwd: input.cwd,
-          approvalPolicy: input.approvalPolicy,
-          sandboxPolicy: input.sandboxPolicy,
-          ...(input.model === undefined ? {} : { model: input.model }),
-          ...(input.effort === undefined ? {} : { effort: input.effort }),
-          ...(input.serviceTier === undefined ? {} : { serviceTier: input.serviceTier }),
+          ...turnStartRequest,
         },
         mcpAppModelContextAttachments: [],
-      }, { targetClientId });
+        }, { targetClientId, version: 1 });
+      }
       if (started.resultType === "success") {
         const turnId = nestedString(started.result, ["result", "turn", "id"])
           ?? nestedString(started.result, ["turn", "id"]);
@@ -213,7 +234,6 @@ export async function requestDesktopRouter(
     const socket = net.createConnection(socketPath);
     const initializeRequestId = randomUUID();
     const requestId = randomUUID();
-    let buffer = Buffer.alloc(0);
     let initializedClientId: string | null = null;
     let issued = false;
     let settled = false;
@@ -245,24 +265,9 @@ export async function requestDesktopRouter(
     socket.once("connect", () => {
       write({ type: "request", requestId: initializeRequestId, version: 0, method: "initialize", params: { clientType: "codex-feishu-sync" } });
     });
-    socket.on("data", (chunk) => {
-      buffer = Buffer.concat([buffer, Buffer.from(chunk)]);
-      while (buffer.length >= 4) {
-        const frameLength = buffer.readUInt32LE(0);
-        if (frameLength === 0 || frameLength > 1_048_576) {
-          finishReject(new DesktopIpcTransportError("invalid desktop IPC frame", issued));
-          return;
-        }
-        if (buffer.length < frameLength + 4) return;
-        let message: unknown;
-        try {
-          message = JSON.parse(buffer.subarray(4, frameLength + 4).toString("utf8"));
-        } catch {
-          finishReject(new DesktopIpcTransportError("invalid desktop IPC JSON", issued));
-          return;
-        }
-        buffer = buffer.subarray(frameLength + 4);
-        if (!isRecord(message) || message.type !== "response" || typeof message.requestId !== "string") continue;
+    const decoder = new DesktopIpcFrameDecoder(1_048_576, (message) => {
+        if (settled) return;
+        if (!isRecord(message) || message.type !== "response" || typeof message.requestId !== "string") return;
         if (message.requestId === initializeRequestId) {
           initializedClientId = nestedString(message, ["result", "clientId"]);
           if (message.resultType !== "success" || initializedClientId === null) {
@@ -280,7 +285,7 @@ export async function requestDesktopRouter(
             params,
             timeoutMs: 5_000,
           });
-          continue;
+          return;
         }
         if (message.requestId === requestId) {
           finishResolve({
@@ -291,6 +296,12 @@ export async function requestDesktopRouter(
           });
           return;
         }
+    });
+    socket.on("data", (chunk) => {
+      try {
+        decoder.push(Buffer.from(chunk));
+      } catch (error) {
+        finishReject(new DesktopIpcTransportError(error instanceof Error ? error.message : "invalid desktop IPC frame", issued));
       }
     });
     socket.once("error", (error) => finishReject(new DesktopIpcTransportError(error.message, issued)));

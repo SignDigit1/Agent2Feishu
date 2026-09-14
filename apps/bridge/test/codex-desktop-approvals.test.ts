@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   APPROVAL_FOLLOW_SETTLE_MS,
   APPROVAL_SNAPSHOT_TIMEOUT_MS,
+  APPROVAL_DISCOVERY_BATCH_SIZE,
   CodexDesktopApprovalIpc,
   CodexDesktopApprovalResponder,
   CodexDesktopApprovalWatcher,
@@ -34,11 +35,11 @@ describe("Codex desktop approval IPC", () => {
     expect(messages.load[0]).not.toHaveProperty("targetClientId");
   });
 
-  it("accepts the desktop's large conversation snapshot envelope", () => {
-    // Real long-running Codex tasks can carry a snapshot above 30 MiB before
-    // the small pending approval request at the end of the state object.
-    expect(MAX_SNAPSHOT_FRAME_BYTES).toBeGreaterThan(32 * 1_048_576);
-    expect(MAX_SNAPSHOT_FRAME_BYTES).toBeLessThanOrEqual(64 * 1_048_576);
+  it("accepts long desktop histories while retaining a private-socket safety bound", () => {
+    // Regression: a real pending approval was hidden behind a 69,725,943-byte
+    // desktop snapshot and the old 64 MiB limit rejected it before parsing.
+    expect(MAX_SNAPSHOT_FRAME_BYTES).toBeGreaterThan(69_725_943);
+    expect(MAX_SNAPSHOT_FRAME_BYTES).toBe(256 * 1_048_576);
   });
 
   it("uses the snapshot source as the authoritative desktop owner", async () => {
@@ -69,6 +70,21 @@ describe("Codex desktop approval IPC", () => {
     ]));
     expect(discoverOwners).toHaveBeenCalledWith(expect.any(String), "local", ["thr-1", "thr-2"]);
     expect(followSnapshots).toHaveBeenCalledWith(expect.any(String), "local", ["thr-1", "thr-2"]);
+  });
+
+  it("discovers large mapped-task sets in bounded batches", async () => {
+    const threadIds = Array.from({ length: APPROVAL_DISCOVERY_BATCH_SIZE * 2 + 1 }, (_, index) => `thr-${index}`);
+    const discoverOwners = vi.fn(async (_socket: string, _host: string, batch: string[]) => new Map(batch.map((threadId) => [threadId, `owner-${threadId}`])));
+    const followSnapshots = vi.fn(async (_socket: string, _host: string, batch: string[]) => new Map(batch.map((threadId) => [threadId, { ownerClientId: `owner-${threadId}`, requests: [] }])));
+    const ipc = new CodexDesktopApprovalIpc({ discoverOwners, followSnapshots });
+
+    await expect(ipc.snapshotMany(threadIds)).resolves.toHaveProperty("size", threadIds.length);
+    expect(discoverOwners.mock.calls.map((call) => call[2].length)).toEqual([
+      APPROVAL_DISCOVERY_BATCH_SIZE,
+      APPROVAL_DISCOVERY_BATCH_SIZE,
+      1,
+    ]);
+    expect(followSnapshots).toHaveBeenCalledTimes(3);
   });
 
   it("sends an approval response directly to the owner that emitted the snapshot", async () => {
@@ -102,7 +118,6 @@ describe("Codex desktop approval IPC", () => {
     const onRequest = vi.fn(async () => undefined);
     const watcher = new CodexDesktopApprovalWatcher({
       listMappings: () => [{ threadId: "thr-1" }],
-      shouldInspect: async () => true,
       ipc,
       onRequest,
       onResolved: vi.fn(async () => undefined),
@@ -116,23 +131,44 @@ describe("Codex desktop approval IPC", () => {
     await watcher.close();
   });
 
-  it("does not inspect mapped tasks that are not waiting on approval", async () => {
+  it("uses a persistent subscription instead of repeatedly loading task history", async () => {
+    const refresh = vi.fn(async () => undefined);
+    const close = vi.fn(async () => undefined);
+    let emitSnapshot: ((threadId: string, snapshot: { ownerClientId: string; requests: Array<{
+      id: number;
+      method: "item/commandExecution/requestApproval";
+      params: { threadId: string; turnId: string };
+    }> }) => Promise<void>) | undefined;
+    const subscribe = vi.fn(async (input: { onSnapshot: typeof emitSnapshot }) => {
+      emitSnapshot = input.onSnapshot;
+      return { refresh, close };
+    });
     const ipc: DesktopApprovalIpc = {
-      snapshot: vi.fn(async () => ({ ownerClientId: "desktop-owner", requests: [] })),
+      snapshot: vi.fn(async () => { throw new Error("history polling must not run"); }),
+      subscribe: subscribe as DesktopApprovalIpc["subscribe"],
       respond: vi.fn(async () => undefined),
     };
+    const onRequest = vi.fn(async () => undefined);
     const watcher = new CodexDesktopApprovalWatcher({
-      listMappings: () => [{ threadId: "thr-idle" }],
-      shouldInspect: async () => false,
+      listMappings: () => [{ threadId: "thr-1" }],
       ipc,
-      onRequest: vi.fn(async () => undefined),
+      onRequest,
       onResolved: vi.fn(async () => undefined),
     });
 
+    await watcher.start();
+    await emitSnapshot?.("thr-1", {
+      ownerClientId: "desktop-owner",
+      requests: [{ id: 7, method: "item/commandExecution/requestApproval", params: { threadId: "thr-1", turnId: "turn-1" } }],
+    });
     await watcher.pollNow();
 
+    expect(subscribe).toHaveBeenCalledOnce();
     expect(ipc.snapshot).not.toHaveBeenCalled();
+    expect(onRequest).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
     await watcher.close();
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it("discovers many mapped tasks in one IPC batch without waiting on unowned tasks", async () => {
@@ -148,7 +184,6 @@ describe("Codex desktop approval IPC", () => {
     const onRequest = vi.fn(async () => undefined);
     const watcher = new CodexDesktopApprovalWatcher({
       listMappings: () => [{ threadId: "thr-unowned" }, { threadId: "thr-owned" }],
-      shouldInspect: async () => true,
       ipc,
       onRequest,
       onResolved: vi.fn(async () => undefined),
@@ -196,24 +231,26 @@ describe("Codex desktop approval IPC", () => {
     });
   });
 
-  it("reports a request as resolved after it disappears from a later snapshot", async () => {
+  it("reports a request as resolved only after it is absent from two consecutive snapshots", async () => {
     const request = { id: 17, method: "item/fileChange/requestApproval", params: { threadId: "thr-1", turnId: "turn-1" } };
     const ipc: DesktopApprovalIpc = {
       snapshot: vi.fn()
         .mockResolvedValueOnce({ ownerClientId: "desktop-owner", requests: [request] })
+        .mockResolvedValueOnce({ ownerClientId: "desktop-owner", requests: [] })
         .mockResolvedValueOnce({ ownerClientId: "desktop-owner", requests: [] }),
       respond: vi.fn(async () => undefined),
     };
     const onResolved = vi.fn(async () => undefined);
     const watcher = new CodexDesktopApprovalWatcher({
       listMappings: () => [{ threadId: "thr-1" }],
-      shouldInspect: async () => true,
       ipc,
       onRequest: vi.fn(async () => undefined),
       onResolved,
     });
 
     await watcher.pollNow();
+    await watcher.pollNow();
+    expect(onResolved).not.toHaveBeenCalled();
     await watcher.pollNow();
 
     expect(onResolved).toHaveBeenCalledWith("desktop-owner", 17);

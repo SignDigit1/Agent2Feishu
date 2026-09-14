@@ -111,6 +111,16 @@ afterEach(() => {
 });
 
 describe("SyncStore", () => {
+  it("lists only reply cards that are still processing", () => {
+    const store = openStore();
+    store.saveReplyCardDelivery({ turnId: "turn-running", chunkIndex: 0, cardId: "card-running", messageId: "om-running" });
+    store.saveReplyCardDelivery({ turnId: "turn-finished", chunkIndex: 0, cardId: "card-finished", messageId: "om-finished" });
+    store.markReplyCardStreamState("turn-finished", "completed");
+
+    expect(store.listProcessingReplyTurnIds()).toEqual(["turn-running"]);
+    expect(() => store.listProcessingReplyTurnIds(0)).toThrow(/positive safe integer/u);
+  });
+
   it("moves legacy reply cards to a safe sequence range before updating them", () => {
     // Break caught: an installed card has already used remote sequence values,
     // but a restarted bridge allocates sequence 1 from its zeroed local row.
@@ -146,7 +156,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const db = new Database(path, { readonly: true });
-    expect(schemaVersion(db)).toBe(19);
+    expect(schemaVersion(db)).toBe(23);
     expect(tableColumns(db, "approval_rule_commits")).toEqual(expect.arrayContaining([
       "request_ref",
       "approval_generation_ref",
@@ -218,7 +228,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(19);
+    expect(raw.pragma("user_version", { simple: true })).toBe(23);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -887,6 +897,17 @@ describe("SyncStore", () => {
     expect(store.findActiveThreadByChatId("oc-2")).toBeNull();
   });
 
+  it("moves a recently observed mapped task to the front of active mappings", () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-old", chatId: "oc-old", projectKey: "p-old" });
+    store.bindThreadChat({ threadId: "thr-new", chatId: "oc-new", projectKey: "p-new" });
+
+    expect(store.touchThreadObservation("thr-old", Number.MAX_SAFE_INTEGER - 1)).toBe(true);
+    expect(store.touchThreadObservation("thr-missing", Number.MAX_SAFE_INTEGER)).toBe(false);
+
+    expect(store.listActiveThreadChatMappings().map((mapping) => mapping.threadId)).toEqual(["thr-old", "thr-new"]);
+  });
+
   it("claims one persisted outbound attempt lease and transfers it only after expiry", () => {
     // Break caught: two bridge processes both own and execute the same pending external mutation.
     const directory = mkdtempSync(join(tmpdir(), "codex-feishu-outbound-lease-"));
@@ -1236,12 +1257,22 @@ describe("SyncStore", () => {
     store.bindThreadChat({ threadId: "thr-model", chatId: "oc-model", projectKey: "p-model", cwd: "/repo" });
     expect(store.findThreadModelPreference("thr-model")).toBeNull();
     expect(store.saveThreadModelPreference({ threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", updatedAt: 10 })).toEqual({
-      threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", updatedAt: 10,
+      threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", processDisplayMode: "compact", updatedAt: 10,
     });
-    expect(store.findThreadModelPreference("thr-model")).toEqual({ threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", updatedAt: 10 });
+    expect(store.findThreadModelPreference("thr-model")).toEqual({ threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", processDisplayMode: "compact", updatedAt: 10 });
     expect(store.saveThreadModelPreference({ threadId: "thr-model", model: "gpt-smart", updatedAt: 20 })).toEqual({
-      threadId: "thr-model", model: "gpt-smart", reasoningEffort: null, serviceTier: null, updatedAt: 20,
+      threadId: "thr-model", model: "gpt-smart", reasoningEffort: null, serviceTier: null, processDisplayMode: "compact", updatedAt: 20,
     });
+  });
+
+  it("persists a reusable project avatar independently from a chat relation", () => {
+    const store = openStore();
+    store.setChatProjectAvatar({ chatId: "oc-avatar", projectKey: "project:one", imageKey: "img-1" });
+
+    expect(store.findChatProjectAvatar("oc-avatar")).toEqual({
+      chatId: "oc-avatar", projectKey: "project:one", imageKey: "img-1",
+    });
+    expect(store.findProjectGroupAvatar("project:one")).toEqual({ projectKey: "project:one", imageKey: "img-1" });
   });
 
   it("persists only opaque exact approval-rule fingerprints per project", () => {

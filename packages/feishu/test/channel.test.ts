@@ -360,6 +360,7 @@ describe("FeishuChannelAdapter", () => {
       schema: "2.0",
       header: { event_id: `evt-${action}`, create_time: "1900000" },
       event: {
+        token: "card-update-token-redacted",
         operator: { open_id: "ou-owner" },
         context: { open_message_id: `om-${action}`, open_chat_id: "oc-unmapped" },
         action: { tag: "button", value: { action, requestRef: "manual-group:opaque", projectRef: "none" } },
@@ -729,6 +730,7 @@ describe("FeishuChannelAdapter", () => {
       schema: "2.0",
       header: { event_id: "evt-card", create_time: "1900000" },
       event: {
+        token: "card-update-token-redacted",
         operator: { open_id: "ou-owner" },
         context: { open_message_id: "om-card", open_chat_id: "oc-mapped" },
         action: { tag: "button", value: { action: "stop", turnId: "turn-redacted" } },
@@ -749,6 +751,7 @@ describe("FeishuChannelAdapter", () => {
         eventId: "evt-card",
         chatId: "oc-mapped",
         messageId: "om-card",
+        updateToken: "card-update-token-redacted",
         operatorOpenId: "ou-owner",
         action: { action: "stop", turnId: "turn-redacted" },
         createdAt: 1_900_000,

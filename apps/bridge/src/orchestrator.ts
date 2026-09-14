@@ -1,24 +1,32 @@
 import { basename } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { open } from "node:fs/promises";
 
 import type { HookEnvelope } from "@codex-feishu/core/contracts";
 import { redactForFeishu, redactSecretsForFeishu } from "@codex-feishu/core/redaction";
 import type { OutboundIntent, SyncStore } from "@codex-feishu/core/store";
 import type { ThreadGroupSummary } from "@codex-feishu/feishu/groups";
 
+const THREAD_LIST_PAGE_SIZE = 20;
+const THREAD_RECONCILIATION_CONCURRENCY = 10;
+const INCOMPLETE_REPLY_RECOVERY_WINDOW_SECONDS = 60 * 60;
+
 export interface DesktopThread {
   id: string;
   cwd: string;
+  projectName?: string | null;
   name: string | null;
   preview: string;
   source: "vscode" | string;
   gitInfo?: { sha: string | null; branch: string | null; originUrl: string | null } | null;
   updatedAt?: number;
   turns?: DesktopTurn[];
+  path?: string | null;
 }
 
 export interface DesktopTurn {
   id: string;
+  error?: unknown;
   status: "completed" | "interrupted" | "failed" | "inProgress";
   startedAt?: number | null;
   completedAt: number | null;
@@ -33,6 +41,8 @@ export interface DesktopTurn {
         clientId?: string | null;
         content: Array<{ type: "text"; text: string }>;
       }
+    | { type: "reasoning"; summary: string[] }
+    | { type: "processStage"; label: string }
   >;
 }
 
@@ -52,13 +62,15 @@ export interface DesktopThreadReader {
 export interface DesktopGroupManager {
   ensureChatForFirstReply(summary: ThreadGroupSummary): Promise<{ chatId: string }>;
   reconcileChatName(summary: ThreadGroupSummary): Promise<unknown>;
+  reconcileProjectAppearance?(summary: ThreadGroupSummary): Promise<unknown>;
 }
 
 export interface DesktopReplyStream {
   append(text: string): Promise<void>;
   finish(): Promise<void>;
   setStopTurnId?(turnId: string): Promise<void>;
-  terminate?(state: "failed" | "interrupted", body: string): Promise<void>;
+  terminate?(state: "failed" | "interrupted", body: string, options?: { title?: string; notify?: boolean }): Promise<void>;
+  updateProcess?(input: { summary?: string; summaryDelta?: string; stage?: string }): Promise<void>;
 }
 
 export interface DesktopOutboundSender {
@@ -69,12 +81,14 @@ export interface DesktopOutboundSender {
     idempotencyKey: string;
   }): Promise<{ messageId: string }>;
   createReplyStream(input: {
+    threadId?: string;
     chatId: string;
     turnId: string;
     sourceMessageId: string | null;
     idempotencyKey: string;
   }): Promise<DesktopReplyStream>;
   updateStage?(input: { chatId: string; turnId: string; label: string }): Promise<void>;
+  updateProcess?(input: { chatId: string; turnId: string; summary?: string; summaryDelta?: string; stage?: string }): Promise<void>;
 }
 
 export interface DesktopOutboundOrchestratorOptions {
@@ -83,6 +97,7 @@ export interface DesktopOutboundOrchestratorOptions {
   compatibility: { mode: "full" | "outbound-only" };
   groups: DesktopGroupManager;
   sender: DesktopOutboundSender;
+  refreshProjectNames?(): Promise<boolean>;
   warn?(message: string): void;
   timers?: Pick<typeof globalThis, "setInterval" | "clearInterval">;
   now?(): number;
@@ -101,6 +116,12 @@ interface UiOriginPayload {
   threadId: string;
   messageId: string;
   delivery: "ui";
+}
+
+interface RolloutUserMessage {
+  id: string | null;
+  text: string;
+  feishuOrigin: boolean;
 }
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -154,6 +175,11 @@ function stageIntentKey(event: HookEnvelope): string {
   return `desktop-stage:${turnKey(event)}`;
 }
 
+function rolloutMessageRequestIntentKey(threadId: string, turnId: string, message: RolloutUserMessage): string {
+  const identity = message.id ?? createHash("sha256").update(message.text).digest("hex");
+  return `desktop-request:${threadId}:${turnId}:message:${createHash("sha256").update(identity).digest("hex")}`;
+}
+
 function promptFrom(intent: OutboundIntent | null): string | null {
   if (intent === null || !isRecord(intent.payload) || typeof intent.payload.text !== "string") return null;
   return intent.payload.text;
@@ -196,6 +222,164 @@ function stageLabel(toolName: string | null | undefined): string {
   return "正在处理";
 }
 
+export function processStageForItem(item: unknown, completed: boolean): string | null {
+  if (!isRecord(item) || typeof item.type !== "string") return null;
+  const prefix = completed ? "✓" : "→";
+  if (item.type === "processStage" && typeof item.label === "string") return item.label;
+  if (item.type === "commandExecution" && typeof item.command === "string") {
+    return `${prefix} 执行命令：${item.command}`;
+  }
+  if (item.type === "fileChange") {
+    const paths = Array.isArray(item.changes)
+      ? item.changes.flatMap((change) => isRecord(change) && typeof change.path === "string" ? [change.path] : []).join("、")
+      : "";
+    return `${prefix} 修改文件${paths.length === 0 ? "" : `：${paths}`}`;
+  }
+  if (item.type === "mcpToolCall" && typeof item.tool === "string") {
+    return `${prefix} 调用工具：${typeof item.server === "string" ? `${item.server} / ` : ""}${item.tool}`;
+  }
+  if (item.type === "dynamicToolCall" && typeof item.tool === "string") {
+    return `${prefix} 调用工具：${typeof item.namespace === "string" ? `${item.namespace} / ` : ""}${item.tool}`;
+  }
+  if (item.type === "custom_tool_call" && typeof item.name === "string") return `${prefix} 调用工具：${item.name}`;
+  if (item.type === "webSearch") return `${prefix} 查询网络`;
+  if (item.type === "imageView") return `${prefix} 查看图片${typeof item.path === "string" ? `：${item.path}` : ""}`;
+  if (item.type === "collabAgentToolCall") return `${prefix} 协同处理`;
+  if (item.type === "subAgentActivity") return `${prefix} 子任务处理`;
+  return null;
+}
+
+function reasoningSummaryFromItems(items: unknown): string {
+  if (!Array.isArray(items)) return "";
+  return items.flatMap((item) =>
+    isRecord(item) && item.type === "reasoning" && Array.isArray(item.summary)
+      ? reasoningSummaryParts(item.summary)
+      : [],
+  ).join("\n\n");
+}
+
+function reasoningSummaryParts(summary: unknown[]): string[] {
+  return summary.flatMap((part) => {
+    if (typeof part === "string") return part.length === 0 ? [] : [part];
+    if (!isRecord(part) || part.type !== "summary_text" || typeof part.text !== "string" || part.text.length === 0) return [];
+    return [part.text];
+  });
+}
+
+function isInjectedCodexContextMessage(text: string): boolean {
+  return /^\s*(?:<(?:recommended_plugins|environment_context|permissions|apps_instructions|skills_instructions|plugins_instructions)\b|# AGENTS\.md instructions\b)/u.test(text);
+}
+
+// Public reasoning summaries and recent stage markers are close to the end of
+// the active rollout. A larger window can include giant tool payloads whose
+// JSON representation expands dramatically in memory.
+const MAX_ROLLOUT_PROCESS_TAIL_BYTES = 2 * 1024 * 1024;
+async function readLatestRolloutProcess(filePath: string): Promise<{
+  turnId: string | null;
+  completedTurnId: string | null;
+  terminalFailures: Array<{ turnId: string; error: unknown }>;
+  retrySourceTurnId: string | null;
+  prompt: string | null;
+  userMessages: RolloutUserMessage[];
+  finalMessage: string | null;
+  summary: string;
+  stages: string[];
+}> {
+  const file = await open(filePath, "r");
+  try {
+    const { size } = await file.stat();
+    const length = Math.min(size, MAX_ROLLOUT_PROCESS_TAIL_BYTES);
+    const start = size - length;
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await file.read(buffer, 0, length, start);
+    const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
+    if (start > 0) lines.shift();
+    const records = lines.flatMap((line) => {
+      if (line.trim().length === 0) return [];
+      try {
+        const value = JSON.parse(line) as unknown;
+        return isRecord(value) ? [value] : [];
+      } catch {
+        return [];
+      }
+    });
+    const boundary = records.findLastIndex((record) => record.type === "turn_context");
+    const boundaryPayload = boundary >= 0 && isRecord(records[boundary]?.payload) ? records[boundary].payload : null;
+    const turnId = typeof boundaryPayload?.turn_id === "string" ? boundaryPayload.turn_id : null;
+    const terminalFailures = records.flatMap((record) => {
+      const payload = isRecord(record.payload) ? record.payload : null;
+      return record.type === "event_msg" &&
+        payload?.type === "task_complete" &&
+        typeof payload.turn_id === "string" &&
+        payload.error !== null &&
+        payload.error !== undefined
+        ? [{ turnId: payload.turn_id, error: payload.error }]
+        : [];
+    });
+    const summary: string[] = [];
+    const stages: string[] = [];
+    let completedTurnId: string | null = null;
+    const userMessages: RolloutUserMessage[] = [];
+    let finalMessage: string | null = null;
+    for (const record of records.slice(Math.max(0, boundary))) {
+      const payload = isRecord(record.payload) ? record.payload : null;
+      if (record.type === "response_item" && payload?.type === "reasoning" && Array.isArray(payload.summary)) {
+        summary.push(...reasoningSummaryParts(payload.summary));
+        continue;
+      }
+      if (record.type === "response_item" && payload !== null) {
+        if (payload.type === "message" && Array.isArray(payload.content)) {
+          const text = payload.content.flatMap((part) =>
+            isRecord(part) && (part.type === "input_text" || part.type === "output_text") && typeof part.text === "string"
+              ? [part.text]
+              : [],
+          ).join("\n");
+          if (payload.role === "user" && text.length > 0 && !isInjectedCodexContextMessage(text)) {
+            const clientId = payload.clientId ?? payload.client_id;
+            userMessages.push({
+              id: typeof payload.id === "string" && payload.id.length > 0 ? payload.id : null,
+              text,
+              feishuOrigin: typeof clientId === "string" && clientId.startsWith("feishu:"),
+            });
+          }
+          if (payload.role === "assistant" && payload.phase === "final_answer" && text.length > 0) finalMessage = text;
+        }
+        const stage = processStageForItem(payload, payload.status !== "in_progress");
+        if (stage !== null && stages.at(-1) !== stage) stages.push(stage);
+        continue;
+      }
+      if (record.type === "event_msg" && payload?.type === "task_complete") {
+        if (typeof payload.turn_id === "string") completedTurnId = payload.turn_id;
+        if (typeof payload.last_agent_message === "string" && payload.last_agent_message.length > 0) finalMessage = payload.last_agent_message;
+      }
+      if (record.type === "event_msg" && payload?.type === "web_search_end" && stages.at(-1) !== "✓ 查询网络") stages.push("✓ 查询网络");
+      if (record.type === "event_msg" && payload?.type === "patch_apply_end" && stages.at(-1) !== "✓ 修改文件") stages.push("✓ 修改文件");
+    }
+    const priorFailureIndex = boundary <= 0 ? -1 : records.slice(0, boundary).findLastIndex((record) => {
+      const payload = isRecord(record.payload) ? record.payload : null;
+      return record.type === "event_msg" && payload?.type === "task_complete" && payload.error !== null && payload.error !== undefined;
+    });
+    const priorFailurePayload = priorFailureIndex < 0 || !isRecord(records[priorFailureIndex]?.payload)
+      ? null
+      : records[priorFailureIndex].payload;
+    const hasNewUserPrompt = priorFailureIndex >= 0 && records.slice(priorFailureIndex + 1, Math.max(boundary + 1, priorFailureIndex + 1)).some((record) => {
+      const payload = isRecord(record.payload) ? record.payload : null;
+      return record.type === "response_item" && payload?.type === "message" && payload.role === "user";
+    });
+    const prompt = userMessages.find((message) => !message.feishuOrigin)?.text ?? null;
+    const retrySourceTurnId = prompt === null &&
+      finalMessage !== null &&
+      completedTurnId === turnId &&
+      !hasNewUserPrompt &&
+      typeof priorFailurePayload?.turn_id === "string"
+      ? priorFailurePayload.turn_id
+      : null;
+    return { turnId, completedTurnId, terminalFailures, retrySourceTurnId, prompt, userMessages, finalMessage, summary: summary.join("\n\n"), stages };
+  } finally {
+    await file.close();
+  }
+}
+
 function isRestrictedTranscript(value: string): boolean {
   const lines = value.split(/\r?\n/u);
   const timestampedLogLines = lines.filter((line) => /^(?:\[[^\]]+\]\s*)?\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?\s+(?:debug|info|warn(?:ing)?|error|trace)\b/iu.test(line));
@@ -222,7 +406,20 @@ function safeDesktopPromptText(value: string): string {
   return safeOutboundText(value).replace(/(?:\r\n|[\r\n])+$/gu, "");
 }
 
+export function isSafetyReviewError(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  const code = error.codexErrorInfo ?? error.codex_error_info;
+  return code === "misalignmentPolicyViolation" || code === "misalignment_policy_violation";
+}
+
 function terminalFailureBody(state: "failed" | "interrupted", error: unknown): string {
+  if (isSafetyReviewError(error) && isRecord(error)) {
+    const review = isRecord(error.misalignment) ? error.misalignment : null;
+    const explanation = typeof review?.detailedExplanation === "string" && review.detailedExplanation.trim().length > 0
+      ? review.detailedExplanation.trim()
+      : "未收到完整审查说明，请在电脑端查看。";
+    return redactSecretsForFeishu(`任务因安全审查暂停，请在电脑端查看并确认是否继续。\n\n**检测到的内容**\n\n${explanation}`);
+  }
   if (state === "interrupted") return "任务已中断。";
   const details: string[] = [];
   if (isRecord(error)) {
@@ -230,8 +427,9 @@ function terminalFailureBody(state: "failed" | "interrupted", error: unknown): s
     if (typeof error.additionalDetails === "string" && error.additionalDetails.trim().length > 0) {
       details.push(error.additionalDetails.trim());
     }
-    if (error.codexErrorInfo !== null && error.codexErrorInfo !== undefined) {
-      const info = typeof error.codexErrorInfo === "string" ? error.codexErrorInfo : JSON.stringify(error.codexErrorInfo);
+    const codexErrorInfo = error.codexErrorInfo ?? error.codex_error_info;
+    if (codexErrorInfo !== null && codexErrorInfo !== undefined) {
+      const info = typeof codexErrorInfo === "string" ? codexErrorInfo : JSON.stringify(codexErrorInfo);
       details.push(`错误类型：${info}`);
     }
   } else if (typeof error === "string" && error.trim().length > 0) {
@@ -241,7 +439,8 @@ function terminalFailureBody(state: "failed" | "interrupted", error: unknown): s
 }
 
 function threadSummary(thread: DesktopThread, archived: boolean): ThreadGroupSummary {
-  const project = thread.gitInfo === null || thread.gitInfo === undefined ? null : basename(thread.cwd) || null;
+  const project = thread.projectName?.trim() ||
+    (thread.gitInfo === null || thread.gitInfo === undefined ? null : basename(thread.cwd) || null);
   const title = thread.name?.trim() || thread.preview.trim() || "Codex 任务";
   return {
     threadId: thread.id,
@@ -259,6 +458,7 @@ export class DesktopOutboundOrchestrator {
   readonly #compatibility: DesktopOutboundOrchestratorOptions["compatibility"];
   readonly #groups: DesktopGroupManager;
   readonly #sender: DesktopOutboundSender;
+  readonly #refreshProjectNames: (() => Promise<boolean>) | undefined;
   readonly #warn: (message: string) => void;
   readonly #timers: Required<DesktopOutboundOrchestratorOptions>["timers"];
   readonly #now: () => number;
@@ -268,9 +468,14 @@ export class DesktopOutboundOrchestrator {
   readonly #observedTaskTurns = new Set<string>();
   readonly #uiProcessingTurns = new Set<string>();
   readonly #desktopProcessingTurns = new Set<string>();
+  readonly #recoveredProcessStreams = new Set<string>();
+  readonly #observedProcessSnapshots = new Map<string, string>();
+  readonly #threadMetadataReconciliations = new Map<string, Promise<void>>();
   readonly #ownerToken = randomUUID();
-  #reconciliationTimer: ReturnType<typeof setInterval> | undefined;
   #existingTaskTimer: ReturnType<typeof setInterval> | undefined;
+  #mappedReconciliation: Promise<void> | undefined;
+  #existingTaskReconciliation: Promise<void> | undefined;
+  #recoveredPersistedIncompleteReplies = false;
   readonly #reconciliations = new Set<Promise<void>>();
   readonly #hooks = new Set<Promise<{ continuationPrompt: string | null }>>();
 
@@ -280,6 +485,7 @@ export class DesktopOutboundOrchestrator {
     this.#compatibility = options.compatibility;
     this.#groups = options.groups;
     this.#sender = options.sender;
+    this.#refreshProjectNames = options.refreshProjectNames;
     this.#warn = options.warn ?? ((message) => console.warn(message));
     this.#timers = options.timers ?? { setInterval, clearInterval };
     this.#now = options.now ?? Date.now;
@@ -295,6 +501,27 @@ export class DesktopOutboundOrchestrator {
 
   async onNotification(notification: unknown): Promise<void> {
     if (!isRecord(notification) || !isRecord(notification.params)) return;
+    const method = typeof notification.method === "string" ? notification.method : "";
+    const eventThreadId = typeof notification.params.threadId === "string" ? notification.params.threadId : null;
+    if (method === "turn/started" || method === "turn/completed") {
+      await this.#refreshProjectNamesForTaskActivity();
+      if (eventThreadId !== null) this.#scheduleThreadMetadataReconciliation(eventThreadId);
+    }
+    const eventTurnId = typeof notification.params.turnId === "string" ? notification.params.turnId : null;
+    if (eventThreadId !== null && eventTurnId !== null && this.#sender.updateProcess !== undefined) {
+      const mapping = this.#store.findThreadChatMapping(eventThreadId);
+      if (mapping?.state === "active") {
+        if (method === "item/reasoning/summaryTextDelta" && typeof notification.params.delta === "string") {
+          await this.#sender.updateProcess({ chatId: mapping.chatId, turnId: eventTurnId, summaryDelta: notification.params.delta });
+          return;
+        }
+        if (method === "item/started" || method === "item/completed") {
+          const stage = processStageForItem(notification.params.item, method === "item/completed");
+          if (stage !== null) await this.#sender.updateProcess({ chatId: mapping.chatId, turnId: eventTurnId, stage });
+          return;
+        }
+      }
+    }
     const { threadId, turn } = notification.params;
     if (typeof threadId !== "string" || !isRecord(turn) || typeof turn.id !== "string") return;
     if (notification.method === "turn/completed") {
@@ -336,18 +563,26 @@ export class DesktopOutboundOrchestrator {
     const terminalKey = `desktop-terminal:${threadId}:${turnId}:${state}`;
     await this.#runOutbound(terminalKey, "desktop-terminal", { chatId: mapping.chatId, state }, async () => {
       const stream = await this.#sender.createReplyStream({
+        threadId,
         chatId: mapping.chatId,
         turnId,
         sourceMessageId,
         idempotencyKey: `desktop-reply:${threadId}:${turnId}`,
       });
       if (stream.terminate === undefined) throw new Error("Desktop reply stream cannot render terminal failures");
-      await stream.terminate(state, terminalFailureBody(state, error));
+      await stream.terminate(state, terminalFailureBody(state, error), isSafetyReviewError(error)
+        ? { title: "安全审查暂停", notify: true }
+        : undefined);
       return {};
     });
   }
 
-  async #handleHook(event: HookEnvelope): Promise<{ continuationPrompt: string | null }> {
+  async #handleHook(event: HookEnvelope, reconcileMetadata = true): Promise<{ continuationPrompt: string | null }> {
+    this.#store.touchThreadObservation(event.sessionId, this.#now());
+    if (event.event === "UserPromptSubmit" || event.event === "Stop") {
+      await this.#refreshProjectNamesForTaskActivity();
+      if (reconcileMetadata) this.#scheduleThreadMetadataReconciliation(event.sessionId);
+    }
     if (event.turnId !== null && event.prompt !== null) {
       this.#store.bindUiInputTurn({ threadId: event.sessionId, turnId: event.turnId, prompt: event.prompt });
     }
@@ -380,7 +615,7 @@ export class DesktopOutboundOrchestrator {
         if (event.turnId !== null) this.#observedTaskTurns.add(`${event.sessionId}:${event.turnId}`);
         return { continuationPrompt: null };
       case "SessionEnd":
-        this.#scheduleReconciliation();
+        this.#scheduleThreadMetadataReconciliation(event.sessionId);
         return { continuationPrompt: null };
       case "SessionStart":
         return { continuationPrompt: null };
@@ -388,13 +623,8 @@ export class DesktopOutboundOrchestrator {
   }
 
   start(): void {
-    this.#scheduleReconciliation();
     this.#scheduleExistingTaskReplyReconciliation();
-    if (this.#reconciliationTimer !== undefined) return;
-    this.#reconciliationTimer = this.#timers.setInterval(() => {
-      this.#scheduleReconciliation();
-    }, 60_000);
-    unrefTimer(this.#reconciliationTimer);
+    if (this.#existingTaskTimer !== undefined) return;
     this.#existingTaskTimer = this.#timers.setInterval(() => {
       this.#scheduleExistingTaskReplyReconciliation();
     }, 5_000);
@@ -402,10 +632,6 @@ export class DesktopOutboundOrchestrator {
   }
 
   async close(): Promise<void> {
-    if (this.#reconciliationTimer !== undefined) {
-      this.#timers.clearInterval(this.#reconciliationTimer);
-      this.#reconciliationTimer = undefined;
-    }
     if (this.#existingTaskTimer !== undefined) {
       this.#timers.clearInterval(this.#existingTaskTimer);
       this.#existingTaskTimer = undefined;
@@ -421,45 +647,106 @@ export class DesktopOutboundOrchestrator {
     void processing.finally(() => this.#reconciliations.delete(processing));
   }
 
+  async #refreshProjectNamesForTaskActivity(): Promise<void> {
+    if (this.#refreshProjectNames === undefined) return;
+    try {
+      await this.#refreshProjectNames();
+    } catch (error) {
+      this.#warn(`Codex project name refresh failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    }
+  }
+
+  #scheduleThreadMetadataReconciliation(threadId: string): void {
+    if (
+      this.#compatibility.mode !== "full" ||
+      this.#threadReader === null ||
+      this.#store.findThreadChatMapping(threadId)?.state !== "active" ||
+      this.#threadMetadataReconciliations.has(threadId)
+    ) return;
+    const reconciliation = (async () => {
+      const thread = normalizeThread(await this.#threadReader!.readThread(threadId, false));
+      const summary = threadSummary(thread, false);
+      await this.#groups.reconcileProjectAppearance?.(summary);
+      await this.#groups.reconcileChatName(summary);
+    })().catch((error) => {
+      this.#warn(`Codex task metadata reconciliation failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    });
+    this.#threadMetadataReconciliations.set(threadId, reconciliation);
+    this.#reconciliations.add(reconciliation);
+    void reconciliation.finally(() => {
+      if (this.#threadMetadataReconciliations.get(threadId) === reconciliation) {
+        this.#threadMetadataReconciliations.delete(threadId);
+      }
+      this.#reconciliations.delete(reconciliation);
+    });
+  }
+
   #scheduleReconciliation(): void {
+    if (this.#mappedReconciliation !== undefined) return;
     const reconciliation = this.reconcileMappedThreads().catch((error) => {
       this.#warn(`Codex desktop thread reconciliation failed: ${error instanceof Error ? error.message : "unknown error"}`);
     });
+    this.#mappedReconciliation = reconciliation;
     this.#reconciliations.add(reconciliation);
-    void reconciliation.finally(() => this.#reconciliations.delete(reconciliation));
+    void reconciliation.finally(() => {
+      if (this.#mappedReconciliation === reconciliation) this.#mappedReconciliation = undefined;
+      this.#reconciliations.delete(reconciliation);
+    });
   }
 
   #scheduleExistingTaskReplyReconciliation(): void {
+    if (this.#existingTaskReconciliation !== undefined) return;
     const reconciliation = this.reconcileExistingTaskReplies().catch((error) => {
       this.#warn(`Codex existing task reply reconciliation failed: ${error instanceof Error ? error.message : "unknown error"}`);
     });
+    this.#existingTaskReconciliation = reconciliation;
     this.#reconciliations.add(reconciliation);
-    void reconciliation.finally(() => this.#reconciliations.delete(reconciliation));
+    void reconciliation.finally(() => {
+      if (this.#existingTaskReconciliation === reconciliation) this.#existingTaskReconciliation = undefined;
+      this.#reconciliations.delete(reconciliation);
+    });
   }
 
   async reconcileExistingTaskReplies(): Promise<void> {
     if (this.#compatibility.mode !== "full" || this.#threadReader === null) return;
+    if (!this.#recoveredPersistedIncompleteReplies) {
+      await this.#recoverPersistedIncompleteReplies();
+      this.#recoveredPersistedIncompleteReplies = true;
+    }
     let cursor: string | null = null;
     const seen = new Set<string>();
     for (let page = 0; page < 100; page += 1) {
       const listed = normalizeThreads(await this.#threadReader.listThreads({
         archived: false,
         cursor,
-        limit: 100,
+        limit: THREAD_LIST_PAGE_SIZE,
         sortKey: "updated_at",
         sortDirection: "desc",
         sourceKinds: ["vscode"],
         useStateDbOnly: true,
       }));
+      let reachedRecoveryBoundary = false;
       for (const listedThread of listed.threads) {
         const updatedAt = listedThread.updatedAt ?? 0;
-        const hasIncompleteReply = this.#store.hasIncompleteDesktopReply(listedThread.id);
+        if (updatedAt < this.#observerStartedAt - INCOMPLETE_REPLY_RECOVERY_WINDOW_SECONDS) {
+          reachedRecoveryBoundary = true;
+          continue;
+        }
+        const hasMappedChat = this.#store.findThreadChatMapping(listedThread.id) !== null;
         if (
           listedThread.source !== "vscode" ||
-          (updatedAt < this.#observerStartedAt && !hasIncompleteReply) ||
+          (updatedAt < this.#observerStartedAt && !hasMappedChat) ||
           (this.#observedTaskUpdates.get(listedThread.id) ?? -1) >= updatedAt
         ) continue;
         try {
+          if (typeof listedThread.path === "string" && listedThread.path.length > 0) {
+            // Never request the complete desktop history when the local
+            // rollout is available. thread/read(includeTurns=true) emits one
+            // unbounded JSONL value and can starve the shared inbound channel.
+            const reconciled = await this.#syncRolloutProcess(listedThread);
+            if (reconciled) this.#observedTaskUpdates.set(listedThread.id, updatedAt);
+            continue;
+          }
           const thread = normalizeThread(await this.#threadReader.readThread(listedThread.id, true));
           await this.#syncObservedThreadReplies(thread);
           if (!(thread.turns ?? []).some((turn) => turn.status === "inProgress")) {
@@ -469,6 +756,9 @@ export class DesktopOutboundOrchestrator {
           this.#warn(`Codex existing task ${listedThread.id} reply read failed: ${error instanceof Error ? error.message : "unknown error"}`);
         }
       }
+      // Results are ordered newest-first. Once the recovery boundary is
+      // reached, all later pages are historical and must not be scanned.
+      if (reachedRecoveryBoundary) return;
       if (listed.nextCursor === null || seen.has(listed.nextCursor)) return;
       seen.add(listed.nextCursor);
       cursor = listed.nextCursor;
@@ -476,75 +766,208 @@ export class DesktopOutboundOrchestrator {
     this.#warn("Codex existing task reply reconciliation stopped after 100 pages.");
   }
 
+  async #recoverPersistedIncompleteReplies(): Promise<void> {
+    const processingTurnIds = this.#store.listProcessingReplyTurnIds();
+    if (processingTurnIds.length === 0) return;
+    const candidates = this.#store.listActiveThreadChatMappings().filter((mapping) =>
+      processingTurnIds.some((turnId) =>
+        this.#store.findOutboundIntent(`desktop-processing:${mapping.threadId}:${turnId}`)?.state === "completed" &&
+        this.#store.findOutboundIntent(`desktop-reply:${mapping.threadId}:${turnId}`)?.state !== "completed",
+      ),
+    );
+    for (let offset = 0; offset < candidates.length; offset += THREAD_RECONCILIATION_CONCURRENCY) {
+      const batch = candidates.slice(offset, offset + THREAD_RECONCILIATION_CONCURRENCY);
+      await Promise.all(batch.map(async (mapping) => {
+        const thread = normalizeThread(await this.#threadReader!.readThread(mapping.threadId, false));
+        await this.#syncRolloutProcess(thread);
+      }));
+    }
+  }
+
   async #syncObservedThreadReplies(thread: DesktopThread): Promise<void> {
-    for (const turn of thread.turns ?? []) {
-      if (turn.status !== "inProgress") continue;
+    if (await this.#syncRolloutProcess(thread)) return;
+    const turn = [...(thread.turns ?? [])].sort(
+      (left, right) => (left.startedAt ?? left.completedAt ?? 0) - (right.startedAt ?? right.completedAt ?? 0),
+    ).at(-1);
+    if (turn === undefined) return;
+
+    const prompt = textPromptFromItems(turn.items);
+    const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${turn.id}`);
+    if (turn.status === "inProgress") {
       const origin = uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turn.id}`));
-      if (origin === null) {
-        const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${turn.id}`);
-        const prompt = textPromptFromItems(turn.items);
-        if (processing?.state !== "completed" || prompt === null) continue;
-        try {
-          await this.#observeDesktopPrompt({ sessionId: thread.id, turnId: turn.id, cwd: thread.cwd, prompt });
-        } catch (error) {
-          this.#warn(
-            `Codex existing task ${thread.id} turn ${turn.id} processing card recovery failed: ${error instanceof Error ? error.message : "unknown error"}`,
-          );
-        }
-        continue;
-      }
-      if (origin.threadId !== thread.id) continue;
       try {
-        await this.#startUiProcessing(thread.id, turn.id, origin.messageId);
+        if (origin !== null && origin.threadId === thread.id) {
+          await this.#startUiProcessing(thread.id, turn.id, origin.messageId);
+        } else if (
+          prompt !== null &&
+          ((turn.startedAt ?? 0) >= this.#observerStartedAt || processing?.state === "completed")
+        ) {
+          await this.#observeDesktopPrompt({ sessionId: thread.id, turnId: turn.id, cwd: thread.cwd, prompt });
+        }
+        await this.#syncProcessSnapshot(thread.id, turn);
       } catch (error) {
         this.#warn(
           `Codex existing task ${thread.id} turn ${turn.id} processing card recovery failed: ${error instanceof Error ? error.message : "unknown error"}`,
         );
       }
+      return;
     }
 
-    const observedTurns = [...(thread.turns ?? [])]
-      .filter((turn) => (turn.startedAt ?? turn.completedAt ?? 0) >= this.#observerStartedAt)
-      .sort((left, right) => (left.startedAt ?? left.completedAt ?? 0) - (right.startedAt ?? right.completedAt ?? 0));
-    for (const turn of observedTurns) {
-      const prompt = textPromptFromItems(turn.items);
-      if (prompt === null) continue;
+    if (turn.status === "failed" && isSafetyReviewError(turn.error)) {
+      if ((turn.completedAt ?? 0) >= this.#observerStartedAt || processing?.state === "completed") {
+        await this.#completeTerminalFailure(thread.id, turn.id, "failed", turn.error);
+      }
+      return;
+    }
+    if (turn.status !== "completed" || turn.completedAt === null) return;
+    if (turn.completedAt < this.#observerStartedAt && processing?.state !== "completed") return;
+    const observationKey = `${thread.id}:${turn.id}`;
+    if (this.#observedTaskTurns.has(observationKey)) return;
+    if (prompt !== null && turn.completedAt >= this.#observerStartedAt) {
       await this.#observeDesktopPrompt({ sessionId: thread.id, turnId: turn.id, cwd: thread.cwd, prompt });
     }
-
-    const turns = [...(thread.turns ?? [])]
-      .filter((turn) => {
-        if (turn.status !== "completed" || turn.completedAt === null) return false;
-        if (turn.completedAt >= this.#observerStartedAt) return true;
-        const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${turn.id}`);
-        const reply = this.#store.findOutboundIntent(`desktop-reply:${thread.id}:${turn.id}`);
-        return processing?.state === "completed" && reply?.state !== "completed";
-      })
-      .sort((left, right) => (left.completedAt ?? 0) - (right.completedAt ?? 0));
-    for (const turn of turns) {
-      const observationKey = `${thread.id}:${turn.id}`;
-      if (this.#observedTaskTurns.has(observationKey)) continue;
-      const visible = turn.items.filter(
-        (item): item is Extract<DesktopTurn["items"][number], { type: "agentMessage" }> =>
-          item.type === "agentMessage" && item.phase !== "commentary" && item.text.trim().length > 0,
-      );
-      const final = visible.findLast((item) => item.phase === "final_answer") ?? visible.at(-1);
-      if (final === undefined) continue;
-      try {
-        await this.onHook({
-          sessionId: thread.id,
-          turnId: turn.id,
-          event: "Stop",
-          cwd: thread.cwd,
-          model: null,
-          prompt: null,
-          lastAssistantMessage: final.text,
-          stopHookActive: false,
-        });
-      } catch (error) {
-        this.#warn(`Codex existing task ${thread.id} turn ${turn.id} reply sync failed: ${error instanceof Error ? error.message : "unknown error"}`);
-      }
+    const visible = turn.items.filter(
+      (item): item is Extract<DesktopTurn["items"][number], { type: "agentMessage" }> =>
+        item.type === "agentMessage" && item.phase !== "commentary" && item.text.trim().length > 0,
+    );
+    const final = visible.findLast((item) => item.phase === "final_answer") ?? visible.at(-1);
+    if (final === undefined) return;
+    try {
+      await this.#syncProcessSnapshot(thread.id, turn);
+      await this.#handleHook({
+        sessionId: thread.id,
+        turnId: turn.id,
+        event: "Stop",
+        cwd: thread.cwd,
+        model: null,
+        prompt: null,
+        lastAssistantMessage: final.text,
+        stopHookActive: false,
+      }, false);
+    } catch (error) {
+      this.#warn(`Codex existing task ${thread.id} turn ${turn.id} reply sync failed: ${error instanceof Error ? error.message : "unknown error"}`);
     }
+  }
+
+  async #syncRolloutProcess(thread: DesktopThread): Promise<boolean> {
+    if (this.#sender.updateProcess === undefined || typeof thread.path !== "string" || thread.path.length === 0) return false;
+    const snapshot = await readLatestRolloutProcess(thread.path);
+    const repairedFailures = new Set<string>();
+    for (const failure of snapshot.terminalFailures) {
+      if (failure.turnId === snapshot.retrySourceTurnId) continue;
+      const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${failure.turnId}`);
+      const reply = this.#store.findOutboundIntent(`desktop-reply:${thread.id}:${failure.turnId}`);
+      if (processing?.state !== "completed" || reply?.state === "completed") continue;
+      await this.#completeTerminalFailure(thread.id, failure.turnId, "failed", failure.error);
+      repairedFailures.add(failure.turnId);
+    }
+    const observedTurnId = snapshot.completedTurnId ?? snapshot.turnId;
+    if (observedTurnId === null) return false;
+    if (repairedFailures.has(observedTurnId)) return true;
+    const turnId = snapshot.retrySourceTurnId ?? observedTurnId;
+    await this.#syncAdditionalRolloutInputs(thread.id, turnId, snapshot.userMessages);
+    if (this.#store.findOutboundIntent(`desktop-reply:${thread.id}:${turnId}`)?.state === "completed") return true;
+
+    // The rollout tail is authoritative for recovery: only its current turn
+    // may be discovered or resumed. Historical incomplete database rows must
+    // never select a different card.
+    const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${turnId}`);
+    const discoveredNow = processing?.state !== "completed";
+    if (discoveredNow) {
+      if (snapshot.prompt === null) return false;
+      await this.#observeDesktopPrompt({
+        sessionId: thread.id,
+        turnId,
+        cwd: thread.cwd,
+        prompt: snapshot.prompt,
+      });
+    }
+    const mapping = this.#store.findThreadChatMapping(thread.id);
+    if (mapping?.state !== "active") return false;
+    const fingerprint = createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
+    const key = `${thread.id}:${turnId}`;
+    if (this.#observedProcessSnapshots.get(key) === fingerprint) return false;
+    if (!discoveredNow) await this.#ensureRecoveredProcessStream(thread.id, turnId, mapping.chatId);
+    this.#observedProcessSnapshots.set(key, fingerprint);
+    await this.#sender.updateProcess({ chatId: mapping.chatId, turnId, summary: snapshot.summary });
+    for (const stage of snapshot.stages) await this.#sender.updateProcess({ chatId: mapping.chatId, turnId, stage });
+    if (snapshot.finalMessage !== null && snapshot.completedTurnId === observedTurnId) {
+      if (snapshot.prompt !== null) {
+        await this.#observeDesktopPrompt({ sessionId: thread.id, turnId, cwd: thread.cwd, prompt: snapshot.prompt });
+      }
+      await this.#handleHook({
+        sessionId: thread.id,
+        turnId,
+        event: "Stop",
+        cwd: thread.cwd,
+        model: null,
+        prompt: null,
+        lastAssistantMessage: snapshot.finalMessage,
+        stopHookActive: false,
+      }, false);
+      return true;
+    }
+    return false;
+  }
+
+  async #syncAdditionalRolloutInputs(
+    threadId: string,
+    turnId: string,
+    messages: readonly RolloutUserMessage[],
+  ): Promise<void> {
+    const mapping = this.#store.findThreadChatMapping(threadId);
+    if (mapping?.state !== "active") return;
+    for (const message of messages.slice(1)) {
+      if (message.feishuOrigin) continue;
+      const text = safeDesktopPromptText(message.text);
+      if (text.length === 0) continue;
+      await this.#sendDesktopInput({
+        chatId: mapping.chatId,
+        turnId,
+        text,
+        idempotencyKey: rolloutMessageRequestIntentKey(threadId, turnId, message),
+      });
+    }
+  }
+
+  async #ensureRecoveredProcessStream(threadId: string, turnId: string, chatId: string): Promise<void> {
+    const key = `${threadId}:${turnId}`;
+    if (this.#recoveredProcessStreams.has(key)) return;
+    this.#recoveredProcessStreams.add(key);
+    const processing = this.#store.findOutboundIntent(`desktop-processing:${threadId}:${turnId}`);
+    const sourceMessageId = isRecord(processing?.payload) && typeof processing.payload.sourceMessageId === "string"
+      ? processing.payload.sourceMessageId
+      : null;
+    try {
+      const stream = await this.#sender.createReplyStream({
+        threadId,
+        chatId,
+        turnId,
+        sourceMessageId,
+        idempotencyKey: `desktop-reply:${threadId}:${turnId}`,
+      });
+      await stream.setStopTurnId?.(turnId);
+    } catch (error) {
+      this.#recoveredProcessStreams.delete(key);
+      throw error;
+    }
+  }
+
+  async #syncProcessSnapshot(threadId: string, turn: DesktopTurn): Promise<void> {
+    if (this.#sender.updateProcess === undefined) return;
+    const mapping = this.#store.findThreadChatMapping(threadId);
+    if (mapping?.state !== "active") return;
+    const summary = reasoningSummaryFromItems(turn.items);
+    const stages = turn.items.flatMap((item) => {
+      const stage = processStageForItem(item, true);
+      return stage === null ? [] : [stage];
+    });
+    const fingerprint = createHash("sha256").update(JSON.stringify([summary, stages])).digest("hex");
+    const key = `${threadId}:${turn.id}`;
+    if (this.#observedProcessSnapshots.get(key) === fingerprint) return;
+    this.#observedProcessSnapshots.set(key, fingerprint);
+    await this.#sender.updateProcess({ chatId: mapping.chatId, turnId: turn.id, summary });
+    for (const stage of stages) await this.#sender.updateProcess({ chatId: mapping.chatId, turnId: turn.id, stage });
   }
 
   async reconcileMappedThreads(): Promise<void> {
@@ -555,16 +978,24 @@ export class DesktopOutboundOrchestrator {
   async #reconcileThreads(archived: boolean): Promise<void> {
     let cursor: string | null = null;
     const seen = new Set<string>();
+    const summaries: ThreadGroupSummary[] = [];
     for (let page = 0; page < 100; page += 1) {
       try {
         const listed = normalizeThreads(
-          await this.#threadReader!.listThreads({ archived, cursor, sourceKinds: ["vscode"], useStateDbOnly: true }),
+          await this.#threadReader!.listThreads({
+            archived,
+            cursor,
+            limit: THREAD_LIST_PAGE_SIZE,
+            sourceKinds: ["vscode"],
+            useStateDbOnly: true,
+          }),
         );
-        for (const thread of listed.threads) {
-          if (thread.source !== "vscode" || this.#store.findThreadChatMapping(thread.id) === null) continue;
-          await this.#groups.reconcileChatName(threadSummary(thread, archived));
-        }
-        if (listed.nextCursor === null || seen.has(listed.nextCursor)) return;
+        summaries.push(...listed.threads.flatMap((thread) =>
+          thread.source === "vscode" && this.#store.findThreadChatMapping(thread.id) !== null
+            ? [threadSummary(thread, archived)]
+            : [],
+        ));
+        if (listed.nextCursor === null || seen.has(listed.nextCursor)) break;
         seen.add(listed.nextCursor);
         cursor = listed.nextCursor;
       } catch (error) {
@@ -574,7 +1005,36 @@ export class DesktopOutboundOrchestrator {
         return;
       }
     }
-    this.#warn(`Codex ${archived ? "archived" : "active"} desktop thread reconciliation stopped after 100 pages.`);
+    if (cursor !== null && seen.size >= 100) {
+      this.#warn(`Codex ${archived ? "archived" : "active"} desktop thread reconciliation stopped after 100 pages.`);
+    }
+    if (this.#groups.reconcileProjectAppearance !== undefined) {
+      await this.#runThreadReconciliationBatches(summaries, "project appearance", (summary) =>
+        this.#groups.reconcileProjectAppearance!(summary),
+      );
+    }
+    await this.#runThreadReconciliationBatches(summaries, "task", (summary) =>
+      this.#groups.reconcileChatName(summary),
+    );
+  }
+
+  async #runThreadReconciliationBatches(
+    summaries: readonly ThreadGroupSummary[],
+    kind: string,
+    operation: (summary: ThreadGroupSummary) => Promise<unknown>,
+  ): Promise<void> {
+    for (let offset = 0; offset < summaries.length; offset += THREAD_RECONCILIATION_CONCURRENCY) {
+      const batch = summaries.slice(offset, offset + THREAD_RECONCILIATION_CONCURRENCY);
+      await Promise.all(batch.map(async (summary) => {
+        try {
+          await operation(summary);
+        } catch (error) {
+          this.#warn(
+            `Codex desktop ${kind} reconciliation failed: ${error instanceof Error ? error.message : "unknown error"}`,
+          );
+        }
+      }));
+    }
   }
 
   async #recordPrompt(event: HookEnvelope): Promise<void> {
@@ -615,6 +1075,7 @@ export class DesktopOutboundOrchestrator {
     this.#desktopProcessingTurns.add(processingTurnKey);
     const render = async (): Promise<object> => {
       const stream = await this.#sender.createReplyStream({
+          threadId: input.sessionId,
           chatId,
           turnId: turnKey(event),
           sourceMessageId,
@@ -659,6 +1120,7 @@ export class DesktopOutboundOrchestrator {
     };
     const render = async (): Promise<object> => {
       const stream = await this.#sender.createReplyStream({
+        threadId,
         chatId: mapping.chatId,
         turnId,
         sourceMessageId,
@@ -708,17 +1170,30 @@ export class DesktopOutboundOrchestrator {
   async #sendDeferredRequest(event: HookEnvelope, chatId: string): Promise<string | null> {
     const prompt = promptFrom(this.#store.findOutboundIntent(promptIntentKey(event)));
     if (prompt === null) return null;
-    const key = requestIntentKey(event);
-    return this.#runOutbound(key, "desktop-request", { chatId, text: prompt } satisfies RequestPayload, async () => {
-      const sent = await this.#sender.sendDesktopRequest({
-        chatId,
-        turnId: turnKey(event),
-        text: safeDesktopPromptText(prompt),
-        idempotencyKey: key,
-      });
-      if (sent.messageId.length === 0) throw new Error("Desktop request sender returned no message ID");
-      return sent;
-    }).then((result) => result.messageId);
+    return this.#sendDesktopInput({
+      chatId,
+      turnId: turnKey(event),
+      text: safeDesktopPromptText(prompt),
+      idempotencyKey: requestIntentKey(event),
+    });
+  }
+
+  async #sendDesktopInput(input: {
+    chatId: string;
+    turnId: string;
+    text: string;
+    idempotencyKey: string;
+  }): Promise<string> {
+    return this.#runOutbound(
+      input.idempotencyKey,
+      "desktop-request",
+      { chatId: input.chatId, text: input.text } satisfies RequestPayload,
+      async () => {
+        const sent = await this.#sender.sendDesktopRequest(input);
+        if (sent.messageId.length === 0) throw new Error("Desktop request sender returned no message ID");
+        return sent;
+      },
+    ).then((result) => result.messageId);
   }
 
   async #updateStage(event: HookEnvelope): Promise<void> {
@@ -778,6 +1253,7 @@ export class DesktopOutboundOrchestrator {
     const key = replyIntentKey(event);
     await this.#runOutbound(key, "desktop-reply", { chatId, sourceMessageId }, async () => {
       const stream = await this.#sender.createReplyStream({
+          threadId: event.sessionId,
           chatId,
           turnId: turnKey(event),
           sourceMessageId,
@@ -800,6 +1276,7 @@ export class DesktopOutboundOrchestrator {
     const key = replyIntentKey(event);
     await this.#runOutbound(key, "desktop-reply", { chatId: mapping.chatId, sourceMessageId }, async () => {
       const stream = await this.#sender.createReplyStream({
+        threadId: event.sessionId,
         chatId: mapping.chatId,
         turnId: turnKey(event),
         sourceMessageId,

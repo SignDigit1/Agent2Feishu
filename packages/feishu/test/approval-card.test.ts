@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { decisionButtons, renderApprovalCard, renderApprovalTerminalCard, renderNewTaskProjectCard, renderProjectModeConfirmationCard, renderProjectModeCard, renderTaskSettingsCard } from "../src/cards/approval-card.js";
+import { decisionButtons, renderApprovalCard, renderApprovalTerminalCard, renderNewTaskProjectCard, renderNewTaskProjectErrorCard, renderProjectModeConfirmationCard, renderProjectModeCard, renderTaskSettingsCard } from "../src/cards/approval-card.js";
 
 describe("approval cards", () => {
   it("only renders protocol decisions that this request supports", () => {
@@ -51,6 +51,7 @@ describe("approval cards", () => {
     ["denied", "grey", "已拒绝"],
     ["cancelled", "grey", "已取消"],
     ["expired", "grey", "审批已失效"],
+    ["resolved", "grey", "审批已结束"],
   ] as const)("renders terminal approval state %s without actionable buttons", (status, template, title) => {
     // Break caught: a completed or stale approval still presents buttons that
     // appear actionable and can be clicked again.
@@ -62,25 +63,23 @@ describe("approval cards", () => {
     expect(card.body.elements.some((element) => element.tag === "button" || element.tag === "action")).toBe(false);
   });
 
-  it("shows that the task resumed after an approval is allowed", () => {
+  it("shows that the approval was allowed", () => {
     // Break caught: a successful approval only says "allowed", leaving the
     // owner unsure whether Codex actually resumed the interrupted task.
     const card = renderApprovalTerminalCard({ status: "allowed" });
 
     expect(card.body.elements).toContainEqual({
       tag: "markdown",
-      content: "任务正在运行…",
+      content: "已允许",
     });
   });
 
-  it("shows that the approved task has ended after its reply finishes", () => {
-    // Break caught: an approval card permanently claiming the task is still
-    // running after the corresponding reply has already reached a terminal state.
-    const card = renderApprovalTerminalCard({ status: "allowed", taskFinished: true } as never);
+  it("keeps an approved card focused on the approval result", () => {
+    const card = renderApprovalTerminalCard({ status: "allowed" });
 
     expect(card.body.elements).toContainEqual({
       tag: "markdown",
-      content: "本轮已结束",
+      content: "已允许",
     });
   });
 
@@ -113,11 +112,19 @@ describe("approval cards", () => {
     expect(serialized).not.toContain("/Users/alice/private/VoiceApp");
   });
 
+  it("renders an actionable retry message when a project cannot be opened", () => {
+    const serialized = JSON.stringify(renderNewTaskProjectErrorCard());
+    expect(serialized).toContain("无法创建 Codex 任务");
+    expect(serialized).toContain("文件与文件夹");
+    expect(serialized).toContain("再次点击");
+  });
+
   it("renders the current model and dynamic model choices", () => {
     const card = renderTaskSettingsCard({
       currentModel: "gpt-fast",
       currentEffort: "high",
       currentServiceTier: "fast",
+      currentProcessDisplayMode: "detailed",
       models: [
         { model: "gpt-smart", displayName: "Smart", isDefault: true, supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null },
         {
@@ -142,6 +149,8 @@ describe("approval cards", () => {
     expect(serialized).toContain("模型：Fast");
     expect(serialized).toContain("推理强度：高");
     expect(serialized).toContain("推理速度：快速");
+    expect(serialized).toContain("过程展示：详细");
+    expect(serialized).toContain('"name":"processDisplayMode"');
     expect(serialized).toContain("select_static");
     expect(serialized).toContain("task-model-preview");
     expect(serialized).toContain("推理强度");

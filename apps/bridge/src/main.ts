@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import path from "node:path";
 
 import { CodexAppServer } from "@codex-feishu/codex/app-server";
@@ -8,6 +9,7 @@ import { probeCompatibility } from "@codex-feishu/codex/compatibility";
 import { SyncStore } from "@codex-feishu/core/store";
 import { FeishuGroups, createOfficialFeishuGroupApi } from "@codex-feishu/feishu/groups";
 import { FeishuChannelAdapter } from "@codex-feishu/feishu/channel";
+import { renderApprovalTerminalCard, type ApprovalTerminalStatus } from "@codex-feishu/feishu/cards/approval-card";
 import {
   cleanupAbandonedAttachments,
   cleanupAttachments,
@@ -19,6 +21,7 @@ import { Client, type Logger } from "@larksuiteoapi/node-sdk";
 
 import {
   createOfficialApprovalCardMessageSender,
+  createOfficialApprovalActionTokenUpdater,
   createOfficialApprovalCardUpdater,
   createOfficialInteractiveMessageUpdater,
   createOfficialDesktopOutboundSender,
@@ -32,6 +35,7 @@ import { InboundRunner } from "./inbound-runner.js";
 import { createHookIpcServer, type HookIpcServer } from "./ipc/server.js";
 import {
   DesktopOutboundOrchestrator,
+  processStageForItem,
   type DesktopOutboundOrchestratorOptions,
   type DesktopThread,
   type DesktopThreadReader,
@@ -41,6 +45,7 @@ import { bridgeRuntimePaths, type BridgeRuntimePaths } from "./runtime-paths.js"
 import { startDailyDatabaseMaintenance } from "./diagnostics.js";
 import { CredentialManager, KeychainHelperClient, type CredentialStore } from "./credentials.js";
 import { FeishuUserAuth } from "./feishu-user-auth.js";
+import { CodexProjectNameResolver, type ProjectNameResolver } from "./codex-project-names.js";
 import {
   FeishuHistoryPoller,
   createOfficialFeishuHistoryApi,
@@ -132,9 +137,10 @@ export interface ProductionBridgeOptions {
   credentials: { appId: string; appSecret: string };
   notificationMode?: NotificationMode;
   readLockState?(): Promise<boolean>;
-  userAuth?: Pick<FeishuUserAuth, "muteChat" | "sendTextMessage">;
+  userAuth?: Pick<FeishuUserAuth, "muteChat" | "sendTextMessage"> &
+    Partial<Pick<FeishuUserAuth, "updateChatDescription">>;
   paths?: BridgeRuntimePaths;
-  createClient?(credentials: { appId: string; appSecret: string }): Pick<Client, "im" | "cardkit">;
+  createClient?(credentials: { appId: string; appSecret: string }): Pick<Client, "im" | "cardkit" | "request">;
   startAppServer?(): Promise<CodexAppServer>;
   createApprovalConnectionId?(): string;
   /** Raw id of one explicitly known disconnected App Server generation. */
@@ -149,6 +155,7 @@ export interface ProductionBridgeOptions {
   };
   desktopApprovalIpc?: DesktopApprovalIpc;
   desktopApprovalPollIntervalMs?: number;
+  projectNames?: ProjectNameResolver;
   startBridge?(options: StartBridgeOptions): Promise<RunningBridge>;
 }
 
@@ -200,6 +207,43 @@ export async function runInstalledBridgeDaemon(options: InstalledBridgeOptions =
     process.once("SIGTERM", close);
     process.once("SIGINT", close);
   });
+}
+
+function approvalTerminalStatus(decision: unknown): ApprovalTerminalStatus | null {
+  if (decision === "allow-once" || decision === "allow-session" || decision === "always-allow" || decision === "always-allow-exact") return "allowed";
+  if (decision === "deny") return "denied";
+  if (decision === "cancel") return "cancelled";
+  return null;
+}
+
+async function replaceApprovedCardFromActionToken(
+  token: string | undefined,
+  decision: unknown,
+  update: (input: { token: string; card: ReturnType<typeof renderApprovalTerminalCard> }) => Promise<void>,
+  warn?: (message: string) => void,
+): Promise<void> {
+  const status = approvalTerminalStatus(decision);
+  if (token === undefined || status === null) return;
+  try {
+    await update({ token, card: renderApprovalTerminalCard({ status }) });
+  } catch {
+    // The CardKit entity updater remains the durable retry path. The action
+    // token is short-lived and must never make a successful approval fail.
+    warn?.("Unable to replace the interacted Feishu approval card; CardKit fallback will retry");
+  }
+}
+
+async function replaceStaleApprovalCardFromActionToken(
+  token: string | undefined,
+  update: (input: { token: string; card: ReturnType<typeof renderApprovalTerminalCard> }) => Promise<void>,
+  warn?: (message: string) => void,
+): Promise<void> {
+  if (token === undefined) return;
+  try {
+    await update({ token, card: renderApprovalTerminalCard({ status: "resolved" }) });
+  } catch {
+    warn?.("Unable to mark the stale Feishu approval card as ended");
+  }
 }
 
 /**
@@ -260,12 +304,16 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
     // JSON-RPC request ids are only unique within this App Server connection.
     const approvalConnectionId = (options.createApprovalConnectionId ?? randomUUID)();
     const compatibility = await (options.probeCompatibility ?? ((server) => probeCompatibility({ appServer: server })))(appServer);
+    const projectNames = options.projectNames ?? new CodexProjectNameResolver(
+      path.join(homedir(), ".codex", ".codex-global-state.json"),
+    );
+    await projectNames.refresh();
     const reader: DesktopThreadReader | null =
       compatibility.mode === "full"
         ? {
             readThread: async (threadId, includeTurns = false) => {
               const response = await appServer!.readThread(threadId, includeTurns);
-              return { thread: desktopThread(response.thread) };
+              return { thread: desktopThread(response.thread, projectNames.nameForThread(response.thread.id)) };
             },
             listThreads: async (input) => {
               const response = await appServer!.listThreads({
@@ -277,7 +325,10 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
                 sourceKinds: ["vscode"],
                 useStateDbOnly: true,
               });
-              return { data: response.data.map(desktopThread), nextCursor: response.nextCursor };
+              return {
+                data: response.data.map((thread) => desktopThread(thread, projectNames.nameForThread(thread.id))),
+                nextCursor: response.nextCursor,
+              };
             },
           }
         : null;
@@ -293,11 +344,27 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
     };
     const groups = new FeishuGroups({
       store,
-      api: createOfficialFeishuGroupApi(client),
+      api: createOfficialFeishuGroupApi(client, { botOpenId: options.botOpenId }),
       ownerOpenId: options.ownerOpenId,
+      updateChatDescriptionAsUser: options.userAuth?.updateChatDescription === undefined
+        ? undefined
+        : (chatId, description) => options.userAuth!.updateChatDescription!(chatId, description),
+      projectDescriptionApiIntervalMs: 300,
       warn: options.warn,
     });
     const sendApprovalCardMessage = createOfficialApprovalCardMessageSender(client);
+    const updateApprovalCardByActionToken = createOfficialApprovalActionTokenUpdater(client);
+    const sendApprovalRequestCard: typeof sendApprovalCardMessage = async (input) => {
+      let mentionOpenId: string | undefined;
+      try {
+        if (input.mentionOpenId !== undefined && await shouldMentionOwner(options.notificationMode ?? "smart", options.readLockState)) {
+          mentionOpenId = input.mentionOpenId;
+        }
+      } catch {
+        // Match final-reply behavior: a lock-state failure must not block the approval card.
+      }
+      return sendApprovalCardMessage({ ...input, mentionOpenId });
+    };
     const sendApprovalCard = async (input: Parameters<typeof sendApprovalCardMessage>[0]): Promise<void> => {
       await sendApprovalCardMessage(input);
     };
@@ -322,9 +389,6 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       onMuteError: () => options.warn?.("Unable to mute the Feishu task chat; message delivery continues"),
     }, {
       ensureTaskSettings: (chatId) => taskSettings!.ensureForReply({ chatId }),
-      onReplyFinished: async ({ chatId, turnId }) => {
-        await approvalManager?.onTurnCompleted({ chatId, turnId });
-      },
     });
     const resolveQuotedMessage = createOfficialFeishuQuotedMessageResolver(client);
     // Acquire/start the process-singleton Hook IPC first. Inbound recovery
@@ -335,6 +399,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       compatibility,
       groups,
       sender,
+      refreshProjectNames: () => projectNames.refresh(),
       installationNonce: options.installationNonce,
       runDirectory: paths.runDirectory,
       warn: options.warn,
@@ -347,17 +412,19 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       onUiTurnBound: (input) => running!.orchestrator.scheduleUiProcessing(input),
       notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`),
     });
+    await inboundRunner.recoverQueuedInputs();
     const manualGroupBootstrap = new ManualGroupBootstrap({
       store,
       codex: appServer,
       inbound: inboundRunner,
       sendCard: sendApprovalCard,
+      projectNames,
     });
     approvalManager = new ApprovalManager({
       store,
       ownerOpenId: options.ownerOpenId,
       codex: appServer,
-      sendCard: sendApprovalCardMessage,
+      sendCard: sendApprovalRequestCard,
       updateCard: updateApprovalCard,
       approvalConnectionId,
       recoverApprovalConnectionId: options.recoverApprovalConnectionId,
@@ -374,7 +441,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
           store,
           ownerOpenId: options.ownerOpenId,
           codex: responder,
-          sendCard: sendApprovalCardMessage,
+          sendCard: sendApprovalRequestCard,
           updateCard: updateApprovalCard,
           approvalConnectionId: `desktop-${approvalConnectionId}-${desktopApprovalManagers.size}`,
         }),
@@ -383,15 +450,14 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       return created;
     };
     desktopApprovalWatcher = new CodexDesktopApprovalWatcher({
+      // Owner discovery is the content-free filter: only tasks currently held
+      // by a desktop client proceed to snapshot loading. Do not exclude a task
+      // because of mapping recency or rollout size; either can hide the exact
+      // task that is waiting for approval.
       listMappings: () => store.listActiveThreadChatMappings(),
-      // A separate App Server reports desktop-owned tasks as `notLoaded` even
-      // while the desktop client is waiting on approval. Owner discovery is
-      // the authoritative, content-free filter; only an owning client returns
-      // a snapshot.
-      shouldInspect: async () => true,
       ipc: desktopApprovalIpc,
       intervalMs: options.desktopApprovalPollIntervalMs,
-      warn: options.warn,
+      warn: options.warn ?? ((message) => process.stderr.write(`${message}\n`)),
       onRequest: async (ownerClientId, request) => {
         const desktop = desktopApprovalManagerFor(ownerClientId);
         desktop.responder.register(request);
@@ -470,6 +536,8 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
             option?: unknown;
             effort?: unknown;
             serviceTier?: unknown;
+            processDisplayMode?: unknown;
+            decision?: unknown;
           };
           if (value?.action === "manual-task-create") {
             if (typeof value.requestRef !== "string" || typeof value.projectRef !== "string") return;
@@ -487,12 +555,14 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
           }
           if (value?.action === "task-settings-save") {
             if (typeof value.model !== "string") return;
+            if (value.processDisplayMode !== "off" && value.processDisplayMode !== "compact" && value.processDisplayMode !== "detailed") return;
             await taskSettings!.save({
               chatId: action.chatId,
               messageId: action.messageId,
               model: value.model,
               effort: typeof value.effort === "string" ? value.effort : null,
               serviceTier: typeof value.serviceTier === "string" ? value.serviceTier : null,
+              processDisplayMode: value.processDisplayMode,
             });
             return;
           }
@@ -507,10 +577,21 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
             if (value.action === "approval") {
               for (const desktop of desktopApprovalManagers.values()) {
                 const result = await desktop.manager.onCardAction({ operatorOpenId: action.operatorOpenId, chatId: action.chatId, action: action.action });
-                if (result.accepted) return;
+                if (result.accepted) {
+                  await replaceApprovedCardFromActionToken(action.updateToken, value.decision, updateApprovalCardByActionToken, options.warn);
+                  return;
+                }
               }
             }
-            await approvalManager!.onCardAction({ operatorOpenId: action.operatorOpenId, chatId: action.chatId, action: action.action });
+            const result = await approvalManager!.onCardAction({ operatorOpenId: action.operatorOpenId, chatId: action.chatId, action: action.action });
+            if (result.accepted && value.action === "approval") {
+              await replaceApprovedCardFromActionToken(action.updateToken, value.decision, updateApprovalCardByActionToken, options.warn);
+            } else if (value.action === "approval") {
+              // A card can outlive the bridge generation or the underlying
+              // desktop request. Never leave a valid owner click looking like
+              // a dead button; make the stale card visibly non-actionable.
+              await replaceStaleApprovalCardFromActionToken(action.updateToken, updateApprovalCardByActionToken, options.warn);
+            }
             return;
           }
           if (value?.action !== "stop" || typeof value.turnId !== "string") return;
@@ -574,10 +655,11 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
 
 type CodexThread = Awaited<ReturnType<CodexAppServer["readThread"]>>["thread"];
 
-function desktopThread(thread: CodexThread): DesktopThread {
+function desktopThread(thread: CodexThread, projectName: string | null = null): DesktopThread {
   return {
     id: thread.id,
     cwd: thread.cwd,
+    projectName,
     name: thread.name,
     preview: thread.preview,
     source: thread.source === "vscode" ? "vscode" : "unknown",
@@ -585,9 +667,11 @@ function desktopThread(thread: CodexThread): DesktopThread {
       ? null
       : { sha: thread.gitInfo.sha, branch: thread.gitInfo.branch, originUrl: thread.gitInfo.originUrl },
     updatedAt: thread.updatedAt,
+    path: thread.path,
     turns: thread.turns.map((turn) => ({
       id: turn.id,
       status: turn.status,
+      error: turn.error,
       startedAt: turn.startedAt,
       completedAt: turn.completedAt,
       items: turn.items.reduce<DesktopTurn["items"]>((items, item) => {
@@ -601,6 +685,12 @@ function desktopThread(thread: CodexThread): DesktopThread {
               content.type === "text" ? [{ type: "text" as const, text: content.text }] : [],
             ),
           });
+        } else if (item.type === "reasoning") {
+          items.push({ type: "reasoning", summary: item.summary });
+        } else {
+          const status = "status" in item && typeof item.status === "string" ? item.status : "completed";
+          const label = processStageForItem(item, !/^(?:inProgress|running|pending)$/u.test(status));
+          if (label !== null) items.push({ type: "processStage", label });
         }
         return items;
       }, []),

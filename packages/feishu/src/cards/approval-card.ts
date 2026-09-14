@@ -33,7 +33,7 @@ export interface ApprovalCard {
   body: { elements: Array<Record<string, unknown>> };
 }
 
-export type ApprovalTerminalStatus = "allowed" | "denied" | "cancelled" | "expired";
+export type ApprovalTerminalStatus = "allowed" | "denied" | "cancelled" | "expired" | "resolved";
 
 const labels: Record<ApprovalCardButton, string> = {
   "allow-once": "允许一次",
@@ -107,12 +107,13 @@ export function renderApprovalCard(input: ApprovalCardInput): ApprovalCard {
   };
 }
 
-export function renderApprovalTerminalCard(input: { status: ApprovalTerminalStatus; taskFinished?: boolean }): ApprovalCard {
+export function renderApprovalTerminalCard(input: { status: ApprovalTerminalStatus }): ApprovalCard {
   const presentation = {
     allowed: { template: "green", title: "已允许" },
     denied: { template: "grey", title: "已拒绝" },
     cancelled: { template: "grey", title: "已取消" },
     expired: { template: "grey", title: "审批已失效" },
+    resolved: { template: "grey", title: "审批已结束" },
   } as const;
   const selected = presentation[input.status];
   return {
@@ -122,7 +123,8 @@ export function renderApprovalTerminalCard(input: { status: ApprovalTerminalStat
     body: { elements: [{
       tag: "markdown",
       content: input.status === "allowed"
-        ? input.taskFinished === true ? "本轮已结束" : "任务正在运行…"
+        ? "已允许"
+        : input.status === "resolved" ? "已在电脑端处理，或请求已由 Codex 撤销。"
         : selected.title,
     }] },
   };
@@ -208,14 +210,17 @@ function effortLabel(effort: string): string {
 }
 
 export const STANDARD_SERVICE_TIER_OPTION = "__standard__";
+export type ProcessDisplayMode = "off" | "compact" | "detailed";
 
 export function renderTaskSettingsCard(input: {
   currentModel: string | null;
   currentEffort: string | null;
   currentServiceTier: string | null;
+  currentProcessDisplayMode?: ProcessDisplayMode;
   models: TaskSettingsModelOption[];
   saved?: boolean;
 }): ApprovalCard {
+  const processDisplayMode = input.currentProcessDisplayMode ?? "compact";
   const current = input.models.find((model) => model.model === input.currentModel);
   const currentLabel = current?.displayName ?? input.currentModel ?? "暂时无法读取";
   const effectiveEffort = current?.supportedReasoningEfforts.some((option) => option.reasoningEffort === input.currentEffort)
@@ -264,6 +269,19 @@ export function renderTaskSettingsCard(input: {
     });
   }
   formElements.push({
+    tag: "select_static",
+    name: "processDisplayMode",
+    width: "fill",
+    required: true,
+    placeholder: { tag: "plain_text", content: "选择过程展示方式" },
+    initial_option: processDisplayMode,
+    options: [
+      { text: { tag: "plain_text", content: "关闭" }, value: "off" },
+      { text: { tag: "plain_text", content: "精简" }, value: "compact" },
+      { text: { tag: "plain_text", content: "详细" }, value: "detailed" },
+    ],
+  });
+  formElements.push({
     tag: "button",
     name: "save",
     form_action_type: "submit",
@@ -277,7 +295,7 @@ export function renderTaskSettingsCard(input: {
     config: { update_multi: true },
     header: { template: "blue", title: { tag: "plain_text", content: "任务设置" } },
     body: { elements: [
-      { tag: "markdown", content: `${input.saved === true ? "✅ 设置已保存，从下一条飞书输入开始生效。\n\n" : ""}**模型** · ${currentLabel}\n\n**当前配置**\n模型：${currentLabel}\n推理强度：${effectiveEffort === null ? "无" : effortLabel(effectiveEffort)}\n推理速度：${effectiveServiceTier === null ? "标准" : current?.serviceTiers.find((tier) => tier.id === effectiveServiceTier)?.name ?? effectiveServiceTier}` },
+      { tag: "markdown", content: `${input.saved === true ? "✅ 设置已保存，从下一条飞书输入开始生效。\n\n" : ""}**模型** · ${currentLabel}\n\n**当前配置**\n模型：${currentLabel}\n推理强度：${effectiveEffort === null ? "无" : effortLabel(effectiveEffort)}\n推理速度：${effectiveServiceTier === null ? "标准" : current?.serviceTiers.find((tier) => tier.id === effectiveServiceTier)?.name ?? effectiveServiceTier}\n过程展示：${processDisplayMode === "off" ? "关闭" : processDisplayMode === "detailed" ? "详细" : "精简"}` },
       {
         tag: "select_static",
         name: "modelPreview",
@@ -290,7 +308,7 @@ export function renderTaskSettingsCard(input: {
         })),
         behaviors: [{ type: "callback", value: { action: "task-model-preview" } }],
       },
-      { tag: "markdown", content: "**推理强度与速度**" },
+      { tag: "markdown", content: "**推理与过程展示**" },
       { tag: "form", name: "taskSettings", elements: formElements },
     ] },
   };
@@ -318,6 +336,20 @@ export function renderNewTaskProjectCard(input: { requestRef: string; projects: 
           value: { action: "manual-task-create", requestRef: input.requestRef, projectRef: choice.projectRef },
         }],
       })),
+    ] },
+  };
+}
+
+export function renderNewTaskProjectErrorCard(): ApprovalCard {
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: { template: "orange", title: { tag: "plain_text", content: "无法创建 Codex 任务" } },
+    body: { elements: [
+      {
+        tag: "markdown",
+        content: "Codex Feishu Sync 无法访问所选项目或其配置。请在 Mac 的“系统设置 → 隐私与安全性 → 文件与文件夹”中允许 **Codex Feishu Sync** 访问对应目录，然后回到原项目卡再次点击。",
+      },
     ] },
   };
 }

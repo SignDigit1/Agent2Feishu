@@ -230,6 +230,10 @@ describe("CodexAppServer", () => {
 
     fake.emitLine({ method: "experimental/changed", params: { value: true } });
     fake.emitLine({
+      method: "item/reasoning/textDelta",
+      params: { threadId: "thr-1", turnId: "turn-1", itemId: "reason-1", delta: "private chain", contentIndex: 0 },
+    });
+    fake.emitLine({
       method: "turn/started",
       params: {
         threadId: "thr-1",
@@ -253,6 +257,18 @@ describe("CodexAppServer", () => {
     fake.emitLine({
       method: "item/agentMessage/delta",
       params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-1", delta: "hello" },
+    });
+    fake.emitLine({
+      method: "item/reasoning/summaryTextDelta",
+      params: { threadId: "thr-1", turnId: "turn-1", itemId: "reason-1", delta: "Checking the bridge", summaryIndex: 0 },
+    });
+    fake.emitLine({
+      method: "item/started",
+      params: { threadId: "thr-1", turnId: "turn-1", item: { type: "commandExecution", id: "cmd-1", command: "pnpm test" } },
+    });
+    fake.emitLine({
+      method: "item/completed",
+      params: { threadId: "thr-1", turnId: "turn-1", item: { type: "commandExecution", id: "cmd-1", command: "pnpm test" } },
     });
     fake.emitLine({
       method: "turn/completed",
@@ -320,6 +336,9 @@ describe("CodexAppServer", () => {
     ).toEqual([
       "turn/started",
       "item/agentMessage/delta",
+      "item/reasoning/summaryTextDelta",
+      "item/started",
+      "item/completed",
       "turn/completed",
       "thread/archived",
       "thread/unarchived",
@@ -350,7 +369,7 @@ describe("CodexAppServer", () => {
 
     unsubscribe();
     fake.emitLine({ method: "thread/archived", params: { threadId: "thr-1" } });
-    expect(notifications).toHaveLength(9);
+    expect(notifications).toHaveLength(12);
     server.stop();
   });
 

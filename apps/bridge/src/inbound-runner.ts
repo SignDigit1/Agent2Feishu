@@ -6,7 +6,7 @@ import type { LocalAttachment } from "@codex-feishu/feishu/media";
 import { randomUUID } from "node:crypto";
 import { toTurnPolicy } from "./approvals.js";
 
-import type { DesktopOutboundSender, DesktopReplyStream } from "./orchestrator.js";
+import { isSafetyReviewError, processStageForItem, type DesktopOutboundSender, type DesktopReplyStream } from "./orchestrator.js";
 
 type ThreadStatus = { type: "idle" | "active" | string };
 
@@ -49,12 +49,16 @@ type InboundStore = Pick<
   | "completeInboundQueueAttempt"
   | "completeOutboundIntent"
   | "findActiveThreadByChatId"
+  | "findThreadChatMapping"
   | "findOutboundIntent"
   | "findPendingOutboundIntents"
   | "findProjectPolicy"
   | "findThreadModelPreference"
   | "markOutboundIntentAttemptNeedsConfirmation"
+  | "discardPendingInputsBefore"
+  | "listPendingInputThreadIds"
   | "claimPendingInputForUi"
+  | "claimNextPendingInputForUi"
   | "resetPendingInputFromUi"
   | "markPendingInputUiIssued"
   | "markPendingInputUiNeedsConfirmation"
@@ -105,6 +109,11 @@ export type InboundMessageResult =
   | { accepted: true; state: "started" | "queued"; threadId: string; turnId?: string }
   | { accepted: false; reason: "duplicate" | "outbound_only" | "unmapped_or_inactive" | "needs_confirmation" | "missing_policy" | "missing_cwd" };
 
+export interface InboundMessageOptions {
+  /** The task was created on this connection and has no rollout to resume yet. */
+  freshThreadId?: string;
+}
+
 export type StopResult =
   | { interrupted: true; turnId: string }
   | { interrupted: false; reason: "not_bridge_owned" | "stale_turn" };
@@ -135,6 +144,7 @@ interface ProvisionalFeishuTurn extends ActiveFeishuTurn {
 
 type EarlyNotification =
   | { type: "delta"; turnId: string; delta: string }
+  | { type: "process"; turnId: string; summaryDelta?: string; stage?: string }
   | { type: "completed"; turnId: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -248,6 +258,7 @@ export class InboundRunner {
   readonly #provisionals = new Map<string, ProvisionalFeishuTurn>();
   readonly #earlyNotifications = new Map<string, EarlyNotification[]>();
   readonly #heartbeats = new Map<string, ReturnType<typeof setInterval>>();
+  readonly #queuedInputRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(options: InboundRunnerOptions) {
     this.#store = options.store;
@@ -301,7 +312,14 @@ export class InboundRunner {
     return { needsConfirmation };
   }
 
-  async onMessage(message: InboundFeishuMessage): Promise<InboundMessageResult> {
+  async recoverQueuedInputs(): Promise<void> {
+    this.#store.discardPendingInputsBefore(this.#now() - 12 * 60 * 60 * 1_000);
+    for (const threadId of this.#store.listPendingInputThreadIds()) {
+      await this.#serialize(threadId, async () => this.#deliverNextQueuedInput(threadId));
+    }
+  }
+
+  async onMessage(message: InboundFeishuMessage, options: InboundMessageOptions = {}): Promise<InboundMessageResult> {
     const mapping = this.#store.findActiveThreadByChatId(message.chatId);
     if (mapping === null) {
       this.#notice({ kind: "inbound_rejected", reason: "unmapped_or_inactive", chatId: message.chatId });
@@ -320,7 +338,7 @@ export class InboundRunner {
     }
     if (this.#store.findProjectPolicy(mapping.projectKey) === null) return { accepted: false, reason: "missing_policy" };
     if (typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return { accepted: false, reason: "missing_cwd" };
-    return this.#serialize(mapping.threadId, async () => this.#route(message));
+    return this.#serialize(mapping.threadId, async () => this.#route(message, options));
   }
 
   async stop(threadId: string, expectedTurnId: string): Promise<StopResult> {
@@ -335,6 +353,26 @@ export class InboundRunner {
   async onNotification(notification: unknown): Promise<void> {
     if (!isRecord(notification) || !isRecord(notification.params) || typeof notification.method !== "string") return;
     const params = notification.params;
+    if (notification.method === "item/reasoning/summaryTextDelta") {
+      if (typeof params.turnId !== "string" || typeof params.delta !== "string") return;
+      const active = this.#activeTurns.get(params.turnId);
+      if (active !== undefined) await active.stream.updateProcess?.({ summaryDelta: params.delta });
+      else if (typeof params.threadId === "string" && this.#provisionals.has(params.threadId)) {
+        this.#bufferEarly(params.threadId, { type: "process", turnId: params.turnId, summaryDelta: params.delta });
+      }
+      return;
+    }
+    if (notification.method === "item/started" || notification.method === "item/completed") {
+      if (typeof params.turnId !== "string") return;
+      const stage = processStageForItem(params.item, notification.method === "item/completed");
+      if (stage === null) return;
+      const active = this.#activeTurns.get(params.turnId);
+      if (active !== undefined) await active.stream.updateProcess?.({ stage });
+      else if (typeof params.threadId === "string" && this.#provisionals.has(params.threadId)) {
+        this.#bufferEarly(params.threadId, { type: "process", turnId: params.turnId, stage });
+      }
+      return;
+    }
     if (notification.method === "item/agentMessage/delta") {
       if (typeof params.turnId !== "string" || typeof params.delta !== "string") return;
       const active = this.#activeTurns.get(params.turnId);
@@ -344,10 +382,21 @@ export class InboundRunner {
     }
     const turn = params.turn;
     if (notification.method !== "turn/completed" || !isRecord(turn) || typeof turn.id !== "string") return;
+    // Safety review is a human decision, not a safe point for queued input.
+    // The outbound orchestrator owns its notice; do not overwrite it as success.
+    if (isSafetyReviewError(turn.error)) {
+      const active = this.#activeTurns.get(turn.id);
+      if (active !== undefined) {
+        this.#activeTurns.delete(turn.id);
+        this.#activeTurns.delete(active.threadId);
+      }
+      return;
+    }
     const threadId = typeof turn.threadId === "string" ? turn.threadId : typeof params.threadId === "string" ? params.threadId : undefined;
     const origin = this.#store.findOutboundIntent(`feishu-origin:${turn.id}`);
     if (origin === null || origin.kind !== "feishu-origin" || !isRecord(origin.payload) || typeof origin.payload.intentKey !== "string") {
       if (threadId !== undefined && this.#provisionals.has(threadId)) this.#bufferEarly(threadId, { type: "completed", turnId: turn.id });
+      else if (threadId !== undefined) await this.#deliverNextQueuedInput(threadId);
       return;
     }
     const active = this.#activeTurns.get(turn.id);
@@ -360,6 +409,55 @@ export class InboundRunner {
     if (this.#media !== undefined && typeof origin.payload.messageId === "string") {
       await this.#media.cleanupAttachments(`feishu:${origin.payload.messageId}`);
     }
+    if (threadId !== undefined) await this.#deliverNextQueuedInput(threadId);
+  }
+
+  async #deliverNextQueuedInput(threadId: string): Promise<void> {
+    if (this.#uiDelivery === undefined) return;
+    const mapping = this.#store.findThreadChatMapping(threadId);
+    if (mapping?.state !== "active" || typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return;
+    const policy = this.#store.findProjectPolicy(mapping.projectKey);
+    if (policy === null) return;
+    const claimed = this.#store.claimNextPendingInputForUi({ threadId, ownerToken: this.#ownerToken, now: this.#now() });
+    if (claimed === null) return;
+    const taskPreference = this.#store.findThreadModelPreference(threadId);
+    const result = await this.#uiDelivery.send({
+      threadId,
+      text: claimed.text,
+      cwd: mapping.cwd,
+      clientUserMessageId: `feishu:${claimed.messageId}`,
+      ...(taskPreference === null ? {} : {
+        model: taskPreference.model,
+        ...(taskPreference.reasoningEffort === null ? {} : { effort: taskPreference.reasoningEffort }),
+        ...(taskPreference.serviceTier === null ? {} : { serviceTier: taskPreference.serviceTier }),
+      }),
+      ...policyFor(policy.accessMode, mapping.cwd),
+    });
+    if (result.status === "sent" || result.status === "accepted") {
+      if (!this.#store.markPendingInputUiIssued(claimed.messageId, this.#ownerToken, this.#now())) {
+        this.#store.markPendingInputUiNeedsConfirmation(claimed.messageId, this.#ownerToken);
+      } else if (result.status === "sent") {
+        const binding = this.#store.bindUiInputTurn({ threadId, turnId: result.turnId, prompt: claimed.text, now: this.#now() });
+        if (binding === null) this.#store.markPendingInputUiNeedsConfirmation(claimed.messageId, this.#ownerToken);
+        else this.#onUiTurnBound({ threadId, turnId: result.turnId, sourceMessageId: claimed.messageId });
+      }
+      return;
+    }
+    if (result.status === "retryable") {
+      this.#store.resetPendingInputFromUi(claimed.messageId, this.#ownerToken);
+      this.#scheduleQueuedInputRetry(threadId);
+    }
+    else this.#store.markPendingInputUiNeedsConfirmation(claimed.messageId, this.#ownerToken);
+  }
+
+  #scheduleQueuedInputRetry(threadId: string): void {
+    if (this.#queuedInputRetryTimers.has(threadId)) return;
+    const timer = setTimeout(() => {
+      this.#queuedInputRetryTimers.delete(threadId);
+      void this.#serialize(threadId, async () => this.#deliverNextQueuedInput(threadId)).catch(() => undefined);
+    }, 1_000);
+    timer.unref();
+    this.#queuedInputRetryTimers.set(threadId, timer);
   }
 
   #bufferEarly(threadId: string, notification: EarlyNotification): void {
@@ -377,13 +475,15 @@ export class InboundRunner {
       if (entry.turnId !== turnId) continue;
       if (entry.type === "delta") {
         await this.#activeTurns.get(turnId)?.stream.append(entry.delta);
+      } else if (entry.type === "process") {
+        await this.#activeTurns.get(turnId)?.stream.updateProcess?.({ summaryDelta: entry.summaryDelta, stage: entry.stage });
       } else {
         await this.onNotification({ method: "turn/completed", params: { threadId, turn: { id: turnId } } });
       }
     }
   }
 
-  async #route(message: InboundFeishuMessage): Promise<InboundMessageResult> {
+  async #route(message: InboundFeishuMessage, options: InboundMessageOptions): Promise<InboundMessageResult> {
     const mapping = this.#store.findActiveThreadByChatId(message.chatId);
     if (mapping === null) {
       this.#notice({ kind: "inbound_rejected", reason: "unmapped_or_inactive", chatId: message.chatId });
@@ -435,27 +535,30 @@ export class InboundRunner {
       }
       if (observed.thread.id !== mapping.threadId) throw new Error("App Server returned a different thread");
       if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
-      if (observed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) return this.#queueClaim(intentKey, intent, mapping, message);
+      if (observed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) return this.#queueClaimThenUi(intentKey, intent, mapping, message);
 
-      let resumed: Awaited<ReturnType<InboundCodexFacade["resumeThread"]>>;
-      try {
-        resumed = await this.#codex.resumeThread({ threadId: mapping.threadId });
-      } catch (error) {
-        // A separate Codex desktop connection may acquire the task between
-        // thread/read and thread/resume. Preserve the input for the next safe
-        // point instead of dropping it as a generic pre-start failure.
-        if (isActiveWriterConflict(error)) return this.#queueClaimThenUi(intentKey, intent, mapping, message);
-        throw error;
+      if (options.freshThreadId !== mapping.threadId) {
+        let resumed: Awaited<ReturnType<InboundCodexFacade["resumeThread"]>>;
+        try {
+          resumed = await this.#codex.resumeThread({ threadId: mapping.threadId });
+        } catch (error) {
+          // A separate Codex desktop connection may acquire the task between
+          // thread/read and thread/resume. Preserve the input for the next safe
+          // point instead of dropping it as a generic pre-start failure.
+          if (isActiveWriterConflict(error)) return this.#queueClaimThenUi(intentKey, intent, mapping, message);
+          throw error;
+        }
+        if (resumed.thread.id !== mapping.threadId) throw new Error("App Server resumed a different thread");
+        if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
+        if (resumed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) return this.#queueClaimThenUi(intentKey, intent, mapping, message);
       }
-      if (resumed.thread.id !== mapping.threadId) throw new Error("App Server resumed a different thread");
-      if (!this.#sameActiveMapping(mapping)) return this.#resetAndReject(intentKey, mapping, "unmapped_or_inactive");
-      if (resumed.thread.status.type === "active" || this.#activeTurns.has(mapping.threadId)) return this.#queueClaim(intentKey, intent, mapping, message);
 
       downloadedAttachments = this.#media === undefined
         ? undefined
         : await this.#media.downloadAttachments(message, attachmentTurnId);
 
       const stream = await this.#sender.createReplyStream({
+        threadId: mapping.threadId,
         chatId: mapping.chatId,
         turnId: `feishu:${message.messageId}`,
         sourceMessageId: message.messageId,
@@ -606,7 +709,10 @@ export class InboundRunner {
       }
       return queued;
     }
-    if (result.status === "retryable") this.#store.resetPendingInputFromUi(message.messageId, this.#ownerToken);
+    if (result.status === "retryable") {
+      this.#store.resetPendingInputFromUi(message.messageId, this.#ownerToken);
+      this.#scheduleQueuedInputRetry(mapping.threadId);
+    }
     else this.#store.markPendingInputUiNeedsConfirmation(message.messageId, this.#ownerToken);
     return queued;
   }

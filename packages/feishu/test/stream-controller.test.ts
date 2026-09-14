@@ -333,14 +333,16 @@ describe("ReplyStream", () => {
     await vi.runAllTimersAsync();
     await terminal;
 
-    expect(transport.sequences()).toEqual([1, 2, 3]);
-    const settings = transport.requests.findLast((request) => request.operation === "card.settings");
-    expect(settings?.operation).toBe("card.settings");
-    if (settings?.operation === "card.settings") {
-      expect(JSON.parse(settings.envelope.data.settings)).toEqual({
-        config: { streaming_mode: false, summary: { content: "AB" } },
-      });
-    }
+    expect(transport.sequences()).toEqual([1, 2]);
+    expect(transport.requests.filter((request) => request.operation === "card.settings")).toHaveLength(0);
+    const terminalCard = transport.requests
+      .filter((request) => request.operation === "card.update")
+      .map((request) => JSON.parse(request.envelope.data.card.data) as Record<string, any>)
+      .at(-1);
+    expect(terminalCard?.config).toMatchObject({
+      streaming_mode: false,
+      summary: { content: "AB" },
+    });
     expect(transport.requests.filter((request) => request.operation === "message.reply")[0]).toMatchInlineSnapshot(`
       {
         "envelope": {
@@ -392,7 +394,7 @@ describe("ReplyStream", () => {
     await vi.runAllTimersAsync();
     await terminal;
 
-    expect(transport.sequences()).toEqual([1, 2, 3, 4]);
+    expect(transport.sequences()).toEqual([1, 2, 3]);
     expect(transport.completions).toEqual([1, 2]);
     expect(transport.lastBody()).toBe("AB");
   });
@@ -545,7 +547,7 @@ describe("ReplyStream", () => {
       .map((request) => JSON.parse(request.envelope.data.card.data) as Record<string, any>);
     expect(cards.map((card) => card.header.template)).toEqual(["orange", "red"]);
     expect(cards.at(-1)?.config.streaming_mode).toBe(false);
-    expect(transport.sequences()).toEqual([1, 2, 3]);
+    expect(transport.sequences()).toEqual([1, 2]);
   });
 
   it("terminates with diagnostic details while redacting only secrets", async () => {
@@ -564,8 +566,21 @@ describe("ReplyStream", () => {
     expect(terminal?.header.template).toBe("red");
   });
 
+  it("replaces a running card with a non-actionable safety review title", async () => {
+    const transport = new FakeTransport();
+    const stream = new ReplyStream({ transport, sourceMessageId: "om-source" });
+    await stream.setStopTurnId("turn-review");
+    await stream.start();
+    await stream.terminate("failed", "审查说明：请在电脑端确认。", { title: "安全审查暂停" });
+    const cards = transport.requests.map(cardFromWrite).filter((card) => card !== null);
+    expect(cards.at(-1)?.header.title.content).toBe("安全审查暂停");
+    expect(cards.at(-1)?.config.streaming_mode).toBe(false);
+    expect(JSON.stringify(cards.at(-1))).not.toContain("停止任务");
+    expect(transport.requests.filter((request) => request.operation === "message.reply")).toHaveLength(1);
+  });
+
   it("allows exactly one terminal transition while start is pending", async () => {
-    // Break caught: concurrent finish/fail both pass the pre-await guard, overwrite state, and emit two settings updates.
+    // Break caught: concurrent finish/fail both pass the pre-await guard and overwrite the terminal state.
     const transport = new FakeTransport();
     const cardCreate = deferred<ReplyTransportResponse>();
     transport.onRequest = async (request) => {
@@ -581,8 +596,7 @@ describe("ReplyStream", () => {
     cardCreate.resolve({ cardId: "card-1" });
     await Promise.all([starting, finishing, failing]);
 
-    const settings = transport.requests.filter((request) => request.operation === "card.settings");
-    expect(settings).toHaveLength(1);
+    expect(transport.requests.filter((request) => request.operation === "card.settings")).toHaveLength(0);
     const terminalCards = transport.requests
       .filter((request) => request.operation === "card.update")
       .map((request) => JSON.parse(request.envelope.data.card.data) as Record<string, any>);
@@ -591,7 +605,7 @@ describe("ReplyStream", () => {
   });
 
   it("rate-limits append, status, and terminal CardKit mutations to two per second", async () => {
-    // Break caught: setStatus/finish bypass the append timer and burst replace/settings calls at one timestamp.
+    // Break caught: setStatus/finish bypass the append timer and burst card mutations at one timestamp.
     vi.useFakeTimers();
     vi.setSystemTime(0);
     const transport = new FakeTransport();
@@ -616,7 +630,7 @@ describe("ReplyStream", () => {
     expect(mutationTimes.slice(1).map((time, index) => time - mutationTimes[index]!)).toEqual(
       mutationTimes.slice(1).map(() => 500),
     );
-    expect(transport.requests.filter((request) => request.operation === "card.settings")).toHaveLength(1);
+    expect(transport.requests.filter((request) => request.operation === "card.settings")).toHaveLength(0);
   });
 
   it.each(["completed", "failed", "interrupted"] as const)(
@@ -636,7 +650,7 @@ describe("ReplyStream", () => {
       await vi.runAllTimersAsync();
 
       expect(transport.sequences()).toHaveLength(mutationsAtTerminal);
-      expect(transport.requests.filter((request) => request.operation === "card.settings")).toHaveLength(1);
+      expect(transport.requests.filter((request) => request.operation === "card.settings")).toHaveLength(0);
     },
   );
 });

@@ -233,17 +233,32 @@ describe("JsonRpcClient", () => {
     await expect(client.request("thread/read", {})).rejects.toBe(streamError);
   });
 
-  it("rejects pending work when a JSONL input line exceeds 8 MiB", async () => {
+  it("accepts valid App Server responses larger than the former 8 MiB limit", async () => {
+    // Break caught: a mapped task with a long history can produce a valid
+    // thread/read response above 8 MiB, and terminalizing the shared App
+    // Server connection disables both directions of synchronization.
     const fake = new FakeJsonlProcess();
     const client = new JsonRpcClient(fake);
-    const pending = client.request("thread/read", { threadId: "thr-1", includeTurns: false });
+    const pending = client.request<{ payload: string }>("thread/read", { threadId: "thr-large", includeTurns: true });
+    const payload = "x".repeat(9 * 1024 * 1024);
 
-    fake.emitRaw(Buffer.alloc(JSONL_MAX_LINE_BYTES + 1, 0x20));
+    fake.emitLine({ id: 1, result: { payload } });
 
-    const error = await pending.catch((cause: unknown) => cause);
-    expect(error).toBeInstanceOf(JsonRpcProtocolError);
-    expect(error).toMatchObject({ maxLineBytes: 8 * 1024 * 1024 });
-    await expect(client.request("thread/list", {})).rejects.toBe(error);
+    await expect(pending.then((result) => result.payload.length)).resolves.toBe(9 * 1024 * 1024);
+  });
+
+  it("isolates an oversized response without terminalizing the shared connection", async () => {
+    const fake = new FakeJsonlProcess();
+    const client = new JsonRpcClient(fake);
+    const oversized = client.request("thread/read", { threadId: "thr-large", includeTurns: true });
+    const next = client.request<{ ok: boolean }>("thread/list", {});
+    const payload = "x".repeat(JSONL_MAX_LINE_BYTES + 1);
+
+    fake.emitLine({ id: 1, result: { payload } });
+    fake.emitLine({ id: 2, result: { ok: true } });
+
+    await expect(oversized).rejects.toMatchObject({ maxLineBytes: JSONL_MAX_LINE_BYTES });
+    await expect(next).resolves.toEqual({ ok: true });
   });
 
   it("writes notifications and server-request responses as newline-delimited protocol messages", () => {

@@ -72,8 +72,11 @@ function createApi(): FeishuGroupApi & { sendMessage: ReturnType<typeof vi.fn> }
   return {
     createChat: vi.fn(async () => ({ chatId: "oc-created" })),
     searchBotChats: vi.fn(async () => []),
-    getChat: vi.fn(async () => ({ name: "harness | 修复蓝牙" })),
+    getChat: vi.fn(async () => ({ name: "修复蓝牙", description: "" })),
     updateChat: vi.fn(async () => undefined),
+    updateChatDescription: vi.fn(async () => undefined),
+    uploadChatAvatar: vi.fn(async () => ({ imageKey: "img-harness" })),
+    updateChatAvatar: vi.fn(async () => undefined),
     sendMessage: vi.fn(async () => undefined),
   };
 }
@@ -85,6 +88,161 @@ afterEach(() => {
 });
 
 describe("FeishuGroups", () => {
+  it("uses a deterministic project avatar while keeping the project out of the task chat name", async () => {
+    const store = openStore();
+    const api = createApi();
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", now: () => 10_000 });
+
+    await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-created" });
+
+    expect(api.createChat).toHaveBeenCalledWith(expect.objectContaining({
+      name: "修复蓝牙",
+      description: "项目：harness",
+    }));
+    expect(api.uploadChatAvatar).toHaveBeenCalledWith({ image: expect.any(Buffer) });
+    const image = vi.mocked(api.uploadChatAvatar).mock.calls[0]![0].image;
+    expect(image.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    expect(api.updateChatAvatar).toHaveBeenCalledWith({ chatId: "oc-created", imageKey: "img-harness" });
+    expect(store.findChatProjectAvatar("oc-created")).toEqual({
+      chatId: "oc-created",
+      projectKey: "project-name-v1:project:harness",
+      imageKey: "img-harness",
+    });
+  });
+
+  it("uses the neutral avatar for an unassociated task", async () => {
+    const store = openStore();
+    const api = createApi();
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+
+    await groups.ensureChatForFirstReply({ ...thread, project: null });
+
+    expect(api.uploadChatAvatar).toHaveBeenCalledOnce();
+    expect(store.findChatProjectAvatar("oc-created")?.projectKey).toBe("project-name-v1:unassociated");
+  });
+
+  it("reuses a locally known project avatar for another task in the same project", async () => {
+    const store = openStore();
+    store.setProjectGroupAvatar({ projectKey: "project-name-v1:project:harness", imageKey: "img-known" });
+    const api = createApi();
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+
+    await groups.ensureChatForFirstReply(thread);
+
+    expect(api.uploadChatAvatar).not.toHaveBeenCalled();
+    expect(api.updateChatAvatar).toHaveBeenCalledWith({ chatId: "oc-created", imageKey: "img-known" });
+    expect(store.findChatProjectAvatar("oc-created")).toEqual({
+      chatId: "oc-created",
+      projectKey: "project-name-v1:project:harness",
+      imageKey: "img-known",
+    });
+  });
+
+  it("uses the complete project name when identifying an avatar", async () => {
+    const store = openStore();
+    const api = createApi();
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+
+    await groups.ensureChatForFirstReply({ ...thread, project: "very-long-project-name-that-exceeds-feishu" });
+
+    expect(store.findChatProjectAvatar("oc-created")?.projectKey).toBe(
+      "project-name-v1:project:very-long-project-name-that-exceeds-feishu",
+    );
+  });
+
+  it("puts the full project name in the group description while preserving other text", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: thread.threadId, chatId: "oc-created", projectKey: thread.projectKey });
+    const api = createApi();
+    vi.mocked(api.getChat).mockResolvedValue({ name: "修复蓝牙", description: "已有说明\n项目：旧项目" });
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+
+    await groups.reconcileProjectAppearance({ ...thread, project: "very-long-project-name-that-exceeds-feishu" });
+
+    expect(api.updateChatDescription).toHaveBeenCalledWith({
+      chatId: "oc-created",
+      description: "项目：very-long-project-name-that-exceeds-feishu\n已有说明",
+    });
+
+    await groups.reconcileProjectAppearance({ ...thread, project: "very-long-project-name-that-exceeds-feishu" });
+    expect(api.getChat).toHaveBeenCalledOnce();
+    expect(api.updateChatDescription).toHaveBeenCalledOnce();
+  });
+
+  it("falls back to the authorized user when the app cannot update a group description", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: thread.threadId, chatId: "oc-created", projectKey: thread.projectKey });
+    const api = createApi();
+    vi.mocked(api.updateChatDescription).mockRejectedValue(new Error("app rejected"));
+    const updateChatDescriptionAsUser = vi.fn(async () => undefined);
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", updateChatDescriptionAsUser });
+
+    await groups.reconcileProjectAppearance(thread);
+
+    expect(updateChatDescriptionAsUser).toHaveBeenCalledWith("oc-created", "项目：harness");
+  });
+
+  it("backs off repeated rejected group description updates for the same project", async () => {
+    let now = 10_000;
+    const store = openStore();
+    store.bindThreadChat({ threadId: thread.threadId, chatId: "oc-created", projectKey: thread.projectKey });
+    const api = createApi();
+    vi.mocked(api.updateChatDescription).mockRejectedValue(new Error("app rejected"));
+    const updateChatDescriptionAsUser = vi.fn(async () => { throw new Error("user rejected"); });
+    const groups = new FeishuGroups({
+      store,
+      api,
+      ownerOpenId: "ou-owner",
+      updateChatDescriptionAsUser,
+      now: () => now,
+      warn: vi.fn(),
+    });
+
+    await groups.reconcileProjectAppearance(thread);
+    now += 60_000;
+    await groups.reconcileProjectAppearance(thread);
+
+    expect(api.updateChatDescription).toHaveBeenCalledOnce();
+    expect(updateChatDescriptionAsUser).toHaveBeenCalledOnce();
+    expect(api.getChat).toHaveBeenCalledOnce();
+  });
+
+  it("replaces the group avatar when a task moves to another project", async () => {
+    const store = openStore();
+    const api = createApi();
+    vi.mocked(api.uploadChatAvatar)
+      .mockResolvedValueOnce({ imageKey: "img-harness" })
+      .mockResolvedValueOnce({ imageKey: "img-voiceapp" });
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
+
+    await groups.ensureChatForFirstReply(thread);
+    await groups.ensureChatForFirstReply({ ...thread, project: "VoiceApp" });
+
+    expect(api.updateChatAvatar).toHaveBeenLastCalledWith({ chatId: "oc-created", imageKey: "img-voiceapp" });
+    expect(store.findChatProjectAvatar("oc-created")).toEqual({
+      chatId: "oc-created",
+      projectKey: "project-name-v1:project:VoiceApp",
+      imageKey: "img-voiceapp",
+    });
+  });
+
+  it("does not block message delivery when updating the project avatar fails", async () => {
+    const store = openStore();
+    const api = createApi();
+    const warn = vi.fn();
+    vi.mocked(api.updateChatAvatar).mockRejectedValue(new Error("permission denied"));
+    const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", warn });
+
+    await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-created" });
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("permission denied"));
+    expect(store.findChatProjectAvatar("oc-created")).toBeNull();
+    expect(store.findProjectGroupAvatar("project-name-v1:project:harness")).toEqual({
+      projectKey: "project-name-v1:project:harness",
+      imageKey: "img-harness",
+    });
+  });
+
   it("mutes a newly created task chat before returning it", async () => {
     const store = openStore();
     const api = createApi();
@@ -134,7 +292,7 @@ describe("FeishuGroups", () => {
       chatId: "oc-existing",
       projectKey: thread.projectKey,
       cwd: thread.projectKey,
-      expectedName: "harness | 修复蓝牙",
+      expectedName: "修复蓝牙",
     });
     const muteChat = vi.fn(async () => undefined);
     const groups = new FeishuGroups({ store, api: createApi(), ownerOpenId: "ou-owner", muteChat });
@@ -157,7 +315,8 @@ describe("FeishuGroups", () => {
     expect(retry).toEqual(first);
     expect(api.createChat).toHaveBeenCalledOnce();
     expect(api.createChat).toHaveBeenCalledWith({
-      name: "harness | 修复蓝牙",
+      name: "修复蓝牙",
+      description: "项目：harness",
       memberOpenIds: ["ou-owner"],
       uuid: "021117f7430eaec889bd53cde8408211e6ce3df2e06a4c3b45",
     });
@@ -166,7 +325,7 @@ describe("FeishuGroups", () => {
       chatId: "oc-created",
       projectKey: "project-1",
       cwd: "project-1",
-      expectedName: "harness | 修复蓝牙",
+      expectedName: "修复蓝牙",
       state: "active",
     });
   });
@@ -177,8 +336,8 @@ describe("FeishuGroups", () => {
     const api = createApi();
     vi.mocked(api.createChat).mockRejectedValueOnce(Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }));
     vi.mocked(api.searchBotChats).mockResolvedValueOnce([
-      { chatId: "oc-wrong", name: "harness | 修复蓝牙 2" },
-      { chatId: "oc-reconciled", name: "harness | 修复蓝牙" },
+      { chatId: "oc-wrong", name: "修复蓝牙 2" },
+      { chatId: "oc-reconciled", name: "修复蓝牙" },
     ]);
     const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", now: () => 20_000 });
 
@@ -186,7 +345,7 @@ describe("FeishuGroups", () => {
     await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-reconciled" });
 
     expect(api.createChat).toHaveBeenCalledOnce();
-    expect(api.searchBotChats).toHaveBeenCalledWith({ exactName: "harness | 修复蓝牙" });
+    expect(api.searchBotChats).toHaveBeenCalledWith({ exactName: "修复蓝牙" });
   });
 
   it("keeps ambiguous create recovery pollable until the visibility window expires", async () => {
@@ -195,8 +354,8 @@ describe("FeishuGroups", () => {
     const api = createApi();
     vi.mocked(api.createChat).mockRejectedValueOnce(Object.assign(new Error("socket reset"), { code: "ECONNRESET" }));
     vi.mocked(api.searchBotChats).mockResolvedValueOnce([
-      { chatId: "oc-one", name: "harness | 修复蓝牙" },
-      { chatId: "oc-two", name: "harness | 修复蓝牙" },
+      { chatId: "oc-one", name: "修复蓝牙" },
+      { chatId: "oc-two", name: "修复蓝牙" },
     ]);
     let now = 30_000;
     const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", now: () => now });
@@ -219,7 +378,7 @@ describe("FeishuGroups", () => {
       const store = openStore();
       const api = createApi();
       vi.mocked(api.createChat).mockRejectedValueOnce(ambiguous);
-      vi.mocked(api.searchBotChats).mockResolvedValueOnce([{ chatId: "oc-recovered", name: "harness | 修复蓝牙" }]);
+      vi.mocked(api.searchBotChats).mockResolvedValueOnce([{ chatId: "oc-recovered", name: "修复蓝牙" }]);
       const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", now: () => 10_000 });
 
       await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-recovered" });
@@ -240,7 +399,7 @@ describe("FeishuGroups", () => {
     await expect(groups.ensureChatForFirstReply(thread)).rejects.toThrow("sqlite unavailable");
     expect(store.findOutboundIntent("create-chat:thr-1:initial")?.state).toBe("pending");
     finalize.mockRestore();
-    vi.mocked(api.searchBotChats).mockResolvedValueOnce([{ chatId: "oc-created", name: "harness | 修复蓝牙" }]);
+    vi.mocked(api.searchBotChats).mockResolvedValueOnce([{ chatId: "oc-created", name: "修复蓝牙" }]);
     await expect(groups.ensureChatForFirstReply(thread)).resolves.toEqual({ chatId: "oc-created" });
     expect(api.createChat).toHaveBeenCalledOnce();
   });
@@ -253,7 +412,7 @@ describe("FeishuGroups", () => {
       kind: "create-chat",
       payload: {
         threadId: "thr-1",
-        expectedName: "harness | 修复蓝牙",
+        expectedName: "修复蓝牙",
         uuid: "021117f7430eaec889bd53cde8408211e6ce3df2e06a4c3b45",
       },
       createdAt: 1_000,
@@ -276,14 +435,14 @@ describe("FeishuGroups", () => {
       kind: "create-chat",
       payload: {
         threadId: "thr-1",
-        expectedName: "harness | 修复蓝牙",
+        expectedName: "修复蓝牙",
         uuid: "021117f7430eaec889bd53cde8408211e6ce3df2e06a4c3b45",
       },
       createdAt: 10_000,
     });
     const api = createApi();
     vi.mocked(api.searchBotChats).mockResolvedValueOnce([
-      { chatId: "oc-original-name", name: "harness | 修复蓝牙" },
+      { chatId: "oc-original-name", name: "修复蓝牙" },
     ]);
     const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner", now: () => 20_000 });
 
@@ -291,8 +450,8 @@ describe("FeishuGroups", () => {
       chatId: "oc-original-name",
     });
 
-    expect(api.searchBotChats).toHaveBeenCalledWith({ exactName: "harness | 修复蓝牙" });
-    expect(store.findThreadChatMapping("thr-1")?.expectedName).toBe("harness | 修复蓝牙");
+    expect(api.searchBotChats).toHaveBeenCalledWith({ exactName: "修复蓝牙" });
+    expect(store.findThreadChatMapping("thr-1")?.expectedName).toBe("修复蓝牙");
   });
 
   it("binds a completed recovered create with its persisted name", async () => {
@@ -303,7 +462,7 @@ describe("FeishuGroups", () => {
       kind: "create-chat",
       payload: {
         threadId: "thr-1",
-        expectedName: "harness | 修复蓝牙",
+        expectedName: "修复蓝牙",
         uuid: "021117f7430eaec889bd53cde8408211e6ce3df2e06a4c3b45",
       },
       createdAt: 10_000,
@@ -315,7 +474,7 @@ describe("FeishuGroups", () => {
     await expect(groups.ensureChatForFirstReply({ ...thread, thread: "新的标题" })).resolves.toEqual({
       chatId: "oc-completed",
     });
-    expect(store.findThreadChatMapping("thr-1")?.expectedName).toBe("harness | 修复蓝牙");
+    expect(store.findThreadChatMapping("thr-1")?.expectedName).toBe("修复蓝牙");
   });
 
   it("refuses to guess when a recovered create intent payload is malformed", async () => {
@@ -475,7 +634,7 @@ describe("FeishuGroups", () => {
 
     await expect(staleAttempt).resolves.toEqual({ chatId: "oc-late" });
     expect(firstStore.findThreadChatMapping("thr-1")?.chatId).toBe("oc-late");
-    search.resolve([{ chatId: "oc-late", name: "harness | 修复蓝牙" }]);
+    search.resolve([{ chatId: "oc-late", name: "修复蓝牙" }]);
     await expect(reconciliation).resolves.toEqual({ chatId: "oc-late" });
   });
 
@@ -499,9 +658,9 @@ describe("FeishuGroups", () => {
     expect(api.updateChat).toHaveBeenCalledOnce();
     expect(api.updateChat).toHaveBeenCalledWith({
       chatId: "oc-created",
-      name: "[已归档] harness | 修复蓝牙",
+      name: "[已归档] 修复蓝牙",
     });
-    expect(store.findThreadChatMapping("thr-1")?.expectedName).toBe("[已归档] harness | 修复蓝牙");
+    expect(store.findThreadChatMapping("thr-1")?.expectedName).toBe("[已归档] 修复蓝牙");
     expect(api.sendMessage).not.toHaveBeenCalled();
   });
 
@@ -515,8 +674,8 @@ describe("FeishuGroups", () => {
       thread: "给VoiceApp/tool/debug_run运行脚本添加自动初始化audio_component的逻辑，如果能够正常工作就继续完成后续任务",
       archived: true,
     };
-    const canonicalName = "[已归档] harness | 给VoiceApp/tool/debug_run运行脚本添加自动初始化audio_comp...";
-    vi.mocked(api.getChat).mockResolvedValue({ name: canonicalName });
+    const canonicalName = "[已归档] 给VoiceApp/tool/debug_run运行脚本添加自动初始化audio_component的逻辑，如...";
+    vi.mocked(api.getChat).mockResolvedValue({ name: canonicalName, description: "项目：harness" });
     await groups.ensureChatForFirstReply(longThread);
 
     const reconcile = groups.reconcileChatName(longThread);
@@ -569,7 +728,7 @@ describe("FeishuGroups", () => {
     const nextRename = first.reconcileChatName({ ...thread, thread: "fresh job" });
     await vi.advanceTimersByTimeAsync(5_000);
     await expect(nextRename).resolves.toBe("updated");
-    expect(firstApi.updateChat).toHaveBeenCalledWith({ chatId: "oc-created", name: "harness | fresh job" });
+    expect(firstApi.updateChat).toHaveBeenCalledWith({ chatId: "oc-created", name: "fresh job" });
     expect(firstApi.sendMessage).not.toHaveBeenCalled();
   });
 
@@ -635,7 +794,7 @@ describe("FeishuGroups", () => {
     vi.useFakeTimers();
     const store = openStore();
     const api = createApi();
-    const read = deferred<{ name: string }>();
+    const read = deferred<{ name: string; description: string }>();
     vi.mocked(api.getChat).mockReturnValueOnce(read.promise);
     const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
     await groups.ensureChatForFirstReply(thread);
@@ -644,7 +803,7 @@ describe("FeishuGroups", () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(api.getChat).toHaveBeenCalledOnce();
     const freezing = groups.freezeChatMapping("oc-created");
-    read.resolve({ name: "harness | 修复蓝牙" });
+    read.resolve({ name: "修复蓝牙", description: "项目：harness" });
 
     await expect(freezing).resolves.toBe(true);
     await expect(rename).resolves.toBe("frozen");
@@ -657,7 +816,7 @@ describe("FeishuGroups", () => {
     vi.useFakeTimers();
     const store = openStore();
     const api = createApi();
-    vi.mocked(api.getChat).mockResolvedValue({ name: "remote-old" });
+    vi.mocked(api.getChat).mockResolvedValue({ name: "remote-old", description: "项目：harness" });
     const firstUpdate = deferred<void>();
     const applied: string[] = [];
     vi.mocked(api.updateChat)
@@ -682,8 +841,8 @@ describe("FeishuGroups", () => {
 
     await expect(stale).resolves.toBe("updated");
     await expect(newest).resolves.toBe("updated");
-    expect(applied).toEqual(["harness | 旧目标", "harness | 最终目标"]);
-    expect(store.findThreadChatMapping("thr-1")?.expectedName).toBe("harness | 最终目标");
+    expect(applied).toEqual(["旧目标", "最终目标"]);
+    expect(store.findThreadChatMapping("thr-1")?.expectedName).toBe("最终目标");
   });
 
   it("settles old rename waiters and freeze barriers when a replacement job supersedes them", async () => {
@@ -691,8 +850,8 @@ describe("FeishuGroups", () => {
     vi.useFakeTimers();
     const store = openStore();
     const api = createApi();
-    const oldRead = deferred<{ name: string }>();
-    vi.mocked(api.getChat).mockReturnValueOnce(oldRead.promise).mockResolvedValueOnce({ name: "remote-old" });
+    const oldRead = deferred<{ name: string; description: string }>();
+    vi.mocked(api.getChat).mockReturnValueOnce(oldRead.promise).mockResolvedValueOnce({ name: "remote-old", description: "项目：harness" });
     const groups = new FeishuGroups({ store, api, ownerOpenId: "ou-owner" });
     await groups.ensureChatForFirstReply(thread);
     const oldRename = groups.reconcileChatName({ ...thread, thread: "old" });
@@ -701,7 +860,7 @@ describe("FeishuGroups", () => {
     store.markChatMappingState("oc-created", "inactive");
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-new", projectKey: "project-1" });
     const newRename = groups.reconcileChatName({ ...thread, thread: "new" });
-    oldRead.resolve({ name: "remote-old" });
+    oldRead.resolve({ name: "remote-old", description: "项目：harness" });
     await vi.advanceTimersByTimeAsync(5_000);
 
     await expect(oldRename).resolves.toBe("inactive");
@@ -834,7 +993,7 @@ describe("FeishuGroups", () => {
     await expect(rename).resolves.toBe("updated");
     await expect(freezing).resolves.toBe(true);
     expect(secondStore.findChatMappingByChatId("oc-created")?.state).toBe("frozen");
-    expect(remoteName).toBe("harness | expired but running");
+    expect(remoteName).toBe("expired but running");
     expect(firstApi.updateChat).toHaveBeenCalledOnce();
     expect(secondApi.sendMessage).not.toHaveBeenCalled();
   });
@@ -847,7 +1006,7 @@ describe("FeishuGroups", () => {
     const operation = store.claimChatRenameOperation({
       chatId: "oc-created",
       ownerToken: "crashed-owner",
-      expectedName: "harness | crashed target",
+      expectedName: "crashed target",
       now: 10_000,
       leaseExpiresAt: 25_000,
     });
@@ -890,7 +1049,7 @@ describe("FeishuGroups", () => {
         const operation = store.claimChatRenameOperation({
           chatId: "oc-created",
           ownerToken: "racing-owner",
-          expectedName: "harness | racing target",
+          expectedName: "racing target",
           now: 10_000,
           leaseExpiresAt: 25_000,
         });
@@ -929,7 +1088,7 @@ describe("FeishuGroups", () => {
     store.claimChatRenameOperation({
       chatId: "oc-created",
       ownerToken: "crashed-owner",
-      expectedName: "harness | stale prepared",
+      expectedName: "stale prepared",
       now: 10_000,
       leaseExpiresAt: 25_000,
     });
@@ -949,7 +1108,7 @@ describe("FeishuGroups", () => {
     await expect(rename).resolves.toBe("updated");
     expect(api.updateChat).toHaveBeenCalledWith({
       chatId: "oc-created",
-      name: "harness | fresh after prepared crash",
+      name: "fresh after prepared crash",
     });
     expect(store.findChatRenameOperation("oc-created")).toMatchObject({
       generation: 2,
@@ -966,16 +1125,16 @@ describe("FeishuGroups", () => {
     store.claimChatRenameOperation({
       chatId: "oc-created",
       ownerToken: "crashed-owner",
-      expectedName: "harness | stale issued",
+      expectedName: "stale issued",
       now: 10_000,
       leaseExpiresAt: 25_000,
     });
     store.markChatRenameOperationIssued("oc-created", 1, "crashed-owner");
     const api = createApi();
     vi.mocked(api.getChat)
-      .mockResolvedValueOnce({ name: "harness | stale issued" })
-      .mockResolvedValueOnce({ name: "harness | stale issued" })
-      .mockResolvedValueOnce({ name: "harness | stale issued" });
+      .mockResolvedValueOnce({ name: "stale issued" })
+      .mockResolvedValueOnce({ name: "stale issued" })
+      .mockResolvedValueOnce({ name: "stale issued" });
     const groups = new FeishuGroups({
       store,
       api,
@@ -990,7 +1149,7 @@ describe("FeishuGroups", () => {
     await expect(rename).resolves.toBe("updated");
     expect(api.updateChat).toHaveBeenCalledWith({
       chatId: "oc-created",
-      name: "harness | fresh after issued crash",
+      name: "fresh after issued crash",
     });
     expect(store.findChatRenameOperation("oc-created")).toMatchObject({
       generation: 2,
@@ -1071,7 +1230,7 @@ describe("FeishuGroups", () => {
       kind: "create-chat",
       payload: {
         threadId: "thr-1",
-        expectedName: "harness | 修复蓝牙",
+        expectedName: "修复蓝牙",
         uuid: "021117f7430eaec889bd53cde8408211e6ce3df2e06a4c3b45",
       },
       createdAt: 10_000,
@@ -1253,33 +1412,52 @@ describe("FeishuGroups", () => {
     await vi.advanceTimersByTimeAsync(5_000);
 
     await expect(rename).resolves.toBe("updated");
-    expect(api.updateChat).toHaveBeenCalledWith({ chatId: "oc-replacement", name: "harness | replacement title" });
+    expect(api.updateChat).toHaveBeenCalledWith({ chatId: "oc-replacement", name: "replacement title" });
     expect(store.findChatMappingByChatId("oc-created")?.state).toBe("frozen");
     expect(store.findChatMappingByChatId("oc-replacement")?.state).toBe("active");
   });
 });
 
 describe("official Feishu group API", () => {
+  it("uploads an avatar image and applies it to a task chat", async () => {
+    const upload = vi.fn(async () => ({ image_key: "img-project" }));
+    const update = vi.fn(async () => ({ data: {} }));
+    const api = createOfficialFeishuGroupApi({
+      im: {
+        chat: { create: vi.fn(), search: vi.fn(), get: vi.fn(), update },
+        image: { create: upload },
+      },
+    } as never);
+
+    const image = Buffer.from("png");
+    await expect(api.uploadChatAvatar({ image })).resolves.toEqual({ imageKey: "img-project" });
+    await expect(api.updateChatAvatar({ chatId: "oc-task", imageKey: "img-project" })).resolves.toBeUndefined();
+    expect(upload).toHaveBeenCalledWith({ data: { image_type: "avatar", image } });
+    expect(update).toHaveBeenCalledWith({ path: { chat_id: "oc-task" }, data: { avatar: "img-project" } });
+  });
+
   it("maps the narrow lifecycle API to the node SDK chat payloads", async () => {
     // Break caught: putting UUID in the body, inviting the calling bot, or using a non-private/non-chat group mode.
     const create = vi.fn(async () => ({ data: { chat_id: "oc-sdk" } }));
     const search = vi.fn(async () => ({
-      data: { items: [{ chat_id: "oc-sdk", name: "harness | 修复蓝牙" }], has_more: false },
+      data: { items: [{ chat_id: "oc-sdk", name: "修复蓝牙" }], has_more: false },
     }));
     const get = vi.fn(async () => ({ data: { name: "old" } }));
     const update = vi.fn(async () => ({ data: {} }));
     const api = createOfficialFeishuGroupApi({ im: { chat: { create, search, get, update } } } as never);
 
     await expect(
-      api.createChat({ name: "harness | 修复蓝牙", memberOpenIds: ["ou-owner"], uuid: "uuid-1" }),
+      api.createChat({ name: "修复蓝牙", description: "项目：harness", memberOpenIds: ["ou-owner"], uuid: "uuid-1" }),
     ).resolves.toEqual({ chatId: "oc-sdk" });
-    await api.searchBotChats({ exactName: "harness | 修复蓝牙" });
+    await api.searchBotChats({ exactName: "修复蓝牙" });
     await api.getChat({ chatId: "oc-sdk" });
     await api.updateChat({ chatId: "oc-sdk", name: "new" });
+    await api.updateChatDescription({ chatId: "oc-sdk", description: "项目：harness" });
 
     expect(create).toHaveBeenCalledWith({
       data: {
-        name: "harness | 修复蓝牙",
+        name: "修复蓝牙",
+        description: "项目：harness",
         user_id_list: ["ou-owner"],
         chat_mode: "group",
         chat_type: "private",
@@ -1288,9 +1466,13 @@ describe("official Feishu group API", () => {
       params: { user_id_type: "open_id", uuid: "uuid-1" },
     });
     expect(search).toHaveBeenCalledWith({
-      params: { query: "harness | 修复蓝牙", page_size: 100, user_id_type: "open_id" },
+      params: { query: "修复蓝牙", page_size: 100, user_id_type: "open_id" },
     });
     expect(update).toHaveBeenCalledWith({ path: { chat_id: "oc-sdk" }, data: { name: "new" } });
+    expect(update).toHaveBeenCalledWith({
+      path: { chat_id: "oc-sdk" },
+      data: { description: "项目：harness" },
+    });
   });
 
   it("follows every search page before returning candidates", async () => {
@@ -1356,12 +1538,12 @@ describe("official Feishu group API", () => {
       },
     } as never);
 
-    await expect(api.createChat({ name: "x", memberOpenIds: ["ou-owner"], uuid: "u" })).rejects.toMatchObject({
+    await expect(api.createChat({ name: "x", description: "", memberOpenIds: ["ou-owner"], uuid: "u" })).rejects.toMatchObject({
       name: "FeishuApiError",
       code: 99991400,
       operation: "im.chat.create",
     });
-    await expect(api.createChat({ name: "x", memberOpenIds: ["ou-owner"], uuid: "u" })).rejects.toBeInstanceOf(
+    await expect(api.createChat({ name: "x", description: "", memberOpenIds: ["ou-owner"], uuid: "u" })).rejects.toBeInstanceOf(
       FeishuApiError,
     );
   });
@@ -1390,7 +1572,7 @@ describe("official Feishu group API", () => {
     } as never);
 
     await expect(
-      createApiWrapper.createChat({ name: "x", memberOpenIds: ["ou-owner"], uuid: "u" }),
+      createApiWrapper.createChat({ name: "x", description: "", memberOpenIds: ["ou-owner"], uuid: "u" }),
     ).rejects.toBeInstanceOf(FeishuApiResponseError);
     await expect(searchApiWrapper.searchBotChats({ exactName: "x" })).rejects.toBeInstanceOf(
       FeishuApiResponseError,
@@ -1410,8 +1592,9 @@ describe("official Feishu group API", () => {
       },
     } as never);
 
-    await expect(api.getChat({ chatId: "oc" })).resolves.toEqual({ name: "x" });
+    await expect(api.getChat({ chatId: "oc" })).resolves.toEqual({ name: "x", description: "" });
     await expect(api.updateChat({ chatId: "oc", name: "x" })).resolves.toBeUndefined();
+    await expect(api.updateChatDescription({ chatId: "oc", description: "项目：x" })).resolves.toBeUndefined();
   });
 
   it("maps a Feishu chat-not-found business code to an inactive mapping", async () => {

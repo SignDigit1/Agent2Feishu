@@ -38,23 +38,37 @@ async function harness() {
     };
   });
   const onMessage = vi.fn(async () => ({ accepted: true as const, state: "started" as const, threadId: "thr-new", turnId: "turn-new" }));
-  const bootstrap = new ManualGroupBootstrap({ store, codex: { startThread, listThreads }, inbound: { onMessage }, sendCard, now: () => 10_000 });
+  const refreshProjectNames = vi.fn(async () => false);
+  const nameForThread = vi.fn((threadId: string) => threadId === "thr-platform" ? "管理平台" : null);
+  const listProjects = vi.fn(() => [
+    { id: "project-voice", name: "VoiceApp", rootPaths: ["/workspace/VoiceApp"] },
+    { id: "project-platform", name: "管理平台", rootPaths: ["/workspace/IflvizManagementPlatformWeb"] },
+  ]);
+  const bootstrap = new ManualGroupBootstrap({
+    store,
+    codex: { startThread, listThreads },
+    inbound: { onMessage },
+    sendCard,
+    projectNames: { refresh: refreshProjectNames, nameForThread, listProjects },
+    now: () => 10_000,
+  });
   const message = { eventId: "evt-first", messageId: "om-first", chatId: "oc-manual", senderOpenId: "ou-owner", text: "实现登录页", mentionedBot: false, createdAt: 9_000, attachments: [] };
-  return { store, sendCard, startThread, listThreads, onMessage, bootstrap, message };
+  return { store, sendCard, startThread, listThreads, onMessage, refreshProjectNames, listProjects, bootstrap, message };
 }
 
 describe("ManualGroupBootstrap", () => {
-  it("offers every unique Codex task cwd and binds the existing group to one new Codex task", async () => {
-    const { store, sendCard, startThread, listThreads, onMessage, bootstrap, message } = await harness();
+  it("offers configured Codex projects instead of historical task directories", async () => {
+    const { store, sendCard, startThread, listThreads, onMessage, refreshProjectNames, bootstrap, message } = await harness();
     await bootstrap.onMessage(message);
     expect(sendCard).toHaveBeenCalledOnce();
     const sent = sendCard.mock.calls[0]?.[0];
     const actions = sent?.card.body.elements.flatMap((element) => element.tag === "button" && Array.isArray(element.behaviors) ? element.behaviors as Array<{ value: { requestRef: string; projectRef: string } }> : []);
-    expect(JSON.stringify(sent?.card)).toContain("JZApp_WEB");
-    expect(JSON.stringify(sent?.card)).toContain("IflvizManagementPlatformWeb");
+    expect(JSON.stringify(sent?.card)).not.toContain("JZApp_WEB");
+    expect(JSON.stringify(sent?.card)).not.toContain("harness");
+    expect(JSON.stringify(sent?.card)).toContain("管理平台");
     expect(JSON.stringify(sent?.card).match(/VoiceApp/g)).toHaveLength(1);
-    expect(listThreads).toHaveBeenCalledWith(expect.objectContaining({ archived: false, cursor: null, sourceKinds: ["vscode"], useStateDbOnly: true }));
-    expect(listThreads).toHaveBeenCalledWith(expect.objectContaining({ archived: true, cursor: null, sourceKinds: ["vscode"], useStateDbOnly: true }));
+    expect(listThreads).not.toHaveBeenCalled();
+    expect(refreshProjectNames).toHaveBeenCalledOnce();
     const projectAction = actions?.find((action) => action.value.projectRef !== "recent" && JSON.stringify(sent?.card).includes("VoiceApp"))?.value;
     expect(projectAction).toBeDefined();
 
@@ -62,9 +76,32 @@ describe("ManualGroupBootstrap", () => {
 
     expect(startThread).toHaveBeenCalledWith({ cwd: "/workspace/VoiceApp", approvalPolicy: "on-request", sandbox: "workspace-write", threadSource: "vscode" });
     expect(store.findActiveThreadByChatId(message.chatId)).toEqual({ threadId: "thr-new", chatId: message.chatId, projectKey: "voice", cwd: "/workspace/VoiceApp" });
-    expect(onMessage).toHaveBeenCalledWith(message);
+    expect(onMessage).toHaveBeenCalledWith(message, { freshThreadId: "thr-new" });
     await bootstrap.onCardAction({ chatId: message.chatId, requestRef: projectAction!.requestRef, projectRef: projectAction!.projectRef });
     expect(startThread).toHaveBeenCalledTimes(1);
+    store.close();
+  });
+
+  it("keeps the project picker retryable when macOS denies project access", async () => {
+    const { store, sendCard, startThread, bootstrap, message } = await harness();
+    startThread.mockRejectedValueOnce(new Error("failed to load configuration: Operation not permitted (os error 1)"));
+    await bootstrap.onMessage(message);
+    const picker = sendCard.mock.calls[0]?.[0];
+    const action = picker?.card.body.elements
+      .flatMap((element) => element.tag === "button" && Array.isArray(element.behaviors) ? element.behaviors as Array<{ value: { requestRef: string; projectRef: string } }> : [])
+      .find((candidate) => candidate.value.projectRef !== "recent")?.value;
+
+    await bootstrap.onCardAction({ chatId: message.chatId, requestRef: action!.requestRef, projectRef: action!.projectRef });
+
+    expect(store.findOutboundIntent(action!.requestRef)).toMatchObject({
+      state: "pending",
+      payload: expect.objectContaining({ phase: "selecting" }),
+    });
+    expect(JSON.stringify(sendCard.mock.calls[1]?.[0].card)).toContain("无法创建 Codex 任务");
+
+    await bootstrap.onCardAction({ chatId: message.chatId, requestRef: action!.requestRef, projectRef: action!.projectRef });
+    expect(startThread).toHaveBeenCalledTimes(2);
+    expect(store.findActiveThreadByChatId(message.chatId)).toMatchObject({ threadId: "thr-new" });
     store.close();
   });
 

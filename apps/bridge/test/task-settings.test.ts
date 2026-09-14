@@ -100,8 +100,8 @@ describe("TaskSettingsManager", () => {
     expect(updateCard).toHaveBeenCalledWith(expect.objectContaining({ messageId: "om-settings" }));
     expect(JSON.stringify(updateCard.mock.calls[0]?.[0].card)).toContain("模型** · Fast");
 
-    await manager.save({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast", effort: "high", serviceTier: "fast" });
-    expect(store.findThreadModelPreference("thr-1")).toMatchObject({ model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast" });
+    await manager.save({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast", effort: "high", serviceTier: "fast", processDisplayMode: "detailed" });
+    expect(store.findThreadModelPreference("thr-1")).toMatchObject({ model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", processDisplayMode: "detailed" });
     expect(JSON.stringify(updateCard.mock.calls[1]?.[0].card)).toContain("设置已保存");
     store.close();
   });
@@ -114,7 +114,7 @@ describe("TaskSettingsManager", () => {
       serviceTiers: [{ id: "priority", name: "Priority", description: "更快返回" }], defaultServiceTier: null,
     }], nextCursor: null });
 
-    await state.manager.save({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast", effort: "high", serviceTier: "__standard__" });
+    await state.manager.save({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast", effort: "high", serviceTier: "__standard__", processDisplayMode: "compact" });
 
     expect(state.store.findThreadModelPreference("thr-1")).toMatchObject({ serviceTier: null });
     state.store.close();

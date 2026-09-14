@@ -320,9 +320,9 @@ async function install(plan: InstallPlan, context: InstallContext): Promise<void
     run("launchctl", ["bootout", `gui/${context.uid}/${BRIDGE_LABEL}`], context.workspaceRoot),
     run("launchctl", ["bootout", `gui/${context.uid}/${MENU_LABEL}`], context.workspaceRoot),
   ]);
-  await run("launchctl", ["bootstrap", `gui/${context.uid}`, plan.bridgePlistPath], context.workspaceRoot);
+  await runWithRetry("launchctl", ["bootstrap", `gui/${context.uid}`, plan.bridgePlistPath], context.workspaceRoot);
   await run("launchctl", ["kickstart", "-k", `gui/${context.uid}/${BRIDGE_LABEL}`], context.workspaceRoot);
-  await run("launchctl", ["bootstrap", `gui/${context.uid}`, plan.menuPlistPath], context.workspaceRoot);
+  await runWithRetry("launchctl", ["bootstrap", `gui/${context.uid}`, plan.menuPlistPath], context.workspaceRoot);
   await run("launchctl", ["kickstart", "-k", `gui/${context.uid}/${MENU_LABEL}`], context.workspaceRoot);
 }
 
@@ -409,6 +409,20 @@ function run(executable: string, arguments_: string[], cwd: string): Promise<voi
     child.once("error", reject);
     child.once("close", (code) => code === 0 ? resolve() : reject(new Error(`${path.basename(executable)} failed (${code ?? "signal"})`)));
   });
+}
+
+async function runWithRetry(executable: string, arguments_: string[], cwd: string, attempts = 5): Promise<void> {
+  let failure: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      await runCapture(executable, arguments_, cwd);
+      return;
+    } catch (error) {
+      failure = error;
+      if (attempt < attempts) await new Promise<void>((resolve) => setTimeout(resolve, attempt * 500));
+    }
+  }
+  throw failure;
 }
 
 function runCapture(executable: string, arguments_: string[], cwd: string): Promise<string> {

@@ -3,9 +3,10 @@ import { basename, normalize } from "node:path";
 
 import type { InboundFeishuMessage } from "@codex-feishu/core/contracts";
 import type { OutboundIntent, SyncStore } from "@codex-feishu/core/store";
-import { renderNewTaskProjectCard, type ApprovalCard } from "@codex-feishu/feishu/cards/approval-card";
+import { renderNewTaskProjectCard, renderNewTaskProjectErrorCard, type ApprovalCard } from "@codex-feishu/feishu/cards/approval-card";
 
 import type { InboundRunner } from "./inbound-runner.js";
+import type { ProjectNameResolver } from "./codex-project-names.js";
 
 type BootstrapStore = Pick<
   SyncStore,
@@ -17,6 +18,7 @@ type BootstrapStore = Pick<
   | "listActiveThreadChatMappings"
   | "markOutboundIntentAttemptNeedsConfirmation"
   | "recordOutboundIntent"
+  | "releaseOutboundIntentAttempt"
   | "saveProjectPolicy"
   | "updatePendingOutboundIntentAttemptPayload"
 >;
@@ -59,11 +61,12 @@ export interface ManualGroupBootstrapOptions {
   codex: BootstrapCodex;
   inbound: Pick<InboundRunner, "onMessage">;
   sendCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<void>;
+  projectNames?: Pick<ProjectNameResolver, "refresh" | "nameForThread" | "listProjects">;
   now?(): number;
 }
 
 function requestRef(chatId: string): string {
-  return `manual-group:v2:${createHash("sha256").update(`manual-group:v2:${chatId}`).digest("hex")}`;
+  return `manual-group:v3:${createHash("sha256").update(`manual-group:v3:${chatId}`).digest("hex")}`;
 }
 
 function projectRef(projectKey: string, cwd: string): string {
@@ -88,6 +91,7 @@ export class ManualGroupBootstrap {
   readonly #codex: BootstrapCodex;
   readonly #inbound: Pick<InboundRunner, "onMessage">;
   readonly #sendCard: ManualGroupBootstrapOptions["sendCard"];
+  readonly #projectNames: ManualGroupBootstrapOptions["projectNames"];
   readonly #now: () => number;
   readonly #ownerToken = randomUUID();
 
@@ -96,6 +100,7 @@ export class ManualGroupBootstrap {
     this.#codex = options.codex;
     this.#inbound = options.inbound;
     this.#sendCard = options.sendCard;
+    this.#projectNames = options.projectNames;
     this.#now = options.now ?? Date.now;
   }
 
@@ -148,6 +153,7 @@ export class ManualGroupBootstrap {
     }
     const issued: BootstrapPayload = { ...payload, phase: "issued", selectedProjectRef: input.projectRef };
     if (!this.#store.updatePendingOutboundIntentAttemptPayload(input.requestRef, this.#ownerToken, issued)) return;
+    let threadId: string;
     try {
       const started = await this.#codex.startThread({
         ...(project === null ? {} : { cwd: project.cwd }),
@@ -155,7 +161,7 @@ export class ManualGroupBootstrap {
         sandbox: "workspace-write",
         threadSource: "vscode",
       });
-      const threadId = started.thread.id;
+      threadId = started.thread.id;
       const cwd = project?.cwd ?? started.thread.cwd ?? started.cwd;
       if (typeof threadId !== "string" || threadId.length === 0 || typeof cwd !== "string" || cwd.length === 0) throw new Error("thread/start returned an invalid thread");
       const projectKey = project?.projectKey ?? `manual:${threadId}`;
@@ -163,17 +169,42 @@ export class ManualGroupBootstrap {
       this.#store.saveProjectPolicy({ projectKey, accessMode: "workspace-write" });
       this.#store.completeOutboundIntent(input.requestRef, { threadId, chatId: input.chatId });
     } catch (error) {
+      if (isDefiniteLocalProjectFailure(error)) {
+        if (this.#store.updatePendingOutboundIntentAttemptPayload(input.requestRef, this.#ownerToken, payload)) {
+          this.#store.releaseOutboundIntentAttempt(input.requestRef, this.#ownerToken);
+          await this.#sendCard({
+            chatId: input.chatId,
+            idempotencyKey: `manual-task-create-error:${input.requestRef}:${input.projectRef}`,
+            card: renderNewTaskProjectErrorCard(),
+          });
+          return;
+        }
+      }
       this.#store.markOutboundIntentAttemptNeedsConfirmation(input.requestRef, this.#ownerToken);
       throw error;
     }
-    await this.#inbound.onMessage(payload.message);
+    await this.#inbound.onMessage(payload.message, { freshThreadId: threadId });
   }
 
   async #projects(): Promise<ProjectChoice[]> {
+    await this.#projectNames?.refresh();
     const projectKeys = new Map<string, string>();
     for (const mapping of this.#store.listActiveThreadChatMappings()) {
       if (typeof mapping.cwd !== "string" || mapping.cwd.trim() === "") continue;
       projectKeys.set(normalizedCwd(mapping.cwd), mapping.projectKey);
+    }
+    const configuredProjects = this.#projectNames?.listProjects?.() ?? [];
+    if (configuredProjects.length > 0) {
+      return configuredProjects.map((project) => {
+        const cwd = normalizedCwd(project.rootPaths[0]!);
+        const projectKey = projectKeys.get(cwd) ?? `manual-project:${createHash("sha256").update(cwd).digest("hex")}`;
+        return {
+          projectRef: projectRef(projectKey, cwd),
+          projectKey,
+          cwd,
+          label: project.name,
+        };
+      });
     }
     const seen = new Set<string>();
     const projects: ProjectChoice[] = [];
@@ -200,7 +231,7 @@ export class ManualGroupBootstrap {
             projectRef: projectRef(projectKey, cwd),
             projectKey,
             cwd,
-            label: basename(cwd) || "未命名项目",
+            label: this.#projectNames?.nameForThread(thread.id) ?? (basename(cwd) || "未命名项目"),
           });
         }
         const nextCursor = response.nextCursor ?? null;
@@ -211,4 +242,9 @@ export class ManualGroupBootstrap {
     }
     return projects;
   }
+}
+
+function isDefiniteLocalProjectFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /failed to load configuration|operation not permitted|permission denied|\bEACCES\b|\bEPERM\b/iu.test(message);
 }

@@ -1,14 +1,79 @@
 import { describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { SyncStore } from "@codex-feishu/core/store";
 
 import {
+  createOfficialApprovalCardMessageSender,
+  createOfficialApprovalActionTokenUpdater,
   createOfficialApprovalCardUpdater,
   createOfficialDesktopOutboundSender,
   createOfficialMessageExistenceChecker,
   createOfficialTaskSettingsPinner,
 } from "../src/feishu-outbound.js";
+import { UserAuthorizationRequiredError } from "../src/feishu-user-auth.js";
 
 describe("official desktop outbound sender", () => {
+  it.each([true, false])("uses the existing reminder policy for safety review: %s", async (mention) => {
+    const create = vi.fn(async () => ({ code: 0, data: { message_id: "om-notification" } }));
+    const update = vi.fn(async () => ({ code: 0, data: {} }));
+    const shouldMentionOwner = vi.fn(async () => mention);
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create, reply: vi.fn(async () => ({ code: 0, data: { message_id: "om-card" } })) } } },
+      cardkit: { v1: {
+        card: { create: vi.fn(async () => ({ code: 0, data: { card_id: "card-1" } })), update },
+        cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) },
+      } },
+    } as never, undefined, { ownerOpenId: "ou-owner", shouldMentionOwner });
+    const stream = await sender.createReplyStream({ chatId: "oc-1", turnId: "turn-review", sourceMessageId: "om-source", idempotencyKey: "review-1" });
+    await stream.terminate!("failed", "完整审查内容", { title: "安全审查暂停", notify: true });
+    expect(shouldMentionOwner).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledTimes(mention ? 1 : 0);
+    expect(JSON.stringify(update.mock.calls)).toContain("安全审查暂停");
+  });
+
+  it("embeds the selected owner mention in the initially sent approval card", async () => {
+    const createMessage = vi.fn(async () => ({ code: 0, data: { message_id: "om-approval" } }));
+    const createCard = vi.fn(async () => ({ code: 0, data: { card_id: "card-approval" } }));
+    const sender = createOfficialApprovalCardMessageSender({
+      im: { v1: { message: { create: createMessage } } },
+      cardkit: { v1: { card: { create: createCard } } },
+    } as never);
+    const card = {
+      schema: "2.0" as const,
+      config: { update_multi: true as const },
+      header: { template: "orange" as const, title: { tag: "plain_text" as const, content: "等待 Codex 授权" } },
+      body: { elements: [] },
+    };
+
+    await expect(sender({ chatId: "oc-1", card, idempotencyKey: "approval-1", mentionOpenId: "ou-owner" }))
+      .resolves.toEqual({ messageId: "om-approval", cardId: "card-approval" });
+
+    expect(createMessage).toHaveBeenCalledOnce();
+    expect(JSON.parse(createCard.mock.calls[0]?.[0].data.data as string)).toMatchObject({
+      body: { elements: [{ tag: "markdown", content: '<at id="ou-owner"></at> 有操作等待批准' }] },
+    });
+  });
+
+  it("does not mention the owner for non-approval cards", async () => {
+    const createMessage = vi.fn(async () => ({ code: 0, data: { message_id: "om-settings" } }));
+    const createCard = vi.fn(async () => ({ code: 0, data: { card_id: "card-settings" } }));
+    const sender = createOfficialApprovalCardMessageSender({
+      im: { v1: { message: { create: createMessage } } },
+      cardkit: { v1: { card: { create: createCard } } },
+    } as never);
+    const card = {
+      schema: "2.0" as const,
+      config: { update_multi: true as const },
+      header: { template: "blue" as const, title: { tag: "plain_text" as const, content: "任务设置" } },
+      body: { elements: [] },
+    };
+
+    await sender({ chatId: "oc-1", card, idempotencyKey: "settings-1" });
+
+    expect(createMessage).toHaveBeenCalledOnce();
+    expect(createCard.mock.calls[0]?.[0].data.data).not.toContain("<at id=");
+  });
+
   it("updates the CardKit entity behind an approval message", async () => {
     // Break caught: patching the interactive message wrapper leaves the
     // CardKit entity (and therefore the visible Feishu card) unchanged.
@@ -41,6 +106,24 @@ describe("official desktop outbound sender", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("replaces an interacted approval card through its one-time action token", async () => {
+    const request = vi.fn(async () => ({ code: 0, data: {} }));
+    const update = createOfficialApprovalActionTokenUpdater({ request } as never);
+    const card = {
+      schema: "2.0" as const,
+      config: { update_multi: true as const },
+      header: { template: "green" as const, title: { tag: "plain_text" as const, content: "已允许" } },
+      body: { elements: [{ tag: "markdown" as const, content: "任务正在运行…" }] },
+    };
+
+    await expect(update({ token: "token-redacted", card })).resolves.toBeUndefined();
+    expect(request).toHaveBeenCalledWith({
+      method: "POST",
+      url: "open-apis/interactive/v1/card/update",
+      data: { token: "token-redacted", card },
+    });
   });
 
   it("checks the persisted card and pins it with the official chat top-notice API", async () => {
@@ -90,6 +173,31 @@ describe("official desktop outbound sender", () => {
     expect(order[0]).toBe("settings");
   });
 
+  it("does not delay a reply while an existing settings card is refreshed", async () => {
+    const store = SyncStore.open(":memory:");
+    const intentKey = `task-settings-card:${createHash("sha256").update("oc-existing").digest("hex")}`;
+    store.recordOutboundIntent({ idempotencyKey: intentKey, kind: "task-settings-card", payload: {} });
+    store.setOutboundIntentResult(intentKey, { messageId: "om-settings", pinned: true });
+    let finishRefresh!: () => void;
+    const ensureTaskSettings = vi.fn(() => new Promise<void>((resolve) => { finishRefresh = resolve; }));
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create: vi.fn(), reply: vi.fn() } } },
+      cardkit: { v1: { card: { create: vi.fn(), update: vi.fn(), settings: vi.fn() }, cardElement: { content: vi.fn() } } },
+    } as never, store, undefined, { ensureTaskSettings });
+
+    await expect(sender.createReplyStream({
+      chatId: "oc-existing",
+      turnId: "turn-existing",
+      sourceMessageId: "om-source",
+      idempotencyKey: "reply-existing",
+    })).resolves.toBeDefined();
+
+    expect(ensureTaskSettings).toHaveBeenCalledWith("oc-existing");
+    finishRefresh();
+    await Promise.resolve();
+    store.close();
+  });
+
   it("ensures an existing task chat is muted before sending a desktop request", async () => {
     // Break caught: a mapped historical chat receives another visible Codex
     // message without first applying the owner's mute setting.
@@ -126,6 +234,45 @@ describe("official desktop outbound sender", () => {
       uuid: expect.stringMatching(/^[a-f0-9]{50}$/u),
     });
     expect(create).not.toHaveBeenCalled();
+  });
+
+  it("uses the bot to remind once globally when desktop user authorization must be renewed", async () => {
+    const create = vi.fn(async () => ({ code: 0, data: { message_id: "om-reminder" } }));
+    const sendDesktopRequestAsUser = vi.fn(async () => { throw new UserAuthorizationRequiredError(); });
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create } } },
+      cardkit: { v1: { card: {}, cardElement: {} } },
+    } as never, undefined, {
+      ownerOpenId: "ou-owner",
+      shouldMentionOwner: async () => false,
+      sendDesktopRequestAsUser,
+    });
+
+    await expect(sender.sendDesktopRequest({
+      chatId: "oc-existing",
+      turnId: "turn-1",
+      text: "第一条",
+      idempotencyKey: "desktop-request:thr-1:turn-1",
+    })).rejects.toBeInstanceOf(UserAuthorizationRequiredError);
+    await expect(sender.sendDesktopRequest({
+      chatId: "oc-another",
+      turnId: "turn-2",
+      text: "第二条",
+      idempotencyKey: "desktop-request:thr-1:turn-2",
+    })).rejects.toBeInstanceOf(UserAuthorizationRequiredError);
+
+    expect(create).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledWith({
+      data: {
+        receive_id: "oc-existing",
+        msg_type: "text",
+        content: JSON.stringify({
+          text: "飞书用户身份授权已失效，电脑端输入暂未同步。请在 Mac 菜单栏的「Codex Feishu Sync」中选择「重新授权飞书用户身份…」。授权完成后会自动恢复。",
+        }),
+        uuid: expect.stringMatching(/^[a-f0-9]{50}$/u),
+      },
+      params: { receive_id_type: "chat_id" },
+    });
   });
 
   it("keeps delivering when ensuring mute fails", async () => {
@@ -287,6 +434,7 @@ describe("official desktop outbound sender", () => {
       idempotencyKey: "reply-restart",
     });
     await beforeRestart.updateStage?.({ chatId: "oc-1", turnId: "turn-restart", label: "正在处理" });
+    await beforeRestart.updateStage?.({ chatId: "oc-1", turnId: "turn-restart", label: "正在执行" });
     const processingSequence = acceptedSequence;
 
     const afterRestart = createOfficialDesktopOutboundSender(client, store);

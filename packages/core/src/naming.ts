@@ -7,9 +7,8 @@ export interface ChatNameInput {
 const FEISHU_CHAT_NAME_LIMIT = 64;
 const FEISHU_TRUNCATION_SUFFIX = "...";
 
-export function expectedChatName({ project, thread, archived }: ChatNameInput): string {
-  const name = project === null || project.trim().length === 0 ? thread : `${project} | ${thread}`;
-  const decorated = archived ? `[已归档] ${name}` : name;
+export function expectedChatName({ thread, archived }: ChatNameInput): string {
+  const decorated = archived ? `[已归档] ${thread}` : thread;
   const characters = Array.from(decorated);
   if (characters.length <= FEISHU_CHAT_NAME_LIMIT) return decorated;
 
