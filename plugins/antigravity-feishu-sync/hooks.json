@@ -1,0 +1,37 @@
+{
+  "antigravity-feishu-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/hook.sh",
+        "timeout": 3
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/hook.sh",
+        "timeout": 2
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/hook.sh",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/hook.sh",
+        "timeout": 8
+      }
+    ]
+  }
+}

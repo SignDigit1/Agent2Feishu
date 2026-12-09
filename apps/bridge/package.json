@@ -5,6 +5,8 @@
   "type": "module",
   "exports": {
     "./main": "./src/main.ts",
+    "./antigravity-main": "./src/antigravity-main.ts",
+    "./antigravity-runtime": "./src/antigravity-runtime.ts",
     "./notification-policy": "./src/notification-policy.ts",
     "./feishu-user-auth": "./src/feishu-user-auth.ts",
     "./feishu-outbound": "./src/feishu-outbound.ts",
@@ -22,6 +24,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@codex-feishu/antigravity": "workspace:*",
     "@codex-feishu/codex": "workspace:*",
     "@codex-feishu/core": "workspace:*",
     "@codex-feishu/feishu": "workspace:*",

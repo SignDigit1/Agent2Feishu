@@ -26,4 +26,10 @@ describe("expectedChatName", () => {
     expect(Array.from(name)).toHaveLength(64);
     expect(name).toBe("[已归档] 给VoiceApp/tool/debug_run运行脚本添加自动初始化audio_component的逻辑，如...");
   });
+
+  it("applies an optional Agent prefix for Feishu group classification rules", () => {
+    expect(expectedChatName({ project: "harness", thread: "修复蓝牙", archived: false, prefix: "[AG]" })).toBe("[AG] 修复蓝牙");
+    expect(expectedChatName({ project: "harness", thread: "修复蓝牙", archived: true, prefix: "[AG]" })).toBe("[已归档] [AG] 修复蓝牙");
+    expect(expectedChatName({ project: "harness", thread: "修复蓝牙", archived: false, prefix: "  " })).toBe("修复蓝牙");
+  });
 });

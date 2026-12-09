@@ -11,6 +11,23 @@ const AVATAR_STYLE_VERSION = "project-name-v1";
 const UNASSOCIATED_PROJECT = `${AVATAR_STYLE_VERSION}:unassociated`;
 const execFileAsync = promisify(execFile);
 
+export interface AgentAvatarBadge {
+  /** Short 1-3 character label shown in the bottom-right corner badge (e.g. "AG", "CX"). */
+  label: string;
+  /** CSS fill color for the badge pill (e.g. "#4F46E5"). */
+  color?: string;
+}
+
+export const ANTIGRAVITY_AVATAR_BADGE: AgentAvatarBadge = Object.freeze({
+  label: "AG",
+  color: "#4F46E5",
+});
+
+export const CODEX_AVATAR_BADGE: AgentAvatarBadge = Object.freeze({
+  label: "CX",
+  color: "#111827",
+});
+
 function crc32(buffer: Buffer): number {
   let crc = 0xffffffff;
   for (const byte of buffer) {
@@ -71,9 +88,16 @@ function iconOpacity(x: number, y: number): number {
   return Math.max(0, Math.min(1, 9.5 - distance));
 }
 
-export function projectAvatarIdentity(project: string | null): string {
+function baseProjectAvatarIdentity(project: string | null): string {
   const normalized = project?.trim() || null;
   return normalized === null ? UNASSOCIATED_PROJECT : `${AVATAR_STYLE_VERSION}:project:${normalized}`;
+}
+
+export function projectAvatarIdentity(project: string | null, agentBadge?: AgentAvatarBadge | null): string {
+  const base = baseProjectAvatarIdentity(project);
+  const label = agentBadge?.label.trim();
+  if (!label) return base;
+  return `${base}:badge:${label}`;
 }
 
 function escapeXml(value: string): string {
@@ -156,7 +180,9 @@ function projectNameLayout(name: string): { fontSize: number; lines: string[] } 
 }
 
 function backgroundColor(project: string | null): [number, number, number] {
-  const identity = projectAvatarIdentity(project);
+  // Hash only the project identity so each project keeps its own distinct color
+  // regardless of which Agent badge is overlaid in the corner.
+  const identity = baseProjectAvatarIdentity(project);
   const digest = createHash("sha256").update(identity).digest();
   return (
     identity === UNASSOCIATED_PROJECT
@@ -165,17 +191,32 @@ function backgroundColor(project: string | null): [number, number, number] {
   ) as [number, number, number];
 }
 
-export function projectAvatarSvg(project: string | null): string {
+function renderAgentBadgeSvg(agentBadge?: AgentAvatarBadge | null): string {
+  const label = agentBadge?.label.trim();
+  if (!label) return "";
+  const fill = agentBadge?.color?.trim() || "#1F2937";
+  const badgeWidth = label.length <= 2 ? 78 : 94;
+  const badgeHeight = 46;
+  const x = SIZE - badgeWidth - 14;
+  const y = SIZE - badgeHeight - 14;
+  const textX = x + badgeWidth / 2;
+  const textY = y + 31;
+  return `<g data-agent-badge="${escapeXml(label)}"><rect x="${x}" y="${y}" width="${badgeWidth}" height="${badgeHeight}" rx="23" fill="${escapeXml(fill)}" stroke="white" stroke-width="5"/><text x="${textX.toFixed(1)}" y="${textY.toFixed(1)}" text-anchor="middle" font-family="SF Pro Rounded, PingFang SC, Helvetica Neue, sans-serif" font-size="24" font-weight="800" fill="white">${escapeXml(label)}</text></g>`;
+}
+
+export function projectAvatarSvg(project: string | null, agentBadge?: AgentAvatarBadge | null): string {
   const name = project?.trim() || "未关联";
   const background = backgroundColor(project);
   const fill = `rgb(${background[0]},${background[1]},${background[2]})`;
   const { fontSize, lines } = projectNameLayout(name);
   const lineHeight = fontSize * 1.12;
-  const firstBaseline = 128 - ((lines.length - 1) * lineHeight) / 2 + fontSize * 0.34;
+  const centerY = agentBadge?.label.trim() ? 114 : 128;
+  const firstBaseline = centerY - ((lines.length - 1) * lineHeight) / 2 + fontSize * 0.34;
   const text = lines.map((line, index) =>
     `<text x="128" y="${(firstBaseline + index * lineHeight).toFixed(1)}" text-anchor="middle" font-family="SF Pro Rounded, PingFang SC, Helvetica Neue, sans-serif" font-size="${fontSize}" font-weight="700" fill="white">${escapeXml(line)}</text>`,
   ).join("");
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><rect width="256" height="256" rx="48" fill="${fill}"/>${text}</svg>`;
+  const badge = renderAgentBadgeSvg(agentBadge);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><rect width="256" height="256" rx="48" fill="${fill}"/>${text}${badge}</svg>`;
 }
 
 function fallbackProjectAvatarPng(project: string | null): Buffer {
@@ -207,13 +248,13 @@ function fallbackProjectAvatarPng(project: string | null): Buffer {
 }
 
 /** Generates a project-name PNG using macOS system fonts, with a deterministic colour fallback. */
-export async function projectAvatarPng(project: string | null): Promise<Buffer> {
+export async function projectAvatarPng(project: string | null, agentBadge?: AgentAvatarBadge | null): Promise<Buffer> {
   if (process.platform !== "darwin") return fallbackProjectAvatarPng(project);
-  const directory = await mkdtemp(join(tmpdir(), "codex-feishu-avatar-"));
+  const directory = await mkdtemp(join(tmpdir(), "agent2feishu-avatar-"));
   const source = join(directory, "avatar.svg");
   const output = join(directory, "avatar.png");
   try {
-    await writeFile(source, projectAvatarSvg(project), "utf8");
+    await writeFile(source, projectAvatarSvg(project, agentBadge), "utf8");
     await execFileAsync("/usr/bin/sips", ["-s", "format", "png", source, "--out", output]);
     return await readFile(output);
   } catch {

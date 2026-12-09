@@ -22,7 +22,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
     init(client: ControlClient) {
         self.client = client
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 650, height: 680), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "配置飞书机器人"
+        window.title = "Agent2Feishu — 配置 Codex 机器人"
         window.center()
         super.init(window: window)
         window.delegate = self

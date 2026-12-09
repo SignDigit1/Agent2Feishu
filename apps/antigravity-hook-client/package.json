@@ -1,0 +1,21 @@
+{
+  "name": "@codex-feishu/antigravity-hook-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "antigravity-feishu-hook": "./dist/main.js"
+  },
+  "exports": {
+    "./main": "./src/main.ts"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@codex-feishu/antigravity": "workspace:*",
+    "@codex-feishu/bridge": "workspace:*",
+    "@codex-feishu/core": "workspace:*"
+  }
+}

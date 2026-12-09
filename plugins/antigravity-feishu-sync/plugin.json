@@ -1,0 +1,11 @@
+{
+  "name": "antigravity-feishu-sync",
+  "displayName": "Antigravity Feishu Sync",
+  "version": "0.1.0",
+  "description": "Synchronize Antigravity desktop conversations with a dedicated Feishu bot through an isolated local bridge.",
+  "suggestedPrompts": [
+    "Check Antigravity Feishu Sync bridge status",
+    "Help me configure the dedicated Feishu bot for Antigravity",
+    "Show how Antigravity Feishu Sync isolates data from Codex"
+  ]
+}

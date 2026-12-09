@@ -4,7 +4,7 @@ import { expectedChatName } from "@codex-feishu/core/naming";
 import type { ChatRenameOperation, OutboundIntent, SyncStore, ThreadChatMapping } from "@codex-feishu/core/store";
 import type { Client } from "@larksuiteoapi/node-sdk";
 
-import { projectAvatarIdentity, projectAvatarPng } from "./project-avatar.js";
+import { projectAvatarIdentity, projectAvatarPng, type AgentAvatarBadge } from "./project-avatar.js";
 
 const CREATE_RECONCILIATION_WINDOW_MS = 60_000;
 const CREATE_ATTEMPT_LEASE_MS = 15_000;
@@ -149,6 +149,8 @@ interface FeishuGroupsOptions {
   timers?: FeishuGroupTimers;
   apiCallTimeoutMs?: number;
   projectDescriptionApiIntervalMs?: number;
+  chatNamePrefix?: string | null;
+  agentBadge?: AgentAvatarBadge | null;
 }
 
 function unrefTimer(handle: unknown): void {
@@ -217,8 +219,13 @@ function parseCreateIntentPayload(intent: OutboundIntent, threadId: string): Cre
   return { threadId, expectedName: payload.expectedName, uuid: payload.uuid };
 }
 
-function expectedName(summary: ThreadGroupSummary): string {
-  return expectedChatName({ project: summary.project, thread: summary.thread, archived: summary.archived });
+function expectedName(summary: ThreadGroupSummary, prefix?: string | null): string {
+  return expectedChatName({
+    project: summary.project,
+    thread: summary.thread,
+    archived: summary.archived,
+    ...(prefix ? { prefix } : {}),
+  });
 }
 
 function initialProjectDescription(project: string | null): string {
@@ -272,6 +279,8 @@ export class FeishuGroups {
   readonly #timers: FeishuGroupTimers;
   readonly #apiCallTimeoutMs: number;
   readonly #projectDescriptionApiIntervalMs: number;
+  readonly #chatNamePrefix: string | null;
+  readonly #agentBadge: AgentAvatarBadge | null;
   readonly #muteChat: ((chatId: string) => Promise<void>) | undefined;
   readonly #updateChatDescriptionAsUser: ((chatId: string, description: string) => Promise<void>) | undefined;
   readonly #warn: ((message: string) => void) | undefined;
@@ -297,6 +306,8 @@ export class FeishuGroups {
     this.#timers = options.timers ?? { setInterval, clearInterval };
     this.#apiCallTimeoutMs = options.apiCallTimeoutMs ?? DEFAULT_API_CALL_TIMEOUT_MS;
     this.#projectDescriptionApiIntervalMs = options.projectDescriptionApiIntervalMs ?? 0;
+    this.#chatNamePrefix = options.chatNamePrefix?.trim() || null;
+    this.#agentBadge = options.agentBadge ?? null;
     if (!Number.isFinite(this.#apiCallTimeoutMs) || this.#apiCallTimeoutMs <= 0) {
       throw new RangeError("apiCallTimeoutMs must be a positive finite number");
     }
@@ -327,7 +338,7 @@ export class FeishuGroups {
 
     const now = this.#now();
     const intentKey = createIntentKey(summary, mapping);
-    const desiredName = expectedName(summary);
+    const desiredName = expectedName(summary, this.#chatNamePrefix);
     const claim = this.#store.claimOutboundIntentAttempt({
       intent: {
         idempotencyKey: intentKey,
@@ -550,7 +561,7 @@ export class FeishuGroups {
   }
 
   async #applyProjectAvatar(summary: ThreadGroupSummary, chatId: string): Promise<void> {
-    const projectKey = projectAvatarIdentity(summary.project);
+    const projectKey = projectAvatarIdentity(summary.project, this.#agentBadge);
     const current = this.#store.findChatProjectAvatar(chatId);
     if (current?.projectKey === projectKey) return;
     const avatar = await this.#ensureProjectAvatar(projectKey, summary.project);
@@ -566,7 +577,7 @@ export class FeishuGroups {
     const existing = this.#avatarUploads.get(projectKey);
     if (existing !== undefined) return existing;
     const upload = this.#withApiDeadline("uploadChatAvatar", async () =>
-      this.#api.uploadChatAvatar({ image: await projectAvatarPng(project) }),
+      this.#api.uploadChatAvatar({ image: await projectAvatarPng(project, this.#agentBadge) }),
     ).then((result) => {
       const avatar = { projectKey, imageKey: result.imageKey };
       this.#store.setProjectGroupAvatar(avatar);
@@ -823,7 +834,7 @@ export class FeishuGroups {
     if (mapping === null) return "unmapped";
     if (mapping.state === "frozen") return "frozen";
     if (mapping.state === "inactive") return "inactive";
-    const name = expectedName(summary);
+    const name = expectedName(summary, this.#chatNamePrefix);
     const operation = await this.#acquireChatRenameOperation(mapping.chatId, name);
     if (operation === null) {
       const current = this.#store.findChatMappingByChatId(mapping.chatId);
