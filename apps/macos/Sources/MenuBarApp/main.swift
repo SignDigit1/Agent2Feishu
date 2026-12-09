@@ -4,29 +4,43 @@ import Foundation
 @MainActor
 final class MenuBarApplication: NSObject, NSApplicationDelegate {
     private let client = ControlClient()
+    private let botProfileStore = BotProfileStore()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private let statusMenuItem = NSMenuItem(title: BridgeMenuStatus.codexUnavailable.label, action: nil, keyEquivalent: "")
+    private var botMenuItems: [AgentKind: NSMenuItem] = [:]
     private var notificationItems: [NotificationMode: NSMenuItem] = [:]
     private var timer: Timer?
     private lazy var setupWindowController = SetupWindowController(client: client)
+    private lazy var botProfilesWindowController = BotProfilesWindowController(
+        store: botProfileStore,
+        openCodexSetup: { [weak self] in self?.setupWindowController.present() },
+        onChanged: { [weak self] in self?.refreshStatus() }
+    )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.mainMenu = EditingMenuFactory.make()
         menu.autoenablesItems = false
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
+        for kind in AgentKind.allCases {
+            let item = NSMenuItem(title: "\(BotRuntimeState.unconfigured.indicator) \(kind.displayName)：检测中…", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+            botMenuItems[kind] = item
+        }
         menu.addItem(.separator())
-        add("配置机器人…", action: #selector(configureBot))
+        add("机器人列表与配置…", action: #selector(manageBots))
+        add("配置 Codex 机器人…", action: #selector(configureBot))
         addNotificationMenu()
         add("重新授权飞书用户身份…", action: #selector(authorizeUser))
         add("检查本机目录权限…", action: #selector(checkFolderPermissions))
         add("项目设置", action: #selector(projectSettings))
         add("权限设置", action: #selector(permissionSettings))
         menu.addItem(.separator())
-        add("退出", action: #selector(quit))
+        add("退出 Agent2Feishu", action: #selector(quit))
         statusItem.menu = menu
-        statusItem.button?.title = "Codex ↔ 飞书"
+        statusItem.button?.title = "Agent2Feishu"
         refreshStatus()
         setupWindowController.presentIfNeeded()
         runFolderPermissionCheck(showSuccess: false)
@@ -57,12 +71,17 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
 
     @objc private func refreshStatus() {
         let client = self.client
+        let botProfileStore = self.botProfileStore
         Task.detached(priority: .utility) { [weak self] in
             let status = (try? client.status()) ?? .bridgeUnavailable
             let notificationMode = (try? client.notificationPreference().mode) ?? .smart
+            let profiles = botProfileStore.loadAll()
             await MainActor.run {
                 self?.statusMenuItem.title = status.label
-                self?.statusItem.button?.toolTip = status.label
+                self?.statusItem.button?.toolTip = "Agent2Feishu · \(status.label)"
+                for profile in profiles {
+                    self?.botMenuItems[profile.kind]?.title = profile.menuTitle
+                }
                 for (mode, item) in self?.notificationItems ?? [:] {
                     item.state = mode == notificationMode ? .on : .off
                 }
@@ -78,6 +97,7 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func manageBots() { botProfilesWindowController.present() }
     @objc private func configureBot() { setupWindowController.present() }
     @objc private func selectNotification(_ sender: NSMenuItem) {
         guard let rawValue = sender.representedObject as? String, let mode = NotificationMode(rawValue: rawValue) else { return }

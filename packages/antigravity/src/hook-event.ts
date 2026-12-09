@@ -1,0 +1,208 @@
+import type { HookEnvelope } from "@codex-feishu/core/contracts";
+import { z } from "zod";
+
+import {
+  extractLastAssistantMessageWithStep,
+  type ExtractedAssistantMessage,
+} from "./transcript.js";
+
+export type AntigravityHookEventName = "SessionStart" | "PreInvocation" | "PostToolUse" | "Stop";
+
+const antigravityHookEventSchema = z.enum(["SessionStart", "PreInvocation", "PostToolUse", "Stop"]);
+
+const rawAntigravityHookInputSchema = z.object({
+  conversationId: z.string().min(1),
+  hookEventName: antigravityHookEventSchema,
+  cwd: z.string().min(1).optional(),
+  workspacePaths: z.array(z.string()).optional().default([]),
+  transcriptPath: z.string().min(1).optional(),
+  artifactDirectoryPath: z.string().min(1).optional(),
+  modelName: z.string().min(1).nullish(),
+  lastUserInput: z.string().nullish(),
+  invocationNum: z.number().int().nonnegative().optional(),
+  initialNumSteps: z.number().int().nonnegative().optional(),
+  stepIdx: z.number().int().nonnegative().optional(),
+  toolCall: z
+    .object({
+      id: z.string().optional(),
+      name: z.string().min(1),
+      args: z.record(z.string(), z.unknown()).optional(),
+    })
+    .optional(),
+  executionNum: z.number().int().nonnegative().optional(),
+  terminationReason: z.string().optional(),
+  error: z.string().optional(),
+  fullyIdle: z.boolean().optional(),
+  continuationActive: z.boolean().optional().default(false),
+});
+
+export type RawAntigravityHookInput = z.infer<typeof rawAntigravityHookInputSchema>;
+
+/**
+ * Antigravity hooks use strict protojson parsing on stdout:
+ * - `Stop` returns `{}` or `{ decision: "continue", reason: "..." }`
+ * - `SessionStart`, `PreInvocation`, `PostToolUse` return `{}`
+ */
+export type AntigravityHookResponse =
+  | Record<string, never>
+  | { decision: "continue"; reason: string };
+
+export interface NormalizedAntigravityHook {
+  hookEventName: AntigravityHookEventName;
+  envelope: HookEnvelope | null;
+  transcriptPath: string | null;
+}
+
+function resolveCwd(parsed: RawAntigravityHookInput): string {
+  if (parsed.cwd && parsed.cwd.trim().length > 0) return parsed.cwd;
+  const firstWorkspace = parsed.workspacePaths.find((candidate) => candidate.trim().length > 0);
+  return firstWorkspace ?? process.cwd();
+}
+
+/**
+ * Normalizes an Antigravity camelCase hook stdin payload into the shared
+ * `HookEnvelope` used by the Feishu bridge.
+ *
+ * Returns `envelope: null` for intermediate `PreInvocation` calls (`invocationNum > 0`)
+ * so the hook client can fast-return `{}` without extra IPC traffic.
+ */
+export async function normalizeAntigravityHookInput(
+  input: unknown,
+  options: {
+    readLastAssistantMessage?: (transcriptPath: string) => Promise<string | ExtractedAssistantMessage | null>;
+    nowMs?: () => number;
+  } = {},
+): Promise<NormalizedAntigravityHook> {
+  const parsed = rawAntigravityHookInputSchema.parse(input);
+  const cwd = resolveCwd(parsed);
+  const transcriptPath = parsed.transcriptPath ?? null;
+  const timestamp = options.nowMs ? options.nowMs() : Date.now();
+
+  if (parsed.hookEventName === "PreInvocation") {
+    // Only treat the first model invocation in a turn as UserPromptSubmit.
+    if (parsed.invocationNum !== undefined && parsed.invocationNum > 0) {
+      return { hookEventName: parsed.hookEventName, envelope: null, transcriptPath };
+    }
+    return {
+      hookEventName: parsed.hookEventName,
+      transcriptPath,
+      envelope: {
+        sessionId: parsed.conversationId,
+        turnId: parsed.initialNumSteps !== undefined ? `turn-${parsed.initialNumSteps}` : null,
+        event: "UserPromptSubmit",
+        cwd,
+        model: parsed.modelName ?? null,
+        prompt: parsed.lastUserInput ?? null,
+        toolName: null,
+        hookId: parsed.initialNumSteps !== undefined ? `pre-${parsed.conversationId}-${parsed.initialNumSteps}` : null,
+        hookTimestamp: timestamp,
+        lastAssistantMessage: null,
+        stopHookActive: false,
+      },
+    };
+  }
+
+  if (parsed.hookEventName === "SessionStart") {
+    return {
+      hookEventName: parsed.hookEventName,
+      transcriptPath,
+      envelope: {
+        sessionId: parsed.conversationId,
+        turnId: null,
+        event: "SessionStart",
+        cwd,
+        model: parsed.modelName ?? null,
+        prompt: null,
+        toolName: null,
+        hookId: `session-start-${parsed.conversationId}`,
+        hookTimestamp: timestamp,
+        lastAssistantMessage: null,
+        stopHookActive: false,
+      },
+    };
+  }
+
+  if (parsed.hookEventName === "PostToolUse") {
+    return {
+      hookEventName: parsed.hookEventName,
+      transcriptPath,
+      envelope: {
+        sessionId: parsed.conversationId,
+        turnId: null,
+        event: "PostToolUse",
+        cwd,
+        model: parsed.modelName ?? null,
+        prompt: null,
+        toolName: parsed.toolCall?.name ?? null,
+        hookId: parsed.toolCall?.id
+          ? `tool-${parsed.toolCall.id}`
+          : parsed.stepIdx !== undefined
+            ? `tool-step-${parsed.stepIdx}`
+            : null,
+        hookTimestamp: timestamp,
+        lastAssistantMessage: null,
+        stopHookActive: false,
+      },
+    };
+  }
+
+  // Stop event: extract final assistant response and monotonic step_index from
+  // transcript.jsonl. Note that Antigravity resets `executionNum` to 0 on every
+  // new user turn, so using `step_index` prevents cross-turn deduplication.
+  const reader = options.readLastAssistantMessage ?? extractLastAssistantMessageWithStep;
+  let lastAssistantMessage: string | null = null;
+  let lastStepIndex: number | null = null;
+  if (transcriptPath !== null) {
+    try {
+      const extracted = await reader(transcriptPath);
+      if (typeof extracted === "string") {
+        lastAssistantMessage = extracted;
+      } else if (extracted !== null) {
+        lastAssistantMessage = extracted.text;
+        lastStepIndex = extracted.stepIndex;
+      }
+    } catch {
+      lastAssistantMessage = null;
+    }
+  }
+
+  const stopTurnKey =
+    lastStepIndex !== null
+      ? `step-${lastStepIndex}`
+      : `stop-${parsed.executionNum ?? 0}-${timestamp}`;
+
+  return {
+    hookEventName: "Stop",
+    transcriptPath,
+    envelope: {
+      sessionId: parsed.conversationId,
+      turnId: stopTurnKey,
+      event: "Stop",
+      cwd,
+      model: parsed.modelName ?? null,
+      prompt: parsed.lastUserInput ?? null,
+      toolName: null,
+      hookId: `stop-${parsed.conversationId}-${stopTurnKey}`,
+      hookTimestamp: timestamp,
+      lastAssistantMessage,
+      stopHookActive: parsed.continuationActive,
+    },
+  };
+}
+
+/**
+ * Renders a strict protojson-compliant response for Antigravity hooks.
+ * Only `Stop` accepts `{ decision: "continue", reason }`; all other events return `{}`.
+ */
+export function renderAntigravityHookResponse(
+  hookEventName: AntigravityHookEventName,
+  continuationPrompt: string | null,
+): AntigravityHookResponse {
+  if (hookEventName !== "Stop" || continuationPrompt === null || continuationPrompt.trim().length === 0) {
+    return {};
+  }
+  return {
+    decision: "continue",
+    reason: continuationPrompt,
+  };
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@codex-feishu/antigravity",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./conversation-service": "./src/conversation-service.ts",
+    "./hook-event": "./src/hook-event.ts",
+    "./inbound-adapter": "./src/inbound-adapter.ts",
+    "./transcript": "./src/transcript.ts"
+  },
+  "scripts": {
+    "build": "pnpm typecheck",
+    "typecheck": "tsc --noEmit -p tsconfig.json --module ESNext --moduleResolution Bundler"
+  },
+  "dependencies": {
+    "@codex-feishu/core": "workspace:*",
+    "zod": "4.4.3"
+  }
+}
