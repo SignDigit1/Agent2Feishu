@@ -1,11 +1,10 @@
-import { basename } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { open } from "node:fs/promises";
 
 import type { HookEnvelope } from "@codex-feishu/core/contracts";
 import { redactForFeishu, redactSecretsForFeishu } from "@codex-feishu/core/redaction";
 import type { OutboundIntent, SyncStore } from "@codex-feishu/core/store";
-import type { ThreadGroupSummary } from "@codex-feishu/feishu/groups";
+import { projectAvatarIdentity, type ThreadGroupSummary } from "@codex-feishu/feishu/groups";
 
 const THREAD_LIST_PAGE_SIZE = 20;
 const THREAD_RECONCILIATION_CONCURRENCY = 10;
@@ -38,6 +37,7 @@ export interface DesktopTurn {
       }
     | {
         type: "userMessage";
+        id?: string;
         clientId?: string | null;
         content: Array<{ type: "text"; text: string }>;
       }
@@ -86,8 +86,9 @@ export interface DesktopOutboundSender {
     turnId: string;
     sourceMessageId: string | null;
     idempotencyKey: string;
+    initialState?: "queued" | "waiting-result" | "processing";
   }): Promise<DesktopReplyStream>;
-  updateStage?(input: { chatId: string; turnId: string; label: string }): Promise<void>;
+  updateStage?(input: { chatId: string; turnId: string; label: string; state?: "queued" | "waiting-result" | "processing" }): Promise<void>;
   updateProcess?(input: { chatId: string; turnId: string; summary?: string; summaryDelta?: string; stage?: string }): Promise<void>;
 }
 
@@ -98,6 +99,7 @@ export interface DesktopOutboundOrchestratorOptions {
   groups: DesktopGroupManager;
   sender: DesktopOutboundSender;
   refreshProjectNames?(): Promise<boolean>;
+  projectNameForThread?(threadId: string, cwd?: string | null): string | null;
   warn?(message: string): void;
   timers?: Pick<typeof globalThis, "setInterval" | "clearInterval">;
   now?(): number;
@@ -122,6 +124,7 @@ interface RolloutUserMessage {
   id: string | null;
   text: string;
   feishuOrigin: boolean;
+  clientId?: string | null;
 }
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -198,18 +201,37 @@ function uiOriginFrom(intent: OutboundIntent | null): UiOriginPayload | null {
     : null;
 }
 
-function textPromptFromItems(items: unknown): string | null {
-  if (!Array.isArray(items)) return null;
-  const text = items.flatMap((item) => {
+function userMessagesFromItems(items: unknown): RolloutUserMessage[] {
+  if (!Array.isArray(items)) return [];
+  return items.flatMap((item) => {
     if (!isRecord(item) || item.type !== "userMessage" || !Array.isArray(item.content)) return [];
-    if (typeof item.clientId === "string" && item.clientId.startsWith("feishu:")) return [];
-    return item.content.flatMap((content) =>
+    const text = item.content.flatMap((content) =>
       isRecord(content) && content.type === "text" && typeof content.text === "string" && content.text.trim().length > 0
         ? [content.text]
         : [],
-    );
-  }).join("\n");
-  return text.trim().length === 0 ? null : text;
+    ).join("\n");
+    if (text.trim().length === 0 || isInjectedCodexContextMessage(text)) return [];
+    const clientId = typeof item.clientId === "string" ? item.clientId : null;
+    return [{ id: typeof item.id === "string" ? item.id : null, text, clientId, feishuOrigin: clientId?.startsWith("feishu:") ?? false }];
+  });
+}
+
+function textPromptFromItems(items: unknown): string | null {
+  return userMessagesFromItems(items).find(message => !message.feishuOrigin)?.text ?? null;
+}
+
+function finalReplyFromItems(items: unknown): string | null {
+  if (!Array.isArray(items)) return null;
+  const visible = items.flatMap((item) =>
+    isRecord(item) &&
+    item.type === "agentMessage" &&
+    item.phase !== "commentary" &&
+    typeof item.text === "string" &&
+    item.text.trim().length > 0
+      ? [{ text: item.text, final: item.phase === "final_answer" }]
+      : [],
+  );
+  return visible.findLast((item) => item.final)?.text ?? visible.at(-1)?.text ?? null;
 }
 
 function stageLabel(toolName: string | null | undefined): string {
@@ -339,6 +361,7 @@ async function readLatestRolloutProcess(filePath: string): Promise<{
             userMessages.push({
               id: typeof payload.id === "string" && payload.id.length > 0 ? payload.id : null,
               text,
+              clientId: typeof clientId === "string" ? clientId : null,
               feishuOrigin: typeof clientId === "string" && clientId.startsWith("feishu:"),
             });
           }
@@ -367,7 +390,7 @@ async function readLatestRolloutProcess(filePath: string): Promise<{
       return record.type === "response_item" && payload?.type === "message" && payload.role === "user";
     });
     const prompt = userMessages.find((message) => !message.feishuOrigin)?.text ?? null;
-    const retrySourceTurnId = prompt === null &&
+    const retrySourceTurnId = userMessages.length === 0 && prompt === null &&
       finalMessage !== null &&
       completedTurnId === turnId &&
       !hasNewUserPrompt &&
@@ -439,9 +462,11 @@ function terminalFailureBody(state: "failed" | "interrupted", error: unknown): s
 }
 
 function threadSummary(thread: DesktopThread, archived: boolean): ThreadGroupSummary {
-  const project = thread.projectName?.trim() ||
-    (thread.gitInfo === null || thread.gitInfo === undefined ? null : basename(thread.cwd) || null);
-  const title = thread.name?.trim() || thread.preview.trim() || "Codex 任务";
+  // Codex's explicit sidebar assignment is authoritative. A projectless task
+  // can still run inside a Git checkout; its cwd basename is not a project
+  // name and must not leak into the Feishu avatar or group description.
+  const project = thread.projectName?.trim() || null;
+  const title = threadTitle(thread);
   return {
     threadId: thread.id,
     projectKey: thread.cwd,
@@ -449,6 +474,46 @@ function threadSummary(thread: DesktopThread, archived: boolean): ThreadGroupSum
     thread: redactForFeishu(title),
     archived,
   };
+}
+
+function normalizedThreadName(value: string | null | undefined): string | null {
+  const normalized = value?.replace(/\s+/gu, " ").trim() ?? "";
+  return normalized.length === 0 ? null : normalized;
+}
+
+function isPreviewMetadataLine(line: string): boolean {
+  return /^(?:#|<|>|\[?image\b|Distinguish instructions\b)/iu.test(line) ||
+    /^[\[\]{}(),;]+$/u.test(line) ||
+    /^"(?:[^"\\]|\\.)+"\s*:/u.test(line) ||
+    /^(?:数据|内容|日志|输入|输出)(?:如下)?[：:]?$/u.test(line);
+}
+
+function threadTitle(thread: DesktopThread): string {
+  const explicitName = normalizedThreadName(thread.name);
+  if (explicitName !== null) return explicitName;
+
+  const preview = thread.preview.trim();
+  if (preview.length === 0) return "Codex 任务";
+  if (/[\r\n]/u.test(preview)) {
+    // The preview may be either Codex's structured request envelope or a
+    // multi-line issue report followed by the actual request. Prefer the last
+    // meaningful request line so group names do not expose attachment metadata
+    // or issue fields such as account/device identifiers.
+    const requestSections = preview.split(/^## My request:\s*$/gmu);
+    const requestBody = requestSections.length > 1 ? requestSections.at(-1)! : preview;
+    const meaningfulLine = requestBody
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .findLast((line) => !isPreviewMetadataLine(line));
+    return normalizedThreadName(meaningfulLine) ?? "Codex 任务";
+  }
+  return normalizedThreadName(preview) ?? "Codex 任务";
+}
+
+function hasSuspiciousStoredChatName(value: string | null): boolean {
+  if (value === null) return false;
+  return value === "Codex 任务" || isPreviewMetadataLine(value.trim()) || /[\r\n]/u.test(value) || value.includes("# Files mentioned by the user:") || value.includes("<response-annotations>");
 }
 
 /** Mirrors desktop-origin Codex hooks only; it never starts or steers a Codex turn. */
@@ -459,6 +524,7 @@ export class DesktopOutboundOrchestrator {
   readonly #groups: DesktopGroupManager;
   readonly #sender: DesktopOutboundSender;
   readonly #refreshProjectNames: (() => Promise<boolean>) | undefined;
+  readonly #projectNameForThread: ((threadId: string, cwd?: string | null) => string | null) | undefined;
   readonly #warn: (message: string) => void;
   readonly #timers: Required<DesktopOutboundOrchestratorOptions>["timers"];
   readonly #now: () => number;
@@ -474,6 +540,7 @@ export class DesktopOutboundOrchestrator {
   readonly #ownerToken = randomUUID();
   #existingTaskTimer: ReturnType<typeof setInterval> | undefined;
   #mappedReconciliation: Promise<void> | undefined;
+  #projectAppearanceRepair: Promise<void> | undefined;
   #existingTaskReconciliation: Promise<void> | undefined;
   #recoveredPersistedIncompleteReplies = false;
   readonly #reconciliations = new Set<Promise<void>>();
@@ -486,6 +553,7 @@ export class DesktopOutboundOrchestrator {
     this.#groups = options.groups;
     this.#sender = options.sender;
     this.#refreshProjectNames = options.refreshProjectNames;
+    this.#projectNameForThread = options.projectNameForThread;
     this.#warn = options.warn ?? ((message) => console.warn(message));
     this.#timers = options.timers ?? { setInterval, clearInterval };
     this.#now = options.now ?? Date.now;
@@ -503,6 +571,22 @@ export class DesktopOutboundOrchestrator {
     if (!isRecord(notification) || !isRecord(notification.params)) return;
     const method = typeof notification.method === "string" ? notification.method : "";
     const eventThreadId = typeof notification.params.threadId === "string" ? notification.params.threadId : null;
+    if (method === "thread/name/updated" && eventThreadId !== null) {
+      const threadName = normalizedThreadName(
+        typeof notification.params.threadName === "string" ? notification.params.threadName : null,
+      );
+      const mapping = this.#store.findThreadChatMapping(eventThreadId);
+      if (threadName !== null && mapping?.state === "active") {
+        await this.#groups.reconcileChatName({
+          threadId: eventThreadId,
+          projectKey: mapping.projectKey,
+          project: null,
+          thread: redactForFeishu(threadName),
+          archived: mapping.expectedName?.startsWith("[已归档] ") ?? false,
+        });
+      }
+      return;
+    }
     if (method === "turn/started" || method === "turn/completed") {
       await this.#refreshProjectNamesForTaskActivity();
       if (eventThreadId !== null) this.#scheduleThreadMetadataReconciliation(eventThreadId);
@@ -524,21 +608,39 @@ export class DesktopOutboundOrchestrator {
     }
     const { threadId, turn } = notification.params;
     if (typeof threadId !== "string" || !isRecord(turn) || typeof turn.id !== "string") return;
+    this.#bindQueuedInputs(threadId, turn.id, userMessagesFromItems(turn.items));
     if (notification.method === "turn/completed") {
       if (turn.status === "failed" || turn.status === "interrupted") {
         await this.#completeTerminalFailure(threadId, turn.id, turn.status, turn.error);
+        return;
+      }
+      if (turn.status !== "completed") return;
+      const finalReply = finalReplyFromItems(turn.items);
+      if (finalReply !== null) {
+        const mapping = this.#store.findThreadChatMapping(threadId);
+        await this.#handleHook({
+          sessionId: threadId,
+          turnId: turn.id,
+          event: "Stop",
+          cwd: mapping?.cwd ?? mapping?.projectKey ?? "",
+          model: null,
+          prompt: null,
+          lastAssistantMessage: finalReply,
+          stopHookActive: false,
+        }, false);
+        this.#observedTaskTurns.add(`${threadId}:${turn.id}`);
       }
       return;
     }
     if (notification.method !== "turn/started") return;
     const prompt = textPromptFromItems(turn.items);
-    if (prompt === null) return;
-    this.#store.bindUiInputTurn({ threadId, turnId: turn.id, prompt });
+    if (prompt !== null) this.#store.bindUiInputTurn({ threadId, turnId: turn.id, prompt });
     const uiOrigin = uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turn.id}`));
     if (uiOrigin !== null) {
       await this.#startUiProcessing(threadId, turn.id, uiOrigin.messageId);
       return;
     }
+    if (prompt === null) return;
     const mapping = this.#store.findThreadChatMapping(threadId);
     await this.#observeDesktopPrompt({
       sessionId: threadId,
@@ -623,12 +725,40 @@ export class DesktopOutboundOrchestrator {
   }
 
   start(): void {
+    this.#scheduleProjectAppearanceRepair();
+    this.#scheduleSuspiciousNameRepair();
     this.#scheduleExistingTaskReplyReconciliation();
     if (this.#existingTaskTimer !== undefined) return;
     this.#existingTaskTimer = this.#timers.setInterval(() => {
       this.#scheduleExistingTaskReplyReconciliation();
     }, 5_000);
     unrefTimer(this.#existingTaskTimer);
+  }
+
+  #scheduleSuspiciousNameRepair(): void {
+    if (this.#compatibility.mode !== "full" || this.#threadReader === null) return;
+    const mappings = this.#store.listActiveThreadChatMappings().filter((mapping) =>
+      hasSuspiciousStoredChatName(mapping.expectedName),
+    );
+    if (mappings.length === 0) return;
+    const repair = (async () => {
+      for (let offset = 0; offset < mappings.length; offset += THREAD_RECONCILIATION_CONCURRENCY) {
+        const batch = mappings.slice(offset, offset + THREAD_RECONCILIATION_CONCURRENCY);
+        await Promise.all(batch.map(async (mapping) => {
+          try {
+            const thread = normalizeThread(await this.#threadReader!.readThread(mapping.threadId, false));
+            await this.#groups.reconcileChatName(threadSummary(
+              thread,
+              mapping.expectedName?.startsWith("[已归档] ") ?? false,
+            ));
+          } catch (error) {
+            this.#warn(`Codex stored task name repair failed: ${error instanceof Error ? error.message : "unknown error"}`);
+          }
+        }));
+      }
+    })();
+    this.#reconciliations.add(repair);
+    void repair.finally(() => this.#reconciliations.delete(repair));
   }
 
   async close(): Promise<void> {
@@ -650,10 +780,45 @@ export class DesktopOutboundOrchestrator {
   async #refreshProjectNamesForTaskActivity(): Promise<void> {
     if (this.#refreshProjectNames === undefined) return;
     try {
-      await this.#refreshProjectNames();
+      if (await this.#refreshProjectNames()) this.#scheduleProjectAppearanceRepair();
     } catch (error) {
       this.#warn(`Codex project name refresh failed: ${error instanceof Error ? error.message : "unknown error"}`);
     }
+  }
+
+  #scheduleProjectAppearanceRepair(): void {
+    if (
+      this.#projectNameForThread === undefined ||
+      this.#groups.reconcileProjectAppearance === undefined ||
+      this.#projectAppearanceRepair !== undefined
+    ) return;
+    const repair = (async () => {
+      const mappings = this.#store.listActiveThreadChatMappings();
+      for (let offset = 0; offset < mappings.length; offset += THREAD_RECONCILIATION_CONCURRENCY) {
+        const batch = mappings.slice(offset, offset + THREAD_RECONCILIATION_CONCURRENCY);
+        await Promise.all(batch.map(async (mapping) => {
+          const project = this.#projectNameForThread!(mapping.threadId, mapping.cwd)?.trim() || null;
+          if (this.#store.findChatProjectAvatar(mapping.chatId)?.projectKey === projectAvatarIdentity(project)) return;
+          try {
+            await this.#groups.reconcileProjectAppearance!({
+              threadId: mapping.threadId,
+              projectKey: mapping.projectKey,
+              project,
+              thread: mapping.expectedName?.trim() || "Codex 任务",
+              archived: mapping.expectedName?.startsWith("[已归档] ") ?? false,
+            });
+          } catch (error) {
+            this.#warn(`Codex stored project appearance repair failed: ${error instanceof Error ? error.message : "unknown error"}`);
+          }
+        }));
+      }
+    })();
+    this.#projectAppearanceRepair = repair;
+    this.#reconciliations.add(repair);
+    void repair.finally(() => {
+      if (this.#projectAppearanceRepair === repair) this.#projectAppearanceRepair = undefined;
+      this.#reconciliations.delete(repair);
+    });
   }
 
   #scheduleThreadMetadataReconciliation(threadId: string): void {
@@ -748,8 +913,12 @@ export class DesktopOutboundOrchestrator {
             continue;
           }
           const thread = normalizeThread(await this.#threadReader.readThread(listedThread.id, true));
-          await this.#syncObservedThreadReplies(thread);
-          if (!(thread.turns ?? []).some((turn) => turn.status === "inProgress")) {
+          const reconciled = await this.#syncObservedThreadReplies(thread);
+          const awaitingQueuedResult = (thread.turns ?? []).some(turn =>
+            turn.status === "interrupted" && turn.completedAt === null &&
+            uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turn.id}`)) !== null,
+          );
+          if (reconciled && !awaitingQueuedResult && !(thread.turns ?? []).some((turn) => turn.status === "inProgress")) {
             this.#observedTaskUpdates.set(listedThread.id, updatedAt);
           }
         } catch (error) {
@@ -767,6 +936,10 @@ export class DesktopOutboundOrchestrator {
   }
 
   async #recoverPersistedIncompleteReplies(): Promise<void> {
+    // A prior process can finish the remote card and durable outbound intent,
+    // then exit before recording the local card state. Reconcile that certain
+    // outcome before selecting work that still needs remote recovery.
+    this.#store.reconcileCompletedReplyCardStates();
     const processingTurnIds = this.#store.listProcessingReplyTurnIds();
     if (processingTurnIds.length === 0) return;
     const candidates = this.#store.listActiveThreadChatMappings().filter((mapping) =>
@@ -778,26 +951,60 @@ export class DesktopOutboundOrchestrator {
     for (let offset = 0; offset < candidates.length; offset += THREAD_RECONCILIATION_CONCURRENCY) {
       const batch = candidates.slice(offset, offset + THREAD_RECONCILIATION_CONCURRENCY);
       await Promise.all(batch.map(async (mapping) => {
-        const thread = normalizeThread(await this.#threadReader!.readThread(mapping.threadId, false));
-        await this.#syncRolloutProcess(thread);
+        const thread = normalizeThread(await this.#threadReader!.readThread(mapping.threadId, true));
+        await this.#syncObservedThreadReplies(thread);
       }));
     }
   }
 
-  async #syncObservedThreadReplies(thread: DesktopThread): Promise<void> {
-    if (await this.#syncRolloutProcess(thread)) return;
-    const turn = [...(thread.turns ?? [])].sort(
+  async #syncObservedThreadReplies(thread: DesktopThread): Promise<boolean> {
+    if (await this.#syncRolloutProcess(thread)) return true;
+    const turns = [...(thread.turns ?? [])].sort(
       (left, right) => (left.startedAt ?? left.completedAt ?? 0) - (right.startedAt ?? right.completedAt ?? 0),
-    ).at(-1);
-    if (turn === undefined) return;
+    );
+    let reconciled = true;
+    for (const turn of turns) {
+      try {
+        await this.#syncObservedTurnReply(thread, turn);
+      } catch (error) {
+        reconciled = false;
+        this.#warn(`Codex existing task ${thread.id} turn ${turn.id} sync failed: ${error instanceof Error ? error.message : "unknown error"}`);
+      }
+    }
+    return reconciled;
+  }
 
+  async #syncObservedTurnReply(thread: DesktopThread, turn: DesktopTurn): Promise<void> {
+    if (this.#store.findOutboundIntent(`desktop-terminal:${thread.id}:${turn.id}:interrupted`)?.state === "completed") return;
+    this.#bindQueuedInputs(thread.id, turn.id, userMessagesFromItems(turn.items));
     const prompt = textPromptFromItems(turn.items);
     const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${turn.id}`);
-    if (turn.status === "inProgress") {
-      const origin = uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turn.id}`));
+    const recoveryBoundary = this.#store.findThreadChatMapping(thread.id)?.state === "active" &&
+      this.#store.findOutboundIntent(`desktop-prompt:${thread.id}:${turn.id}`) !== null
+      ? this.#observerStartedAt - INCOMPLETE_REPLY_RECOVERY_WINDOW_SECONDS
+      : this.#observerStartedAt;
+    const recent = (turn.startedAt ?? turn.completedAt ?? 0) >= recoveryBoundary;
+    if (prompt !== null && recent && this.#store.findOutboundIntent(`feishu-origin:${turn.id}`) === null) {
+      const event: HookEnvelope = { sessionId: thread.id, turnId: turn.id, cwd: thread.cwd, prompt, event: "UserPromptSubmit", model: null, lastAssistantMessage: null, stopHookActive: false };
+      await this.#recordPrompt(event);
+      const chatId = await this.#chatForDesktopPrompt(thread.id);
+      if (chatId !== null) await this.#sendDeferredRequest(event, chatId);
+      await this.#syncAdditionalRolloutInputs(thread.id, turn.id, turn.items.flatMap((item) => {
+        if (item.type !== "userMessage") return [];
+        const text = item.content.map((part) => part.text).join("\n");
+        if (isInjectedCodexContextMessage(text) || text.trim().length === 0) return [];
+        return [{ id: item.id ?? null, text, feishuOrigin: item.clientId?.startsWith("feishu:") ?? false }];
+      }));
+    }
+    const origin = uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turn.id}`));
+    // A desktop-owned unfinished turn is persisted as interrupted while it
+    // runs. Only a real completion timestamp/event makes that status terminal.
+    // Queue consumption proves receipt, not a live running/stopped state.
+    const awaitingDesktopResult = origin !== null && turn.status === "interrupted" && turn.completedAt === null;
+    if (turn.status === "inProgress" || awaitingDesktopResult) {
       try {
         if (origin !== null && origin.threadId === thread.id) {
-          await this.#startUiProcessing(thread.id, turn.id, origin.messageId);
+          await this.#startUiProcessing(thread.id, turn.id, origin.messageId, awaitingDesktopResult ? "waiting-result" : "processing");
         } else if (
           prompt !== null &&
           ((turn.startedAt ?? 0) >= this.#observerStartedAt || processing?.state === "completed")
@@ -813,6 +1020,10 @@ export class DesktopOutboundOrchestrator {
       return;
     }
 
+    if (origin !== null && turn.completedAt !== null && (turn.status === "interrupted" || turn.status === "failed")) {
+      await this.#completeTerminalFailure(thread.id, turn.id, turn.status, turn.error);
+      return;
+    }
     if (turn.status === "failed" && isSafetyReviewError(turn.error)) {
       if ((turn.completedAt ?? 0) >= this.#observerStartedAt || processing?.state === "completed") {
         await this.#completeTerminalFailure(thread.id, turn.id, "failed", turn.error);
@@ -820,7 +1031,8 @@ export class DesktopOutboundOrchestrator {
       return;
     }
     if (turn.status !== "completed" || turn.completedAt === null) return;
-    if (turn.completedAt < this.#observerStartedAt && processing?.state !== "completed") return;
+    if (turn.completedAt < recoveryBoundary && processing?.state !== "completed" &&
+      uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turn.id}`)) === null) return;
     const observationKey = `${thread.id}:${turn.id}`;
     if (this.#observedTaskTurns.has(observationKey)) return;
     if (prompt !== null && turn.completedAt >= this.#observerStartedAt) {
@@ -865,6 +1077,8 @@ export class DesktopOutboundOrchestrator {
     if (observedTurnId === null) return false;
     if (repairedFailures.has(observedTurnId)) return true;
     const turnId = snapshot.retrySourceTurnId ?? observedTurnId;
+    if (this.#store.findOutboundIntent(`desktop-terminal:${thread.id}:${turnId}:interrupted`)?.state === "completed") return true;
+    this.#bindQueuedInputs(thread.id, turnId, snapshot.userMessages);
     await this.#syncAdditionalRolloutInputs(thread.id, turnId, snapshot.userMessages);
     if (this.#store.findOutboundIntent(`desktop-reply:${thread.id}:${turnId}`)?.state === "completed") return true;
 
@@ -874,20 +1088,20 @@ export class DesktopOutboundOrchestrator {
     const processing = this.#store.findOutboundIntent(`desktop-processing:${thread.id}:${turnId}`);
     const discoveredNow = processing?.state !== "completed";
     if (discoveredNow) {
-      if (snapshot.prompt === null) return false;
-      await this.#observeDesktopPrompt({
-        sessionId: thread.id,
-        turnId,
-        cwd: thread.cwd,
-        prompt: snapshot.prompt,
-      });
+      const origin = uiOriginFrom(this.#store.findOutboundIntent(`feishu-origin:${turnId}`));
+      if (origin !== null) {
+        await this.#startUiProcessing(thread.id, turnId, origin.messageId);
+      } else {
+        if (snapshot.prompt === null) return false;
+        await this.#observeDesktopPrompt({ sessionId: thread.id, turnId, cwd: thread.cwd, prompt: snapshot.prompt });
+      }
     }
     const mapping = this.#store.findThreadChatMapping(thread.id);
     if (mapping?.state !== "active") return false;
     const fingerprint = createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
     const key = `${thread.id}:${turnId}`;
     if (this.#observedProcessSnapshots.get(key) === fingerprint) return false;
-    if (!discoveredNow) await this.#ensureRecoveredProcessStream(thread.id, turnId, mapping.chatId);
+    if (!discoveredNow && !this.#uiProcessingTurns.has(key)) await this.#ensureRecoveredProcessStream(thread.id, turnId, mapping.chatId);
     this.#observedProcessSnapshots.set(key, fingerprint);
     await this.#sender.updateProcess({ chatId: mapping.chatId, turnId, summary: snapshot.summary });
     for (const stage of snapshot.stages) await this.#sender.updateProcess({ chatId: mapping.chatId, turnId, stage });
@@ -908,6 +1122,15 @@ export class DesktopOutboundOrchestrator {
       return true;
     }
     return false;
+  }
+
+  #bindQueuedInputs(threadId: string, turnId: string, messages: readonly RolloutUserMessage[]): void {
+    // Bind before suppressing Feishu's mirrored prompt. The queue preserves
+    // clientId, so identical prompts must not bind a different queued input.
+    for (const message of messages) {
+      if (!message.feishuOrigin || !message.clientId?.startsWith("feishu:")) continue;
+      this.#store.bindUiInputTurn({ threadId, turnId, prompt: message.text, messageId: message.clientId.slice("feishu:".length), now: this.#now() });
+    }
   }
 
   async #syncAdditionalRolloutInputs(
@@ -1102,11 +1325,18 @@ export class DesktopOutboundOrchestrator {
     }
   }
 
-  async #startUiProcessing(threadId: string, turnId: string, sourceMessageId: string): Promise<void> {
+  async #startUiProcessing(threadId: string, turnId: string, sourceMessageId: string, state: "processing" | "waiting-result" = "processing"): Promise<void> {
     const mapping = this.#store.findThreadChatMapping(threadId);
     if (mapping?.state !== "active" || this.#sender.updateStage === undefined) return;
     const processingTurnKey = `${threadId}:${turnId}`;
-    if (this.#uiProcessingTurns.has(processingTurnKey)) return;
+    if (this.#uiProcessingTurns.has(processingTurnKey)) {
+      // A later live start may refine a historical "waiting for result" card.
+      const stage = this.#store.findOutboundIntent(`desktop-stage:${turnId}`)?.result;
+      if (state === "processing" && isRecord(stage) && stage.state === "waiting-result") {
+        await this.#sender.updateStage({ chatId: mapping.chatId, turnId, label: "正在处理", state });
+      }
+      return;
+    }
     this.#uiProcessingTurns.add(processingTurnKey);
     const event: HookEnvelope = {
       sessionId: threadId,
@@ -1125,9 +1355,13 @@ export class DesktopOutboundOrchestrator {
         turnId,
         sourceMessageId,
         idempotencyKey: replyIntentKey(event),
+        initialState: state,
       });
       await stream.setStopTurnId?.(turnId);
-      await this.#sender.updateStage!({ chatId: mapping.chatId, turnId, label: "正在处理" });
+      await this.#sender.updateStage!({ chatId: mapping.chatId, turnId,
+        label: state === "waiting-result" ? "已接收，等待结果（实时状态待确认）" : "正在处理",
+        ...(state === "processing" ? {} : { state }),
+      });
       return {};
     };
     try {

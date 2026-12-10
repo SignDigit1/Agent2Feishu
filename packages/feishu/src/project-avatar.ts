@@ -8,7 +8,10 @@ import { deflateSync } from "node:zlib";
 
 const SIZE = 256;
 const AVATAR_STYLE_VERSION = "project-name-v1";
-const UNASSOCIATED_PROJECT = `${AVATAR_STYLE_VERSION}:unassociated`;
+// Keep project identities stable while forcing one refresh of the old
+// "未关联" image. Codex presents projectless tasks under the visible "最近"
+// section, so the matching Feishu avatar should use that same label.
+const UNASSOCIATED_PROJECT = "project-name-v2:recent";
 const execFileAsync = promisify(execFile);
 
 export interface AgentAvatarBadge {
@@ -205,7 +208,7 @@ function renderAgentBadgeSvg(agentBadge?: AgentAvatarBadge | null): string {
 }
 
 export function projectAvatarSvg(project: string | null, agentBadge?: AgentAvatarBadge | null): string {
-  const name = project?.trim() || "未关联";
+  const name = project?.trim() || "最近";
   const background = backgroundColor(project);
   const fill = `rgb(${background[0]},${background[1]},${background[2]})`;
   const { fontSize, lines } = projectNameLayout(name);

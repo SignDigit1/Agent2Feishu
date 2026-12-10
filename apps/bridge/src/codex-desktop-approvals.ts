@@ -15,6 +15,10 @@ import {
   type DesktopIpcRequest,
 } from "./codex-desktop-ipc.js";
 import { DesktopIpcFrameDecoder } from "./codex-desktop-ipc-framing.js";
+import {
+  reduceDesktopApprovalStreamChange,
+  type DesktopApprovalStreamState,
+} from "./desktop-approval-stream.js";
 
 type RequestId = string | number;
 type RecordValue = Record<string, unknown>;
@@ -26,6 +30,7 @@ export const MAX_SNAPSHOT_FRAME_BYTES = 256 * 1_048_576;
 export const APPROVAL_FOLLOW_SETTLE_MS = 250;
 export const APPROVAL_SNAPSHOT_TIMEOUT_MS = 30_000;
 export const APPROVAL_DISCOVERY_BATCH_SIZE = 50;
+export const APPROVAL_SNAPSHOT_RECOVERY_LIMIT = 20;
 
 export interface DesktopApprovalRequest {
   id: RequestId;
@@ -396,6 +401,8 @@ class PersistentDesktopApprovalSubscription implements DesktopApprovalSubscripti
   readonly #loadQueue: string[] = [];
   readonly #queuedLoads = new Set<string>();
   readonly #followSettleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #streamStateByThread = new Map<string, DesktopApprovalStreamState>();
+  readonly #snapshotResyncPending = new Set<string>();
   #socket: net.Socket | null = null;
   #clientId: string | null = null;
   #initializeId: string | null = null;
@@ -504,6 +511,8 @@ class PersistentDesktopApprovalSubscription implements DesktopApprovalSubscripti
     this.#followSettleTimers.clear();
     this.#owners.clear();
     this.#ownerMisses.clear();
+    this.#streamStateByThread.clear();
+    this.#snapshotResyncPending.clear();
     this.#scheduleReconnect();
   }
 
@@ -554,18 +563,28 @@ class PersistentDesktopApprovalSubscription implements DesktopApprovalSubscripti
     if (message.type !== "broadcast" || message.method !== "thread-stream-state-changed" || !isRecord(message.params)) return;
     const threadId = nonEmptyString(message.params.conversationId);
     const ownerClientId = nonEmptyString(message.sourceClientId);
-    if (threadId === null || ownerClientId === null || !this.#desiredThreadIds().has(threadId) || !isRecord(message.params.change) || message.params.change.type !== "snapshot") return;
-    const state = isRecord(message.params.change.conversationState) ? message.params.change.conversationState : null;
-    const raw = state !== null && Array.isArray(state.requests) ? state.requests : [];
+    if (threadId === null || ownerClientId === null || !this.#desiredThreadIds().has(threadId) || !isRecord(message.params.change)) return;
+    const reduced = reduceDesktopApprovalStreamChange(this.#streamStateByThread.get(threadId), ownerClientId, message.params.change);
+    if (reduced.status === "ignored") return;
+    if (reduced.status === "resync") {
+      this.#requestSnapshot(threadId);
+      return;
+    }
+    const raw = reduced.state.requests;
     this.#owners.set(threadId, ownerClientId);
     this.#ownerMisses.delete(threadId);
-    const settleTimer = this.#followSettleTimers.get(threadId);
-    if (settleTimer !== undefined) clearTimeout(settleTimer);
-    this.#followSettleTimers.delete(threadId);
-    this.#queuedLoads.delete(threadId);
-    const queueIndex = this.#loadQueue.indexOf(threadId);
-    if (queueIndex >= 0) this.#loadQueue.splice(queueIndex, 1);
-    if (this.#loadInFlight?.threadId === threadId) this.#finishLoad(threadId);
+    this.#streamStateByThread.set(threadId, reduced.state);
+    if (reduced.source === "snapshot") {
+      this.#snapshotResyncPending.delete(threadId);
+      const settleTimer = this.#followSettleTimers.get(threadId);
+      if (settleTimer !== undefined) clearTimeout(settleTimer);
+      this.#followSettleTimers.delete(threadId);
+      this.#queuedLoads.delete(threadId);
+      const queueIndex = this.#loadQueue.indexOf(threadId);
+      if (queueIndex >= 0) this.#loadQueue.splice(queueIndex, 1);
+      if (this.#loadInFlight?.threadId === threadId) this.#finishLoad(threadId);
+    }
+    if (!reduced.requestsChanged) return;
     const snapshot: DesktopApprovalSnapshot = {
       ownerClientId,
       requests: raw.flatMap((value) => {
@@ -574,6 +593,18 @@ class PersistentDesktopApprovalSubscription implements DesktopApprovalSubscripti
       }),
     };
     this.#queueWork(() => this.#options.onSnapshot(threadId, snapshot));
+  }
+
+  #requestSnapshot(threadId: string): void {
+    if (this.#clientId === null || this.#snapshotResyncPending.has(threadId)) return;
+    this.#snapshotResyncPending.add(threadId);
+    this.#write({
+      type: "broadcast",
+      method: "thread-stream-following-changed",
+      sourceClientId: this.#clientId,
+      version: 1,
+      params: { conversationId: threadId, hostId: this.#options.hostId, following: true },
+    });
   }
 
   #beginDiscovery(): void {
@@ -606,9 +637,14 @@ class PersistentDesktopApprovalSubscription implements DesktopApprovalSubscripti
   #finishDiscovery(desiredAtStart: Set<string>): void {
     this.#discoveryTimer = null;
     this.#discoveryActive = false;
-    const desiredNow = this.#desiredThreadIds();
-    for (const [threadId, ownerClientId] of this.#discoveredOwners) {
-      if (!desiredNow.has(threadId)) continue;
+    const desiredOrder = this.#options.listThreadIds();
+    const desiredNow = new Set(desiredOrder);
+    // Discovery responses can arrive in any order. Follow in mapping-recency
+    // order so the task the user is actively working in gets the first
+    // complete-history recovery slot instead of waiting behind old tasks.
+    for (const threadId of desiredOrder) {
+      const ownerClientId = this.#discoveredOwners.get(threadId);
+      if (ownerClientId === undefined) continue;
       this.#ownerMisses.delete(threadId);
       if (this.#owners.get(threadId) === ownerClientId) continue;
       this.#owners.set(threadId, ownerClientId);
@@ -619,6 +655,8 @@ class PersistentDesktopApprovalSubscription implements DesktopApprovalSubscripti
         this.#unfollow(threadId);
         this.#owners.delete(threadId);
         this.#ownerMisses.delete(threadId);
+        this.#streamStateByThread.delete(threadId);
+        this.#snapshotResyncPending.delete(threadId);
         this.#queueWork(() => this.#options.onUnavailable(threadId));
         continue;
       }
@@ -631,6 +669,8 @@ class PersistentDesktopApprovalSubscription implements DesktopApprovalSubscripti
       this.#unfollow(threadId);
       this.#owners.delete(threadId);
       this.#ownerMisses.delete(threadId);
+      this.#streamStateByThread.delete(threadId);
+      this.#snapshotResyncPending.delete(threadId);
       this.#queueWork(() => this.#options.onUnavailable(threadId));
     }
     this.#discoveryRequests.clear();
@@ -676,10 +716,18 @@ class PersistentDesktopApprovalSubscription implements DesktopApprovalSubscripti
     this.#queuedLoads.delete(threadId);
     const index = this.#loadQueue.indexOf(threadId);
     if (index >= 0) this.#loadQueue.splice(index, 1);
+    this.#streamStateByThread.delete(threadId);
+    this.#snapshotResyncPending.delete(threadId);
   }
 
   #enqueueLoad(threadId: string): void {
     if (!this.#owners.has(threadId) || this.#queuedLoads.has(threadId) || this.#loadInFlight?.threadId === threadId) return;
+    // Every mapped task remains followed and therefore receives future live
+    // approval snapshots. Bound only the expensive startup fallback that asks
+    // desktop for an entire historical transcript; hundreds of those can
+    // otherwise delay the active task by minutes and consume large amounts of
+    // memory after a reconnect.
+    if (!this.#options.listThreadIds().slice(0, APPROVAL_SNAPSHOT_RECOVERY_LIMIT).includes(threadId)) return;
     this.#queuedLoads.add(threadId);
     this.#loadQueue.push(threadId);
     this.#drainLoads();

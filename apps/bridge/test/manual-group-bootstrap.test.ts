@@ -39,7 +39,6 @@ async function harness() {
   });
   const onMessage = vi.fn(async () => ({ accepted: true as const, state: "started" as const, threadId: "thr-new", turnId: "turn-new" }));
   const refreshProjectNames = vi.fn(async () => false);
-  const nameForThread = vi.fn((threadId: string) => threadId === "thr-platform" ? "管理平台" : null);
   const listProjects = vi.fn(() => [
     { id: "project-voice", name: "VoiceApp", rootPaths: ["/workspace/VoiceApp"] },
     { id: "project-platform", name: "管理平台", rootPaths: ["/workspace/IflvizManagementPlatformWeb"] },
@@ -49,7 +48,7 @@ async function harness() {
     codex: { startThread, listThreads },
     inbound: { onMessage },
     sendCard,
-    projectNames: { refresh: refreshProjectNames, nameForThread, listProjects },
+    projectNames: { refresh: refreshProjectNames, listProjects },
     now: () => 10_000,
   });
   const message = { eventId: "evt-first", messageId: "om-first", chatId: "oc-manual", senderOpenId: "ou-owner", text: "实现登录页", mentionedBot: false, createdAt: 9_000, attachments: [] };
@@ -79,6 +78,21 @@ describe("ManualGroupBootstrap", () => {
     expect(onMessage).toHaveBeenCalledWith(message, { freshThreadId: "thr-new" });
     await bootstrap.onCardAction({ chatId: message.chatId, requestRef: projectAction!.requestRef, projectRef: projectAction!.projectRef });
     expect(startThread).toHaveBeenCalledTimes(1);
+    store.close();
+  });
+
+  it("offers only Recent when Codex has no configured workspace", async () => {
+    const { store, sendCard, listThreads, listProjects, bootstrap, message } = await harness();
+    listProjects.mockReturnValueOnce([]);
+
+    await bootstrap.onMessage(message);
+
+    const serialized = JSON.stringify(sendCard.mock.calls[0]?.[0].card);
+    expect(serialized).toContain("最近");
+    expect(serialized).not.toContain("VoiceApp");
+    expect(serialized).not.toContain("JZApp_WEB");
+    expect(serialized).not.toContain("harness");
+    expect(listThreads).not.toHaveBeenCalled();
     store.close();
   });
 
@@ -112,7 +126,7 @@ describe("ManualGroupBootstrap", () => {
     expect(sendCard).toHaveBeenCalledTimes(2);
     expect(sendCard.mock.calls[0]?.[0].idempotencyKey).toBe(sendCard.mock.calls[1]?.[0].idempotencyKey);
     const actions = sendCard.mock.calls[0]?.[0].card.body.elements.flatMap((element) => element.tag === "button" && Array.isArray(element.behaviors) ? element.behaviors as Array<{ value: { requestRef: string; projectRef: string } }> : []);
-    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).toContain("不关联项目");
+    expect(JSON.stringify(sendCard.mock.calls[0]?.[0].card)).toContain("最近");
     const noProject = actions?.find((action) => action.value.projectRef === "recent")?.value;
 
     await bootstrap.onCardAction({ chatId: message.chatId, requestRef: noProject!.requestRef, projectRef: "recent" });

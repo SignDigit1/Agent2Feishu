@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -194,4 +195,55 @@ export function rebindChainedConversationInStore(
     expectedName: event.title ?? existing.expectedName,
   });
   return { chatId: existing.chatId };
+}
+
+/**
+ * Lists previous conversation IDs previously bound to the same Feishu group
+ * (newest first), excluding `deletedConversationId`, so inbound wake-ups can
+ * fall back to the surviving original conversation if a chained one was deleted.
+ */
+interface ReadonlySqliteStatement<TResult> {
+  get(...params: unknown[]): TResult | undefined;
+  all(...params: unknown[]): TResult[];
+}
+
+interface ReadonlySqliteDatabase {
+  prepare<TResult>(sql: string): ReadonlySqliteStatement<TResult>;
+  close(): void;
+}
+
+function loadBetterSqlite3(): new (
+  filename: string,
+  options?: { readonly?: boolean },
+) => ReadonlySqliteDatabase {
+  const loader = typeof require === "function" ? require : createRequire(import.meta.url);
+  return loader("better-sqlite3") as new (
+    filename: string,
+    options?: { readonly?: boolean },
+  ) => ReadonlySqliteDatabase;
+}
+
+export function findPreviousGroupConversations(
+  databasePath: string,
+  deletedConversationId: string,
+): string[] {
+  let db: ReadonlySqliteDatabase | undefined;
+  try {
+    const DatabaseCtor = loadBetterSqlite3();
+    db = new DatabaseCtor(databasePath, { readonly: true });
+    const current = db
+      .prepare<{ chat_id: string }>("SELECT chat_id FROM chats WHERE thread_id = ? ORDER BY id DESC LIMIT 1")
+      .get(deletedConversationId);
+    if (!current) return [];
+    const rows = db
+      .prepare<{ thread_id: string }>(
+        "SELECT thread_id FROM chats WHERE chat_id = ? AND thread_id != ? ORDER BY id DESC",
+      )
+      .all(current.chat_id, deletedConversationId);
+    return rows.map((row) => row.thread_id);
+  } catch {
+    return [];
+  } finally {
+    db?.close();
+  }
 }

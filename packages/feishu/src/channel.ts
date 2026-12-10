@@ -11,12 +11,13 @@ import {
 } from "@larksuiteoapi/node-sdk";
 
 import { admitMessage, type ActiveChatMappingLookup } from "./policy.js";
+import { feishuHttpInstance, feishuHttpsAgent } from "./network.js";
 
 const TWELVE_HOURS_MS = 12 * 60 * 60 * 1_000;
 
 export type FeishuChannelTransportEvent = "message" | "cardAction" | "botLeave";
 export type FeishuChannelStatusEvent = "reconnecting" | "reconnected" | "error";
-type Listener = (payload: unknown) => void | Promise<void>;
+type Listener = (payload: unknown) => unknown | Promise<unknown>;
 
 export interface FeishuChannelTransport {
   register(event: FeishuChannelTransportEvent, listener: Listener): void;
@@ -59,7 +60,7 @@ export class FeishuDedupCollisionError extends Error {
 
 export interface FeishuChannelHandlers {
   message?: (message: InboundFeishuMessage) => void | Promise<void>;
-  cardAction?: (action: FeishuCardAction) => void | Promise<void>;
+  cardAction?: (action: FeishuCardAction) => unknown | Promise<unknown>;
   botLeave?: (event: FeishuBotLeave) => void | Promise<void>;
   connectionStatus?: (status: FeishuConnectionStatus) => void;
 }
@@ -171,6 +172,8 @@ class OfficialFeishuChannelTransport implements FeishuChannelTransport {
   constructor(credentials: { appId: string; appSecret: string }) {
     this.#client = new WSClient({
       ...credentials,
+      httpInstance: feishuHttpInstance,
+      agent: feishuHttpsAgent,
       loggerLevel: LoggerLevel.error,
       onReconnecting: () => {
         const attempt = this.#client.getConnectionStatus().reconnectAttempts;
@@ -221,7 +224,7 @@ export class FeishuChannelAdapter {
   readonly #now: () => number;
   readonly #deliveryClaims = new Map<string, DeliveryClaim>();
   readonly #chatTails = new Map<string, Promise<void>>();
-  readonly #callbacks = new Set<Promise<void>>();
+  readonly #callbacks = new Set<Promise<unknown>>();
   #connectPromise: Promise<void> | undefined;
   #accepting = true;
   #closePromise: Promise<void> | undefined;
@@ -279,8 +282,8 @@ export class FeishuChannelAdapter {
     await this.#transport.start();
   }
 
-  #trackCallback(callback: () => Promise<void>): Promise<void> {
-    if (!this.#accepting) return Promise.resolve();
+  #trackCallback<T>(callback: () => Promise<T>): Promise<T | undefined> {
+    if (!this.#accepting) return Promise.resolve(undefined);
     const work = callback();
     this.#callbacks.add(work);
     void work.finally(() => this.#callbacks.delete(work)).catch(() => undefined);
@@ -330,6 +333,7 @@ export class FeishuChannelAdapter {
     });
     if (!admission.accepted) return;
     const parentMessageId = requiredString(raw.message.parent_id);
+    if (parentMessageId !== null) message.parentMessageId = parentMessageId;
     if (parentMessageId !== null && this.#options.resolveQuotedMessage !== undefined) {
       try {
         const quotedText = await this.#options.resolveQuotedMessage(parentMessageId);
@@ -345,7 +349,7 @@ export class FeishuChannelAdapter {
     });
   }
 
-  async #onCardAction(payload: unknown): Promise<void> {
+  async #onCardAction(payload: unknown): Promise<unknown> {
     if (!this.#accepting) return;
     const raw = unwrapEvent(payload);
     if (raw === null) return;
@@ -374,8 +378,9 @@ export class FeishuChannelAdapter {
     ) {
       return;
     }
-    await this.#dispatchOnce([`event:${eventId}`], normalized.chatId, async () => {
-      await this.#options.handlers?.cardAction?.({
+    let response: unknown;
+    const dispatch = () => this.#dispatchOnce([`event:${eventId}`], normalized.chatId, async () => {
+      response = await this.#options.handlers?.cardAction?.({
         eventId,
         chatId: normalized.chatId,
         messageId: normalized.messageId,
@@ -385,6 +390,16 @@ export class FeishuChannelAdapter {
         createdAt,
       });
     });
+    if (isRecord(actionValue) && actionValue.action === "stop") {
+      // Acknowledge the click before IPC/network work. The interaction-token
+      // update commits the result asynchronously; waiting here keeps Feishu's
+      // interaction open while the handler tries to replace the same card.
+      const work = this.#trackCallback(dispatch);
+      void work.catch((error) => this.#options.handlers?.connectionStatus?.({ type: "error", error }));
+      return;
+    }
+    await dispatch();
+    return response;
   }
 
   async #onBotLeave(payload: unknown): Promise<void> {

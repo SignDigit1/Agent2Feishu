@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -8,8 +8,10 @@ import { CodexAppServer } from "@codex-feishu/codex/app-server";
 import { probeCompatibility } from "@codex-feishu/codex/compatibility";
 import { SyncStore } from "@codex-feishu/core/store";
 import { FeishuGroups, createOfficialFeishuGroupApi } from "@codex-feishu/feishu/groups";
-import { FeishuChannelAdapter } from "@codex-feishu/feishu/channel";
+import { FeishuChannelAdapter, prependQuotedFeishuMessage } from "@codex-feishu/feishu/channel";
+import { feishuHttpInstance } from "@codex-feishu/feishu/network";
 import { renderApprovalTerminalCard, type ApprovalTerminalStatus } from "@codex-feishu/feishu/cards/approval-card";
+import { renderReplyCard } from "@codex-feishu/feishu/cards/reply-card";
 import {
   cleanupAbandonedAttachments,
   cleanupAttachments,
@@ -51,8 +53,11 @@ import {
   createOfficialFeishuHistoryApi,
   createOfficialFeishuQuotedMessageResolver,
 } from "./feishu-history-poller.js";
+import { FeishuInboundHealthMonitor } from "./feishu-inbound-health.js";
+import { FeishuMessageInbox } from "./feishu-message-inbox.js";
+import { CodexDesktopQueueDelivery } from "./codex-desktop-queue.js";
+import { CodexDesktopControlDelivery } from "./codex-desktop-control.js";
 import {
-  CodexDesktopIpcDelivery,
   type DesktopIpcDeliveryRequest,
   type DesktopIpcDeliveryResult,
   type DesktopIpcInterruptResult,
@@ -150,9 +155,11 @@ export interface ProductionBridgeOptions {
   createChannel?(input: ConstructorParameters<typeof FeishuChannelAdapter>[0]): Pick<FeishuChannelAdapter, "connect" | "close">;
   createHistoryPoller?(input: ConstructorParameters<typeof FeishuHistoryPoller>[0]): Pick<FeishuHistoryPoller, "start" | "close">;
   uiDelivery?: {
+    usesThreadQueue?: boolean;
     send(input: DesktopIpcDeliveryRequest): Promise<DesktopIpcDeliveryResult>;
     interrupt?(threadId: string, expectedTurnId: string): Promise<DesktopIpcInterruptResult>;
   };
+  wakeDesktopThread?(threadId: string): Promise<void>;
   desktopApprovalIpc?: DesktopApprovalIpc;
   desktopApprovalPollIntervalMs?: number;
   projectNames?: ProjectNameResolver;
@@ -166,6 +173,19 @@ export interface InstalledBridgeOptions {
   codexCommand?: string;
 }
 
+const BUNDLED_CODEX_COMMANDS = [
+  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+  "/Applications/ChatGPT.app/Contents/Resources/codex",
+] as const;
+
+export function resolveInstalledCodexCommand(
+  configuredCommand = process.env.CODEX_FEISHU_CODEX_COMMAND,
+  pathExists: (candidate: string) => boolean = existsSync,
+): string {
+  if (configuredCommand !== undefined && configuredCommand.trim().length > 0) return configuredCommand;
+  return BUNDLED_CODEX_COMMANDS.find(pathExists) ?? "codex";
+}
+
 /** Loads only the non-secret bot id from disk; all credentials remain in Keychain. */
 export async function startInstalledBridge(options: InstalledBridgeOptions = {}): Promise<RunningBridge> {
   const paths = options.paths ?? bridgeRuntimePaths();
@@ -175,8 +195,7 @@ export async function startInstalledBridge(options: InstalledBridgeOptions = {})
   const credentials = await new CredentialManager(credentialStore).readActive();
   const config = JSON.parse(await readFile(path.join(paths.applicationSupportDirectory, "config.json"), "utf8")) as { botOpenId?: unknown };
   if (typeof config.botOpenId !== "string" || config.botOpenId.trim() === "") throw new Error("Missing configured bot Open ID");
-  const bundledCodex = "/Applications/ChatGPT.app/Contents/Resources/codex";
-  const codexCommand = options.codexCommand ?? process.env.CODEX_FEISHU_CODEX_COMMAND ?? (existsSync(bundledCodex) ? bundledCodex : "codex");
+  const codexCommand = options.codexCommand ?? resolveInstalledCodexCommand();
   const notificationMode = await readNotificationMode(paths.applicationSupportDirectory);
   return (options.startProductionBridge ?? startProductionBridge)({
     installationNonce: credentials.installNonce,
@@ -190,7 +209,12 @@ export async function startInstalledBridge(options: InstalledBridgeOptions = {})
       appSecret: credentials.appSecret,
     }),
     paths,
-    startAppServer: () => CodexAppServer.start({ command: codexCommand }),
+    startAppServer: () => {
+      const socketPath = path.join(homedir(), ".codex", "app-server-control", "app-server-control.sock");
+      return CodexAppServer.start({ command: codexCommand, experimentalApi: true,
+        ...(existsSync(socketPath) ? { socketPath } : {}),
+      });
+    },
   });
 }
 
@@ -263,6 +287,10 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   let unsubscribe: (() => void) | undefined;
   let channel: Pick<FeishuChannelAdapter, "connect" | "close"> | undefined;
   let historyPoller: Pick<FeishuHistoryPoller, "start" | "close"> | undefined;
+  let inboundHealth: FeishuInboundHealthMonitor | undefined;
+  let messageInbox: FeishuMessageInbox | undefined;
+  let channelWatchdog: ReturnType<typeof setInterval> | undefined;
+  let channelRecovery: Promise<void> | undefined;
   let running: RunningBridge | undefined;
   let acceptingNotifications = true;
   let approvalManager: ApprovalManager | undefined;
@@ -275,16 +303,23 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   const closeDependencies = async (): Promise<void> => {
     cleanup ??= (async () => {
       const failures: unknown[] = [];
+      acceptingNotifications = false;
       const collect = async (operation: () => unknown | Promise<unknown>) => {
         const [result] = await Promise.allSettled([Promise.resolve().then(operation)]);
         if (result?.status === "rejected") failures.push(result.reason);
       };
+      if (channelWatchdog !== undefined) {
+        clearInterval(channelWatchdog);
+        channelWatchdog = undefined;
+      }
       // Keep App Server/Store teardown deterministic even if the official
       // WebSocket close reports an error after it has stopped acceptance.
       await collect(() => historyPoller?.close());
       await collect(() => desktopApprovalWatcher?.close());
+      await collect(() => channelRecovery);
       await collect(() => channel?.close());
-      acceptingNotifications = false;
+      await collect(() => messageInbox?.close());
+      await collect(() => inboundHealth?.close());
       await collect(() => unsubscribe?.());
       await Promise.allSettled([...notificationHandlers]);
       await collect(() => taskSettings?.close());
@@ -300,7 +335,10 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
   };
   try {
     await databaseMaintenance.initial;
-    appServer = await (options.startAppServer ?? (() => CodexAppServer.start()))();
+    const warn = options.warn ?? ((message: string) => process.stderr.write(`${message}\n`));
+    inboundHealth = new FeishuInboundHealthMonitor({ runDirectory: paths.runDirectory, warn });
+    await inboundHealth.start();
+    appServer = await (options.startAppServer ?? (() => CodexAppServer.start({ experimentalApi: true })))();
     // JSON-RPC request ids are only unique within this App Server connection.
     const approvalConnectionId = (options.createApprovalConnectionId ?? randomUUID)();
     const compatibility = await (options.probeCompatibility ?? ((server) => probeCompatibility({ appServer: server })))(appServer);
@@ -312,8 +350,49 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       compatibility.mode === "full"
         ? {
             readThread: async (threadId, includeTurns = false) => {
-              const response = await appServer!.readThread(threadId, includeTurns);
-              return { thread: desktopThread(response.thread, projectNames.nameForThread(response.thread.id)) };
+              const response = await appServer!.readThread(threadId, false);
+              if (includeTurns) {
+                if ((response.thread as CodexThread & { historyMode?: string }).historyMode === "paginated") {
+                  const turns: CodexThread["turns"] = [];
+                  let cursor: string | null = null;
+                  const since = Math.floor(Date.now() / 1_000) - 60 * 60;
+                  const needsQueuedReply = (turn: CodexThread["turns"][number]): boolean => {
+                    const clientIds = turn.items.flatMap(item => item.type === "userMessage" && item.clientId?.startsWith("feishu:") ? [item.clientId] : []);
+                    if (clientIds.length === 0 && store.findOutboundIntent(`feishu-origin:${turn.id}`) === null) return false;
+                    return [turn.id, ...clientIds].some(id => store.findReplyCardDeliveries(id).some(card =>
+                      card.streamState === "processing" || card.streamState === "queued" || card.streamState === "waiting-result",
+                    ));
+                  };
+                  do {
+                    const page = await appServer!.listTurns({ threadId, cursor, limit: 20, sortDirection: "desc", itemsView: "summary" });
+                    // Completion time, not start time, determines freshness.
+                    // A known unfinished queue card is also read outside that
+                    // window so a long-running/missed conclusion can close it.
+                    turns.push(...page.data.filter(turn => (turn.completedAt ?? turn.startedAt ?? 0) >= since || needsQueuedReply(turn)));
+                    cursor = page.nextCursor;
+                    if (page.data.length > 0 && page.data.every(turn =>
+                      (turn.completedAt ?? turn.startedAt ?? 0) < since && !needsQueuedReply(turn),
+                    )) break;
+                  } while (cursor !== null);
+                  // Summary pages include only the first user message. Read
+                  // item pages for recent turns to retain steering messages
+                  // without retaining command outputs or full thread history.
+                  for (const turn of turns) {
+                    const users: typeof turn.items = [];
+                    let itemCursor: string | null = null;
+                    do {
+                      const page = await appServer!.listItems({ threadId, turnId: turn.id, cursor: itemCursor, limit: 50, sortDirection: "asc" });
+                      users.push(...page.data.flatMap(({ item }) => item.type === "userMessage" ? [item] : []));
+                      itemCursor = page.nextCursor;
+                    } while (itemCursor !== null);
+                    turn.items = [...users, ...turn.items.filter((item) => item.type !== "userMessage")];
+                  }
+                  response.thread.turns = turns;
+                } else {
+                  response.thread.turns = (await appServer!.readThread(threadId, true)).thread.turns;
+                }
+              }
+              return { thread: desktopThread(response.thread, projectNames.nameForThread(response.thread.id, response.thread.cwd)) };
             },
             listThreads: async (input) => {
               const response = await appServer!.listThreads({
@@ -326,13 +405,13 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
                 useStateDbOnly: true,
               });
               return {
-                data: response.data.map((thread) => desktopThread(thread, projectNames.nameForThread(thread.id))),
+                data: response.data.map((thread) => desktopThread(thread, projectNames.nameForThread(thread.id, thread.cwd))),
                 nextCursor: response.nextCursor,
               };
             },
           }
         : null;
-    const client = (options.createClient ?? ((credentials) => new Client({ ...credentials, logger: SILENT_SDK_LOGGER })))(options.credentials);
+    const client = (options.createClient ?? ((credentials) => new Client({ ...credentials, httpInstance: feishuHttpInstance, logger: SILENT_SDK_LOGGER })))(options.credentials);
     const attachmentRoot = path.join(paths.applicationSupportDirectory, "attachments");
     const fetchAttachment = createOfficialAttachmentResourceFetcher(client);
     await cleanupAbandonedAttachments(attachmentRoot);
@@ -400,15 +479,54 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       groups,
       sender,
       refreshProjectNames: () => projectNames.refresh(),
+      projectNameForThread: (threadId, cwd) => projectNames.nameForThread(threadId, cwd),
       installationNonce: options.installationNonce,
       runDirectory: paths.runDirectory,
       warn: options.warn,
       onClose: closeDependencies,
     });
-    const uiDelivery = options.uiDelivery ?? new CodexDesktopIpcDelivery();
+    const queueDelivery = new CodexDesktopQueueDelivery({
+      codex: appServer,
+      warn,
+      wakeThread: options.wakeDesktopThread,
+      onQueued: async (input) => {
+        const mapping = store.findThreadChatMapping(input.threadId);
+        if (mapping?.state !== "active") return;
+        const sourceMessageId = input.clientUserMessageId.slice("feishu:".length);
+        const queuedKey = `feishu-queued:${sourceMessageId}`;
+        store.recordOutboundIntent({ idempotencyKey: queuedKey, kind: "feishu-queued-card", payload: { threadId: input.threadId } });
+        const stream = await sender.createReplyStream({ threadId: input.threadId, chatId: mapping.chatId,
+          turnId: input.clientUserMessageId, sourceMessageId,
+          idempotencyKey: queuedKey, initialState: "queued",
+        });
+        await stream.append("");
+        store.completeOutboundIntent(queuedKey);
+      },
+    });
+    const reportControlResult = async (threadId: string, key: string, message: string): Promise<void> => {
+      const mapping = store.findThreadChatMapping(threadId);
+      if (mapping?.state !== "active") return;
+      await sendApprovalCardMessage({ chatId: mapping.chatId, idempotencyKey: key,
+        card: { schema: "2.0", config: { update_multi: true }, header: { template: "blue", title: { tag: "plain_text", content: "输入处理结果" } }, body: { elements: [{ tag: "markdown", content: message }] } },
+      });
+    };
+    const uiDelivery = options.uiDelivery ?? new CodexDesktopControlDelivery({
+      codex: appServer,
+      queue: queueDelivery,
+      inputMode: threadId => store.findThreadModelPreference(threadId)?.inputMode ?? "queue",
+      warn,
+      report: (input, message) => reportControlResult(input.threadId, `feishu-input-control:${input.clientUserMessageId}`, message),
+    });
+    let desktopInputNotBefore: number | undefined;
+    if (uiDelivery.usesThreadQueue) {
+      const cutover = store.recordOutboundIntent({ idempotencyKey: "desktop-queue-cutover:v1", kind: "desktop-queue-cutover", payload: {} });
+      desktopInputNotBefore = cutover.createdAt;
+      store.completeOutboundIntent(cutover.idempotencyKey);
+    }
     const inboundRunner = new InboundRunner({
       store, codex: appServer, compatibility, sender, media, recoveryAuthority: true,
       uiDelivery,
+      desktopInputNotBefore,
       onUiTurnBound: (input) => running!.orchestrator.scheduleUiProcessing(input),
       notice: (notice) => options.warn?.(`Feishu inbound ${notice.reason}`),
     });
@@ -450,10 +568,9 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       return created;
     };
     desktopApprovalWatcher = new CodexDesktopApprovalWatcher({
-      // Owner discovery is the content-free filter: only tasks currently held
-      // by a desktop client proceed to snapshot loading. Do not exclude a task
-      // because of mapping recency or rollout size; either can hide the exact
-      // task that is waiting for approval.
+      // All mapped tasks stay live-followed. The IPC adapter separately bounds
+      // only its expensive complete-history fallback to the most recently
+      // observed mappings, preventing old tasks from delaying a new approval.
       listMappings: () => store.listActiveThreadChatMappings(),
       ipc: desktopApprovalIpc,
       intervalMs: options.desktopApprovalPollIntervalMs,
@@ -475,11 +592,24 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       // by both Feishu transports. The pre-send marker closes the response
       // race; the persisted remote message ID remains the durable fallback.
       if (isDesktopMirrorText(message.text) || store.isDesktopMirrorMessage(message.messageId)) return;
+      if (message.parentMessageId !== undefined) {
+        try {
+          const quote = await resolveQuotedMessage(message.parentMessageId);
+          if (quote !== null && quote.trim().length > 0) message = { ...message, text: prependQuotedFeishuMessage(message.text, quote) };
+        } catch {
+          // Quotation lookup must not swallow the accepted current input.
+        }
+      }
       // The exact mobile control must not create a Codex turn. WebSocket and
       // history fallback deliberately share this single admission target.
       const mapping = store.findActiveThreadByChatId(message.chatId);
       if (mapping === null) {
         if (compatibility.mode === "full") await manualGroupBootstrap.onMessage(message);
+        return;
+      }
+      store.touchThreadObservation(mapping.threadId, message.createdAt);
+      if (message.attachments.length > 0 && store.findThreadModelPreference(mapping.threadId)?.inputMode === "steer") {
+        await reportControlResult(mapping.threadId, `feishu-input-control:feishu:${message.messageId}`, "直接引导暂不支持附件，本条未发送，也未自动排队。请在任务设置切换为“排队”后发送附件。");
         return;
       }
       if (mapping !== null && store.findProjectPolicy(mapping.projectKey) === null) {
@@ -490,6 +620,15 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
         return;
       }
       await inboundRunner.onMessage(message);
+    };
+    messageInbox = new FeishuMessageInbox({ store, deliver: handleInboundMessage, warn });
+    messageInbox.start();
+    const acceptInboundMessage = async (message: Parameters<InboundRunner["onMessage"]>[0]): Promise<void> => {
+      if (isDesktopMirrorText(message.text) || store.isDesktopMirrorMessage(message.messageId)) return;
+      // SQLite commit is the acknowledgement boundary, not Codex IPC/network
+      // completion. Both Feishu transports share the same durable message ID.
+      messageInbox!.accept(message);
+      inboundHealth!.recordInboundMessage();
     };
     unsubscribe = appServer.onNotification((notification) => {
       if (!acceptingNotifications) return;
@@ -516,15 +655,22 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
         },
       ).catch(() => undefined);
     });
-    channel = (options.createChannel ?? ((input) => new FeishuChannelAdapter(input)))({
+    const channelOptions: ConstructorParameters<typeof FeishuChannelAdapter>[0] = {
       appId: options.credentials.appId,
       appSecret: options.credentials.appSecret,
       ownerOpenId: options.ownerOpenId,
       botOpenId: options.botOpenId,
       mappingLookup: store,
-      resolveQuotedMessage,
       handlers: {
-        message: handleInboundMessage,
+        connectionStatus: (status) => {
+          if (status.type === "reconnecting") inboundHealth!.recordWebSocket("reconnecting");
+          else if (status.type === "reconnected") inboundHealth!.recordWebSocket("connected");
+          else {
+            inboundHealth!.recordWebSocket("error");
+            warn("Feishu WebSocket transport reported an error; history recovery remains active");
+          }
+        },
+        message: acceptInboundMessage,
         cardAction: async (action) => {
           const value = action.action as {
             action?: unknown;
@@ -537,6 +683,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
             effort?: unknown;
             serviceTier?: unknown;
             processDisplayMode?: unknown;
+            inputMode?: unknown;
             decision?: unknown;
           };
           if (value?.action === "manual-task-create") {
@@ -556,6 +703,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
           if (value?.action === "task-settings-save") {
             if (typeof value.model !== "string") return;
             if (value.processDisplayMode !== "off" && value.processDisplayMode !== "compact" && value.processDisplayMode !== "detailed") return;
+            if (value.inputMode !== undefined && value.inputMode !== "queue" && value.inputMode !== "steer") return;
             await taskSettings!.save({
               chatId: action.chatId,
               messageId: action.messageId,
@@ -563,6 +711,7 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
               effort: typeof value.effort === "string" ? value.effort : null,
               serviceTier: typeof value.serviceTier === "string" ? value.serviceTier : null,
               processDisplayMode: value.processDisplayMode,
+              ...(value.inputMode === undefined ? {} : { inputMode: value.inputMode }),
             });
             return;
           }
@@ -597,10 +746,15 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
           if (value?.action !== "stop" || typeof value.turnId !== "string") return;
           const mapping = store.findActiveThreadByChatId(action.chatId);
           if (mapping === null) return;
+          const turnRef = createHash("sha256").update(value.turnId).digest("hex");
+          store.appendAuditEvent({ kind: "feishu_stop_requested", threadId: mapping.threadId,
+            details: { turnRef, interactionTokenProvided: action.updateToken !== undefined } });
           const stopped = await inboundRunner.stop(mapping.threadId, value.turnId);
+          let interrupted = stopped.interrupted;
           if (!stopped.interrupted && stopped.reason === "not_bridge_owned") {
             const desktopStop = await uiDelivery.interrupt?.(mapping.threadId, value.turnId);
             if (desktopStop?.status === "interrupted") {
+              interrupted = true;
               await running!.orchestrator.onNotification({
                 method: "turn/completed",
                 params: {
@@ -610,10 +764,29 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
               });
             }
           }
+          const alreadyInterrupted = store.findOutboundIntent(`desktop-terminal:${mapping.threadId}:${value.turnId}:interrupted`)?.state === "completed";
+          if (!interrupted && !alreadyInterrupted) {
+            await reportControlResult(mapping.threadId, `feishu-stop-result:${action.eventId}`, "未能确认目标回合已停止：回合可能已结束、发生变更，或控制连接不可用。请查看当前任务；不会改为停止其他回合。");
+          }
+          if ((interrupted || alreadyInterrupted) && action.updateToken !== undefined) {
+            // A button interaction has its own card commit. Commit the stopped
+            // view with its interaction token, just as approval buttons do;
+            // updating the CardKit entity alone does not complete that view.
+            await updateApprovalCardByActionToken({
+              token: action.updateToken,
+              card: renderReplyCard({ state: "interrupted", body: "任务已中断。", footer: {}, streamingMode: false }),
+            });
+          }
+          store.appendAuditEvent({ kind: "feishu_stop_finished", threadId: mapping.threadId,
+            details: { turnRef, interrupted, alreadyInterrupted,
+              interactionCardUpdated: (interrupted || alreadyInterrupted) && action.updateToken !== undefined } });
         },
         botLeave: async (event) => { await groups.freezeChatMapping(event.chatId); },
       },
-    });
+    };
+    const createFeishuChannel = (): Pick<FeishuChannelAdapter, "connect" | "close"> =>
+      (options.createChannel ?? ((input) => new FeishuChannelAdapter(input)))(channelOptions);
+    channel = createFeishuChannel();
     if (compatibility.mode === "full") await desktopApprovalWatcher.start();
     const historyApi = createOfficialFeishuHistoryApi(client);
     historyPoller = (options.createHistoryPoller ?? ((input) => new FeishuHistoryPoller(input)))({
@@ -621,17 +794,46 @@ export async function startProductionBridge(options: ProductionBridgeOptions): P
       botOpenId: options.botOpenId,
       mappingLookup: store,
       listActiveChatIds: () => store.listActiveChatIds(),
+      listChatActivity: () => store.listActiveChatActivity(),
       listMessages: (input) => historyApi.listMessages(input),
-      resolveQuotedMessage,
-      onMessage: handleInboundMessage,
-      warn: options.warn,
+      onMessage: acceptInboundMessage,
+      warn,
+      onHealth: (update) => inboundHealth!.recordHistory(update),
     });
     await channel.connect();
+    inboundHealth.recordWebSocket("connected");
     await historyPoller.start();
+    let lastChannelRecoveryAt = 0;
+    channelWatchdog = setInterval(() => {
+      if (!acceptingNotifications || channelRecovery !== undefined || !inboundHealth!.shouldRestart()) return;
+      const now = Date.now();
+      if (now - lastChannelRecoveryAt < 60_000) return;
+      lastChannelRecoveryAt = now;
+      channelRecovery = (async () => {
+        inboundHealth!.recordWebSocket("reconnecting");
+        const previous = channel;
+        await previous?.close();
+        if (!acceptingNotifications) return;
+        const replacement = createFeishuChannel();
+        channel = replacement;
+        await replacement.connect();
+        inboundHealth!.recordWebSocket("connected");
+        warn("Recovered an unhealthy Feishu inbound connection");
+      })().catch(() => {
+        inboundHealth?.recordWebSocket("error");
+        warn("Unable to recover the Feishu inbound connection; retrying later");
+      }).finally(() => {
+        channelRecovery = undefined;
+      });
+    }, 15_000);
+    channelWatchdog.unref?.();
     return {
       ...running,
       inboundRunner,
       close: async () => {
+        // Accepted messages now outlive their WebSocket acknowledgement. Drain
+        // that handoff while the orchestrator/App Server are still available.
+        await messageInbox?.close();
         // Let Hook IPC/orchestrator finish their ordered close before the
         // fallback dependency cleanup; the latter still runs after failure.
         const primary = await Promise.allSettled([running!.close()]);
@@ -667,7 +869,9 @@ function desktopThread(thread: CodexThread, projectName: string | null = null): 
       ? null
       : { sha: thread.gitInfo.sha, branch: thread.gitInfo.branch, originUrl: thread.gitInfo.originUrl },
     updatedAt: thread.updatedAt,
-    path: thread.path,
+    // Paginated histories retain a legacy path even after JSONL migration.
+    // Their supported read boundary is thread/turns/list, not that path.
+    path: (thread as CodexThread & { historyMode?: string }).historyMode === "paginated" ? null : thread.path,
     turns: thread.turns.map((turn) => ({
       id: turn.id,
       status: turn.status,
@@ -680,6 +884,7 @@ function desktopThread(thread: CodexThread, projectName: string | null = null): 
         } else if (item.type === "userMessage") {
           items.push({
             type: "userMessage",
+            id: item.id,
             clientId: item.clientId,
             content: item.content.flatMap((content) =>
               content.type === "text" ? [{ type: "text" as const, text: content.text }] : [],

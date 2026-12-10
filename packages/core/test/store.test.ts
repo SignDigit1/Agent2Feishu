@@ -121,6 +121,43 @@ describe("SyncStore", () => {
     expect(() => store.listProcessingReplyTurnIds(0)).toThrow(/positive safe integer/u);
   });
 
+  it("reconciles reply cards whose durable desktop reply already completed", () => {
+    // Break caught: a process can complete the visible Feishu mutation and its
+    // durable intent, then exit before marking the local reply-card row.
+    const store = openStore();
+    store.saveReplyCardDelivery({ turnId: "turn-completed", chunkIndex: 0, cardId: "card-completed", messageId: "om-completed" });
+    store.saveReplyCardDelivery({ turnId: "turn-pending", chunkIndex: 0, cardId: "card-pending", messageId: "om-pending" });
+    store.recordOutboundIntent({
+      idempotencyKey: "desktop-reply:thr-1:turn-completed",
+      kind: "desktop-reply",
+      payload: {},
+    });
+    store.completeOutboundIntent("desktop-reply:thr-1:turn-completed", {});
+    store.recordOutboundIntent({
+      idempotencyKey: "desktop-reply:thr-1:turn-pending",
+      kind: "desktop-reply",
+      payload: {},
+    });
+
+    expect(store.reconcileCompletedReplyCardStates()).toBe(1);
+    expect(store.findReplyCardDeliveries("turn-completed")).toEqual([
+      expect.objectContaining({ streamState: "completed" }),
+    ]);
+    expect(store.findReplyCardDeliveries("turn-pending")).toEqual([
+      expect.objectContaining({ streamState: "processing" }),
+    ]);
+    expect(store.reconcileCompletedReplyCardStates()).toBe(0);
+  });
+
+  it("can advance a reply-card sequence above a remote recovery floor", () => {
+    const store = openStore();
+    store.saveReplyCardDelivery({ turnId: "turn-floor", chunkIndex: 0, cardId: "card-floor", messageId: "om-floor" });
+
+    expect(store.claimReplyCardSequence("turn-floor", "card-floor", 1_800_000_000)).toBe(1_800_000_000);
+    expect(store.claimReplyCardSequence("turn-floor", "card-floor", 1_800_000_000)).toBe(1_800_000_001);
+    expect(() => store.claimReplyCardSequence("turn-floor", "card-floor", 0)).toThrow(/positive int32/u);
+  });
+
   it("moves legacy reply cards to a safe sequence range before updating them", () => {
     // Break caught: an installed card has already used remote sequence values,
     // but a restarted bridge allocates sequence 1 from its zeroed local row.
@@ -156,7 +193,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const db = new Database(path, { readonly: true });
-    expect(schemaVersion(db)).toBe(23);
+    expect(schemaVersion(db)).toBe(24);
     expect(tableColumns(db, "approval_rule_commits")).toEqual(expect.arrayContaining([
       "request_ref",
       "approval_generation_ref",
@@ -228,7 +265,7 @@ describe("SyncStore", () => {
     openStores.splice(openStores.indexOf(migrated), 1);
 
     const raw = new Database(path, { readonly: true });
-    expect(raw.pragma("user_version", { simple: true })).toBe(23);
+    expect(raw.pragma("user_version", { simple: true })).toBe(24);
     expect(
       raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hook_deliveries'").get(),
     ).toEqual({ name: "hook_deliveries" });
@@ -1257,12 +1294,15 @@ describe("SyncStore", () => {
     store.bindThreadChat({ threadId: "thr-model", chatId: "oc-model", projectKey: "p-model", cwd: "/repo" });
     expect(store.findThreadModelPreference("thr-model")).toBeNull();
     expect(store.saveThreadModelPreference({ threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", updatedAt: 10 })).toEqual({
-      threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", processDisplayMode: "compact", updatedAt: 10,
+      threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", processDisplayMode: "compact", inputMode: "queue", updatedAt: 10,
     });
-    expect(store.findThreadModelPreference("thr-model")).toEqual({ threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", processDisplayMode: "compact", updatedAt: 10 });
+    expect(store.findThreadModelPreference("thr-model")).toEqual({ threadId: "thr-model", model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", processDisplayMode: "compact", inputMode: "queue", updatedAt: 10 });
     expect(store.saveThreadModelPreference({ threadId: "thr-model", model: "gpt-smart", updatedAt: 20 })).toEqual({
-      threadId: "thr-model", model: "gpt-smart", reasoningEffort: null, serviceTier: null, processDisplayMode: "compact", updatedAt: 20,
+      threadId: "thr-model", model: "gpt-smart", reasoningEffort: null, serviceTier: null, processDisplayMode: "compact", inputMode: "queue", updatedAt: 20,
     });
+    store.saveThreadModelPreference({ threadId: "thr-model", model: "gpt-smart", inputMode: "steer" });
+    store.saveThreadModelPreference({ threadId: "thr-model", model: "gpt-fast" });
+    expect(store.findThreadModelPreference("thr-model")?.inputMode).toBe("steer");
   });
 
   it("persists a reusable project avatar independently from a chat relation", () => {
@@ -1329,6 +1369,15 @@ describe("SyncStore", () => {
     expect(store.listActiveChatIds()).toEqual(["oc-active"]);
   });
 
+  it("polls the most recently observed active task groups first", () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-old", chatId: "oc-old", projectKey: "p-old", cwd: "/old" });
+    store.bindThreadChat({ threadId: "thr-recent", chatId: "oc-recent", projectKey: "p-recent", cwd: "/recent" });
+    store.touchThreadObservation("thr-old", Number.MAX_SAFE_INTEGER - 1);
+
+    expect(store.listActiveChatIds()).toEqual(["oc-old", "oc-recent"]);
+  });
+
   it("atomically claims, resets, and binds an exact UI input turn", () => {
     const directory = mkdtempSync(join(tmpdir(), "codex-feishu-ui-input-"));
     temporaryDirectories.push(directory);
@@ -1353,5 +1402,20 @@ describe("SyncStore", () => {
       state: "completed",
       payload: { messageId: "om-ui-2", delivery: "ui" },
     });
+  });
+
+  it("requires the identified message as well as its text when binding queued input", () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-ui", chatId: "oc-ui", projectKey: "/repo", cwd: "/repo" });
+    for (const messageId of ["om-a", "om-b"]) {
+      store.enqueueInput({ threadId: "thr-ui", messageId, createdAt: 1, text: "identical", attachments: [] });
+      store.claimPendingInputForUi({ threadId: "thr-ui", messageId, ownerToken: "owner", now: 2 });
+      store.markPendingInputUiIssued(messageId, "owner", 3);
+    }
+    expect(store.bindUiInputTurn({ threadId: "thr-ui", turnId: "turn-b", prompt: "wrong", messageId: "om-b" })).toBeNull();
+    expect(store.bindUiInputTurn({ threadId: "thr-ui", turnId: "turn-b", prompt: "identical", messageId: "om-missing" })).toBeNull();
+    expect(store.bindUiInputTurn({ threadId: "thr-ui", turnId: "turn-b", prompt: "identical", messageId: "om-b" })).toMatchObject({ messageId: "om-b" });
+    expect(store.bindUiInputTurn({ threadId: "thr-ui", turnId: "turn-b", prompt: "identical", messageId: "om-b" })).toBeNull();
+    expect(store.bindUiInputTurn({ threadId: "thr-ui", turnId: "turn-a", prompt: "identical", messageId: "om-a" })).toMatchObject({ messageId: "om-a" });
   });
 });

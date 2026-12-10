@@ -19,6 +19,18 @@ async function startFakeServer(): Promise<{ server: CodexAppServer; fake: FakeJs
 }
 
 describe("CodexAppServer", () => {
+  it("reads a bounded summary page from migrated thread history", async () => {
+    const { server, fake } = await startFakeServer();
+    const reading = server.listTurns({ threadId: "thr-1", limit: 1, sortDirection: "desc", itemsView: "summary" });
+    const request = fake.sentMessages().at(-1);
+    expect(request).toMatchObject({
+      method: "thread/turns/list",
+      params: { threadId: "thr-1", limit: 1, sortDirection: "desc", itemsView: "summary" },
+    });
+    fake.emitLine({ id: request?.id, result: { data: [{ id: "turn-final", status: "completed", items: [{ type: "agentMessage", text: "完成", phase: "final_answer" }] }], nextCursor: null, backwardsCursor: null } });
+    await expect(reading).resolves.toMatchObject({ data: [{ id: "turn-final", items: [{ text: "完成" }] }] });
+    server.stop();
+  });
   it("spawns stdio app-server and sends initialized only after initialize succeeds", async () => {
     const fake = new FakeJsonlProcess();
     const spawnCalls: unknown[][] = [];

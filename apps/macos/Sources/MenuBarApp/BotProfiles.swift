@@ -76,13 +76,14 @@ struct BotProfileSnapshot: Equatable, Sendable {
     let state: BotRuntimeState
 
     var menuTitle: String {
-        let suffix: String
-        if let appId, !appId.isEmpty {
-            suffix = "\(state.label) · \(appId)"
-        } else {
-            suffix = state.label
+        switch state {
+        case .running:
+            return kind.displayName
+        case .stopped:
+            return "\(kind.displayName)（已停止）"
+        case .unconfigured:
+            return "\(kind.displayName)（未配置）"
         }
-        return "\(state.indicator) \(kind.displayName)：\(suffix)"
     }
 }
 
@@ -91,6 +92,19 @@ struct AntigravityBotConfigUpdate: Sendable {
     let appSecret: String
     let chatNamePrefix: String
     let defaultModel: String
+}
+
+struct NotificationSettingsState: Equatable, Sendable {
+    let defaultMode: NotificationMode
+    let overrides: [AgentKind: NotificationMode]
+
+    func effectiveMode(for kind: AgentKind) -> NotificationMode {
+        overrides[kind] ?? defaultMode
+    }
+
+    func followsDefault(for kind: AgentKind) -> Bool {
+        overrides[kind] == nil
+    }
 }
 
 final class BotProfileStore: Sendable {
@@ -172,6 +186,106 @@ final class BotProfileStore: Sendable {
         let target = "gui/\(uid)/\(kind.launchAgentLabel)"
         let result = runLaunchctl(["kill", "SIGTERM", target])
         return result.exitCode == 0
+    }
+
+    func loadNotificationSettings() -> NotificationSettingsState {
+        let url = agent2FeishuSettingsURL()
+        let dict = readJsonDictionary(at: url)
+        let defaultMode = (dict["defaultNotificationMode"] as? String).flatMap(NotificationMode.init(rawValue:)) ?? .smart
+        var overrides: [AgentKind: NotificationMode] = [:]
+        if let rawOverrides = dict["overrides"] as? [String: String] {
+            for kind in AgentKind.allCases {
+                if let raw = rawOverrides[kind.rawValue], let mode = NotificationMode(rawValue: raw) {
+                    overrides[kind] = mode
+                }
+            }
+        }
+        return NotificationSettingsState(defaultMode: defaultMode, overrides: overrides)
+    }
+
+    func saveDefaultNotificationMode(_ mode: NotificationMode) throws -> NotificationSettingsState {
+        var current = loadNotificationSettings()
+        current = NotificationSettingsState(defaultMode: mode, overrides: current.overrides)
+        try writeNotificationSettings(current)
+        if current.followsDefault(for: .antigravity) {
+            try saveAntigravityNotificationMode(mode)
+        }
+        return current
+    }
+
+    func saveAgentNotificationOverride(kind: AgentKind, mode: NotificationMode?) throws -> NotificationSettingsState {
+        let current = loadNotificationSettings()
+        var overrides = current.overrides
+        if let mode {
+            overrides[kind] = mode
+        } else {
+            overrides.removeValue(forKey: kind)
+        }
+        let updated = NotificationSettingsState(defaultMode: current.defaultMode, overrides: overrides)
+        try writeNotificationSettings(updated)
+        if kind == .antigravity {
+            try saveAntigravityNotificationMode(updated.effectiveMode(for: .antigravity))
+        }
+        return updated
+    }
+
+    private func agent2FeishuSettingsURL() -> URL {
+        homeDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("Agent2Feishu", isDirectory: true)
+            .appendingPathComponent("settings.json")
+    }
+
+    private func writeNotificationSettings(_ state: NotificationSettingsState) throws {
+        let url = agent2FeishuSettingsURL()
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var rawOverrides: [String: String] = [:]
+        for (kind, mode) in state.overrides {
+            rawOverrides[kind.rawValue] = mode.rawValue
+        }
+        let payload: [String: Any] = [
+            "defaultNotificationMode": state.defaultMode.rawValue,
+            "overrides": rawOverrides,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    func antigravityNotificationMode() -> NotificationMode {
+        let dir = AgentKind.antigravity.applicationSupportDirectory(homeDirectory: homeDirectory)
+        let url = dir.appendingPathComponent("notification-mode.json")
+        let dict = readJsonDictionary(at: url)
+        if let raw = dict["mode"] as? String, let mode = NotificationMode(rawValue: raw) {
+            return mode
+        }
+        return .always
+    }
+
+    func saveAntigravityNotificationMode(_ mode: NotificationMode) throws {
+        let dir = AgentKind.antigravity.applicationSupportDirectory(homeDirectory: homeDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let url = dir.appendingPathComponent("notification-mode.json")
+        let data = try JSONSerialization.data(withJSONObject: ["mode": mode.rawValue], options: [.prettyPrinted])
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    func triggerAntigravityUserOAuth() {
+        let oauthBundlePath = AgentKind.antigravity
+            .applicationSupportDirectory(homeDirectory: homeDirectory)
+            .appendingPathComponent("current/js/oauth.cjs")
+            .path
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = [
+            "-lc",
+            "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$HOME/.nvm/versions/node/$(ls -1 \"$HOME/.nvm/versions/node\" 2>/dev/null | tail -n 1)/bin:$PATH\"; node \"\(oauthBundlePath)\" && /bin/launchctl kickstart -k \"gui/\(uid)/\(AgentKind.antigravity.launchAgentLabel)\"",
+        ]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try? process.run()
     }
 
     static func parseLaunchctlState(output: String) -> BotRuntimeState {

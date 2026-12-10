@@ -14,6 +14,12 @@ import type { PermissionsRequestApprovalResponse } from "./generated/v2/Permissi
 import type { ThreadListParams } from "./generated/v2/ThreadListParams.js";
 import type { ThreadListResponse } from "./generated/v2/ThreadListResponse.js";
 import type { ThreadReadResponse } from "./generated/v2/ThreadReadResponse.js";
+import type { ThreadQueueAddParams } from "./generated/v2/ThreadQueueAddParams.js";
+import type { ThreadQueueAddResponse } from "./generated/v2/ThreadQueueAddResponse.js";
+import type { ThreadTurnsListParams } from "./generated/v2/ThreadTurnsListParams.js";
+import type { ThreadTurnsListResponse } from "./generated/v2/ThreadTurnsListResponse.js";
+import type { ThreadItemsListParams } from "./generated/v2/ThreadItemsListParams.js";
+import type { ThreadItemsListResponse } from "./generated/v2/ThreadItemsListResponse.js";
 import type { ThreadResumeParams } from "./generated/v2/ThreadResumeParams.js";
 import type { ThreadResumeResponse } from "./generated/v2/ThreadResumeResponse.js";
 import type { ThreadStartParams } from "./generated/v2/ThreadStartParams.js";
@@ -21,6 +27,9 @@ import type { ThreadStartResponse } from "./generated/v2/ThreadStartResponse.js"
 import type { TurnInterruptResponse } from "./generated/v2/TurnInterruptResponse.js";
 import type { TurnStartParams } from "./generated/v2/TurnStartParams.js";
 import type { TurnStartResponse } from "./generated/v2/TurnStartResponse.js";
+import type { TurnSteerParams } from "./generated/v2/TurnSteerParams.js";
+import type { TurnSteerResponse } from "./generated/v2/TurnSteerResponse.js";
+import { connectLocalAppServer } from "./websocket-process.js";
 import { JsonRpcClient, type JsonlProcess, type JsonRpcInboundMethod } from "./json-rpc-client.js";
 
 const STABLE_SERVER_NOTIFICATION_METHODS = new Set([
@@ -84,6 +93,8 @@ export type SpawnProcess = (
 
 export interface CodexAppServerStartOptions {
   command?: string;
+  socketPath?: string;
+  experimentalApi?: boolean;
   initializeTimeoutMs?: number;
   spawnProcess?: SpawnProcess;
 }
@@ -96,13 +107,14 @@ export class CodexAppServer {
   private constructor(
     private readonly client: JsonRpcClient,
     private readonly process: JsonlProcess,
+    readonly isSharedConnection = false,
   ) {}
 
   static async start(options: CodexAppServerStartOptions = {}): Promise<CodexAppServer> {
     const spawnProcess = options.spawnProcess ?? defaultSpawnProcess;
-    const process = spawnProcess(options.command ?? "codex", ["app-server"], {
+    const process = options.socketPath === undefined ? spawnProcess(options.command ?? "codex", ["app-server"], {
       stdio: ["pipe", "pipe", "pipe"],
-    });
+    }) : await connectLocalAppServer(options.socketPath, options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS);
     process.stderr?.resume?.();
     const client = new JsonRpcClient(process);
 
@@ -116,7 +128,7 @@ export class CodexAppServer {
             version: "0.1.0",
           },
           capabilities: {
-            experimentalApi: false,
+            experimentalApi: options.experimentalApi ?? false,
             requestAttestation: false,
           },
         }),
@@ -124,7 +136,7 @@ export class CodexAppServer {
         `Codex App Server initialize timed out after ${initializeTimeoutMs} ms`,
       );
       client.notify("initialized");
-      return new CodexAppServer(client, process);
+      return new CodexAppServer(client, process, options.socketPath !== undefined);
     } catch (error) {
       process.kill?.();
       throw error;
@@ -137,6 +149,18 @@ export class CodexAppServer {
 
   readThread(threadId: string, includeTurns = false): Promise<ThreadReadResponse> {
     return this.client.request("thread/read", { threadId, includeTurns });
+  }
+
+  addToThreadQueue(params: ThreadQueueAddParams): Promise<ThreadQueueAddResponse> {
+    return this.client.request("thread/queue/add", params);
+  }
+
+  listTurns(params: ThreadTurnsListParams): Promise<ThreadTurnsListResponse> {
+    return this.client.request("thread/turns/list", params);
+  }
+
+  listItems(params: ThreadItemsListParams): Promise<ThreadItemsListResponse> {
+    return this.client.request("thread/items/list", params);
   }
 
   resumeThread(params: ThreadResumeParams): Promise<ThreadResumeResponse> {
@@ -157,6 +181,10 @@ export class CodexAppServer {
 
   interruptTurn(threadId: string, turnId: string): Promise<TurnInterruptResponse> {
     return this.client.request("turn/interrupt", { threadId, turnId });
+  }
+
+  steerTurn(params: TurnSteerParams): Promise<TurnSteerResponse> {
+    return this.client.request("turn/steer", params);
   }
 
   respondToApproval(requestId: RequestId, response: ApprovalResponse): void {

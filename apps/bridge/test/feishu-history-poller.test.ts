@@ -45,6 +45,101 @@ function textMessage(input: {
 }
 
 describe("FeishuHistoryPoller", () => {
+  it("slows idle groups and promotes them immediately when activity changes", async () => {
+    let now = 10 * 24 * 60 * 60_000;
+    const activity = new Map([["hot", now], ["warm", now - 2 * 60 * 60_000], ["idle", now - 2 * 24 * 60 * 60_000]]);
+    const listMessages = vi.fn(async () => ({ items: [], hasMore: false }));
+    const poller = new FeishuHistoryPoller({ ownerOpenId: "owner", botOpenId: "bot", mappingLookup: { findActiveThreadByChatId: () => null },
+      listActiveChatIds: () => ["hot", "warm", "idle"], listChatActivity: () => activity, listMessages, onMessage: vi.fn(), now: () => now, timers: new ManualTimers() });
+    await poller.flush();
+    listMessages.mockClear();
+    now += 5_000;
+    await poller.flush();
+    expect(listMessages.mock.calls.map(call => call[0].chatId)).toEqual(["hot"]);
+    listMessages.mockClear();
+    now += 60_000;
+    await poller.flush();
+    expect(listMessages.mock.calls.map(call => call[0].chatId)).toEqual(["hot", "warm"]);
+    listMessages.mockClear();
+    activity.set("idle", now);
+    await poller.flush();
+    expect(listMessages.mock.calls.map(call => call[0].chatId)).toEqual(["idle"]);
+    await poller.close();
+  });
+
+  it("covers 414 same-day groups within a minute while preserving the HTTP request budget", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10 * 24 * 60 * 60_000);
+      const chats = Array.from({ length: 414 }, (_, index) => `oc-${index}`);
+      const activity = new Map(chats.map((chatId, index) => [chatId, Date.now() - (index < 4 ? 0 : 2 * 60 * 60_000)]));
+      const calls: Array<{ chatId: string; time: number }> = [];
+      const poller = new FeishuHistoryPoller({ ownerOpenId: "owner", botOpenId: "bot", mappingLookup: { findActiveThreadByChatId: () => null },
+        listActiveChatIds: () => chats, listChatActivity: () => activity, onMessage: vi.fn(), timers: new ManualTimers(),
+        listMessages: async input => { calls.push({ chatId: input.chatId, time: Date.now() }); return { items: [], hasMore: false }; } });
+      for (let batch = 0; batch < 12; batch++) {
+        const work = poller.flush();
+        await vi.advanceTimersByTimeAsync(5_000);
+        await work;
+      }
+      expect(new Set(calls.map(call => call.chatId)).size).toBe(414);
+      expect(calls.length).toBeLessThanOrEqual(480);
+      for (const call of calls) expect(calls.filter(other => other.time >= call.time && other.time < call.time + 1_000).length).toBeLessThanOrEqual(8);
+      await poller.close();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("rate-limits pagination too, without dropping the remaining pages", async () => {
+    vi.useFakeTimers();
+    try {
+      const calls: number[] = [];
+      const poller = new FeishuHistoryPoller({ ownerOpenId: "owner", botOpenId: "bot", mappingLookup: { findActiveThreadByChatId: () => null },
+        listActiveChatIds: () => ["one", "two"], onMessage: vi.fn(), timers: new ManualTimers(),
+        listMessages: async input => {
+          calls.push(Date.now()); const page = Number(input.pageToken ?? "0");
+          return { items: [], hasMore: page < 5, pageToken: String(page + 1) };
+        } });
+      const work = poller.flush();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await work;
+      expect(calls).toHaveLength(12);
+      expect(calls.filter(time => time < calls[0]! + 1_000)).toHaveLength(8);
+      await poller.close();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("polls recent chats first and rotates a bounded history-recovery batch", async () => {
+    // Break caught: polling every mapped group every five seconds overloads
+    // Feishu and makes both the fallback and normal sends less reliable.
+    const chats = Array.from({ length: 20 }, (_, index) => `oc-${index}`);
+    let now = 100_000;
+    const listMessages = vi.fn(async () => ({ items: [], hasMore: false }));
+    const poller = new FeishuHistoryPoller({
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      mappingLookup: { findActiveThreadByChatId: () => null },
+      listActiveChatIds: () => chats,
+      listMessages,
+      onMessage: vi.fn(),
+      now: () => now,
+      timers: new ManualTimers(),
+      maxChatsPerPoll: 8,
+    });
+
+    await poller.flush();
+    const first = listMessages.mock.calls.map((call) => call[0].chatId);
+    expect(first).toEqual(["oc-0", "oc-1", "oc-2", "oc-3", "oc-4", "oc-5", "oc-6", "oc-7"]);
+
+    listMessages.mockClear();
+    now += 5_000;
+    await poller.flush();
+    const second = listMessages.mock.calls.map((call) => call[0].chatId);
+    // Rate-limited requests resume independently, but selection remains fair.
+    expect(second).toHaveLength(8);
+    expect(second).toEqual(expect.arrayContaining(["oc-0", "oc-1", "oc-2", "oc-3", "oc-8", "oc-9", "oc-10", "oc-11"]));
+    await poller.close();
+  });
+
   it("continues polling healthy chats when one history request never settles", async () => {
     // Break caught: one hung Feishu history request keeps the global poll
     // promise pending forever, so every other task group stops receiving.
@@ -84,6 +179,41 @@ describe("FeishuHistoryPoller", () => {
     expect(completed).toBe(true);
     expect(maximumActive).toBeLessThanOrEqual(2);
     expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ messageId: "om-healthy", chatId: "oc-healthy" }));
+  });
+
+  it("retries a chat after its previous request timed out and ignores that stale attempt", async () => {
+    let releaseStale!: (page: { items: FeishuHistoryItem[]; hasMore: false }) => void;
+    const stale = new Promise<{ items: FeishuHistoryItem[]; hasMore: false }>((resolve) => { releaseStale = resolve; });
+    const onMessage = vi.fn(async () => undefined);
+    const listMessages = vi.fn()
+      .mockImplementationOnce(async () => stale)
+      .mockImplementationOnce(async () => ({
+        items: [textMessage({ messageId: "om-retried", createdAt: 100_000 })],
+        hasMore: false,
+      }));
+    const poller = new FeishuHistoryPoller({
+      ownerOpenId: "ou-owner",
+      botOpenId: "ou-bot",
+      mappingLookup: { findActiveThreadByChatId: () => ({ threadId: "thr-active", chatId: "oc-active", projectKey: "p-active" }) },
+      listActiveChatIds: () => ["oc-active"],
+      listMessages,
+      onMessage,
+      now: () => 100_000,
+      timers: new ManualTimers(),
+      requestTimeoutMs: 5,
+    });
+
+    await poller.flush();
+    await poller.flush();
+    expect(listMessages).toHaveBeenCalledTimes(2);
+    expect(onMessage).toHaveBeenCalledOnce();
+    expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ messageId: "om-retried" }));
+
+    releaseStale({ items: [textMessage({ messageId: "om-stale", createdAt: 100_000 })], hasMore: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onMessage).toHaveBeenCalledOnce();
+    await poller.close();
   });
 
   it("looks back fifteen minutes on startup so messages sent during a restart are recovered", async () => {
@@ -327,7 +457,7 @@ describe("FeishuHistoryPoller", () => {
     });
 
     await poller.start();
-    now = 22_000;
+    now = 25_000;
     timers.tick();
     await poller.flush();
     timers.tick();

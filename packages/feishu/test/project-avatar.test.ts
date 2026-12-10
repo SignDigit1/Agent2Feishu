@@ -21,9 +21,9 @@ it("renders the complete escaped project name across as many lines as needed", (
 });
 
 it("uses one neutral identity and readable label for unassociated projects", () => {
-  expect(projectAvatarIdentity(null)).toBe("project-name-v1:unassociated");
-  expect(projectAvatarIdentity("   ")).toBe("project-name-v1:unassociated");
-  expect(projectAvatarSvg(null)).toContain("未关联");
+  expect(projectAvatarIdentity(null)).toBe("project-name-v2:recent");
+  expect(projectAvatarIdentity("   ")).toBe("project-name-v2:recent");
+  expect(projectAvatarSvg(null)).toContain("最近");
 });
 
 it("produces a valid PNG", async () => {

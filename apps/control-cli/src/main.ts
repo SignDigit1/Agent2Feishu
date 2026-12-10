@@ -16,6 +16,7 @@ import { SyncStore } from "@codex-feishu/core/store";
 import { CredentialManager, KEYCHAIN_SERVICES, KeychainHelperClient, type CredentialStore } from "@codex-feishu/bridge/credentials";
 import { createOfficialApprovalCardSender } from "@codex-feishu/bridge/feishu-outbound";
 import { bridgeRuntimePaths, type BridgeRuntimePaths } from "@codex-feishu/bridge/runtime-paths";
+import { isFeishuInboundHealthy, readFeishuInboundHealth, type FeishuInboundHealthSnapshot } from "@codex-feishu/bridge/feishu-inbound-health";
 import { renderProjectModeCard } from "@codex-feishu/feishu/cards/approval-card";
 import {
   readNotificationMode,
@@ -287,6 +288,7 @@ export interface InstalledControlOptions {
   paths?: BridgeRuntimePaths;
   keychain?: CredentialStore;
   connect?(socketPath: string): Promise<boolean>;
+  readInboundHealth?(runDirectory: string): Promise<FeishuInboundHealthSnapshot | null>;
   createClient?(credentials: { appId: string; appSecret: string }): Pick<Client, "im" | "cardkit">;
 }
 
@@ -344,7 +346,10 @@ export async function runInstalledUserAuthorization(
   return { authorized: true };
 }
 
-function receiveLoopbackAuthorizationCode(input: AuthorizationCodeReceiverInput): Promise<string> {
+export function receiveLoopbackAuthorizationCode(
+  input: AuthorizationCodeReceiverInput,
+  openUrl: (url: string) => Promise<unknown> = (url) => runCommand("/usr/bin/open", [url]),
+): Promise<string> {
   const callback = new URL(input.redirectUri);
   const port = Number(callback.port || "80");
   if (callback.protocol !== "http:" || callback.hostname !== "127.0.0.1" || !Number.isInteger(port) || port < 1 || port > 65_535) {
@@ -360,8 +365,13 @@ function receiveLoopbackAuthorizationCode(input: AuthorizationCodeReceiverInput)
         if (error !== null) reject(error);
         else resolve(code!);
       };
-      if (server.listening) server.close(complete);
-      else complete();
+      // Browsers keep the callback connection alive after receiving the page.
+      // Token exchange must not wait for that unrelated connection to close.
+      if (server.listening) {
+        server.close();
+        server.closeIdleConnections();
+      }
+      complete();
     };
     const server = createServer((request, response) => {
       const url = new URL(request.url ?? "/", input.redirectUri);
@@ -375,14 +385,14 @@ function receiveLoopbackAuthorizationCode(input: AuthorizationCodeReceiverInput)
         finish(new Error("Feishu user authorization failed"));
         return;
       }
-      response.writeHead(200, { "content-type": "text/plain; charset=utf-8" }).end("Authorization completed. You can close this window.");
+      response.writeHead(200, { "content-type": "text/plain; charset=utf-8", connection: "close" }).end("Authorization completed. You can close this window.");
       finish(null, code);
     });
     const timeout = setTimeout(() => finish(new Error("Feishu user authorization timed out")), 120_000);
     timeout.unref?.();
     server.once("error", () => finish(new Error("Unable to start the local Feishu authorization callback")));
     server.listen(port, "127.0.0.1", () => {
-      void runCommand("/usr/bin/open", [input.authorizationUrl]).catch((error: Error) => finish(error));
+      void openUrl(input.authorizationUrl).catch((error: Error) => finish(error));
     });
   });
 }
@@ -823,10 +833,12 @@ function probeInstalledBridge(socketPath: string): Promise<boolean> {
   });
 }
 
-export async function readInstalledBridgeStatus(options: InstalledControlOptions = {}): Promise<{ state: "connected" | "bridge_unavailable" }> {
+export async function readInstalledBridgeStatus(options: InstalledControlOptions = {}): Promise<{ state: "connected" | "feishu_disconnected" | "bridge_unavailable" }> {
   const paths = options.paths ?? bridgeRuntimePaths();
   const connected = await (options.connect ?? probeInstalledBridge)(path.join(paths.runDirectory, "bridge.sock"));
-  return { state: connected ? "connected" : "bridge_unavailable" };
+  if (!connected) return { state: "bridge_unavailable" };
+  const health = await (options.readInboundHealth ?? readFeishuInboundHealth)(paths.runDirectory);
+  return { state: health === null || isFeishuInboundHealthy(health) ? "connected" : "feishu_disconnected" };
 }
 
 function installedProjectRef(projectKey: string): string {

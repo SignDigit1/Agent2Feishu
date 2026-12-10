@@ -6,10 +6,11 @@ import {
   createRetryingReplyTransport,
 } from "@codex-feishu/feishu/cards/stream-controller";
 import type { ApprovalCard } from "@codex-feishu/feishu/cards/approval-card";
+import type { ReplyCard } from "@codex-feishu/feishu/cards/reply-card";
 import type { SyncStore } from "@codex-feishu/core/store";
 import type { Client } from "@larksuiteoapi/node-sdk";
 
-import type { DesktopOutboundSender } from "./orchestrator.js";
+import type { DesktopOutboundSender, DesktopReplyStream } from "./orchestrator.js";
 import { isUserAuthorizationRequiredError } from "./feishu-user-auth.js";
 
 // Feishu does not expose a caller-defined UUID on receive events. This
@@ -175,7 +176,7 @@ export function createOfficialApprovalCardUpdater(client: Pick<Client, "cardkit"
 /** Replaces the card through the one-time token attached to its action event. */
 export function createOfficialApprovalActionTokenUpdater(
   client: Pick<Client, "request">,
-): (input: { token: string; card: ApprovalCard }) => Promise<void> {
+): (input: { token: string; card: ApprovalCard | ReplyCard }) => Promise<void> {
   return async (input) => {
     const response = await client.request({
       method: "POST",
@@ -212,7 +213,26 @@ export function createOfficialDesktopOutboundSender(
 ): DesktopOutboundSender {
   const baseTransport = createOfficialReplyTransport(client);
   const streams = new Map<string, ReplyStream>();
+  const replySessions = new Map<string, Promise<DesktopReplyStream>>();
   const pendingProcess = new Map<string, { summary: string; stages: string[] }>();
+  const cardMutationTails = new Map<string, Promise<void>>();
+  const cardMutationTimes = new Map<string, number>();
+  const enqueueCardMutation = (cardId: string, operation: () => Promise<void>): Promise<void> => {
+    const previous = cardMutationTails.get(cardId) ?? Promise.resolve();
+    const result = previous.catch(() => undefined).then(async () => {
+      const lastMutationAt = cardMutationTimes.get(cardId);
+      const delay = lastMutationAt === undefined ? 0 : Math.max(0, lastMutationAt + 500 - Date.now());
+      if (delay > 0) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      cardMutationTimes.set(cardId, Date.now());
+      await operation();
+    });
+    const settled = result.catch(() => undefined);
+    cardMutationTails.set(cardId, settled);
+    void settled.finally(() => {
+      if (cardMutationTails.get(cardId) === settled) cardMutationTails.delete(cardId);
+    });
+    return result;
+  };
   let authorizationReminderSent = false;
   const recordReplyFinished = async (input: { chatId: string; turnId: string; state: "completed" | "failed" | "interrupted" }): Promise<void> => {
     pendingProcess.delete(input.turnId);
@@ -276,94 +296,147 @@ export function createOfficialDesktopOutboundSender(
       return { messageId: messageId(response) };
     },
     async createReplyStream(input) {
-      const settings = lifecycle?.ensureTaskSettings(input.chatId);
-      if (settings !== undefined) {
-        if (hasKnownTaskSettingsCard(store, input.chatId)) {
-          // Existing cards are verified/refreshed in the background. Blocking
-          // every reply on message.get + card.patch adds two remote round trips.
-          void settings.catch(() => undefined);
-        } else {
-          // A new group must still receive and pin its settings card before
-          // the first Codex reply, preserving the user-visible ordering.
-          await settings;
+      const existing = replySessions.get(input.turnId);
+      if (existing !== undefined) return existing;
+      const open = async (): Promise<DesktopReplyStream> => {
+        if (input.sourceMessageId !== null && input.turnId !== `feishu:${input.sourceMessageId}`) {
+          // A bound turn reopens the persisted queued card, not its placeholder
+          // session. That session had no body timers and is no longer a writer.
+          const queuedId = `feishu:${input.sourceMessageId}`;
+          replySessions.delete(queuedId);
+          streams.delete(queuedId);
         }
-      }
-      const transport = createRetryingReplyTransport({
-        request: async (request) => {
-          await ensureChatMuted(notificationPolicy, input.chatId);
-          return baseTransport.request(request);
-        },
-      });
-      const stream = new ReplyStream({
-        transport,
-        chatId: input.chatId,
-        sourceMessageId: input.sourceMessageId,
-        replyUuid: uuid(input.idempotencyKey),
-        existingCards: store?.findReplyCardDeliveries(input.turnId).map(({ cardId, messageId }) => ({ cardId, messageId })),
-        reservedCards: store?.findReservedReplyCards(input.turnId).map(({ chunkIndex, cardId }) => ({ chunkIndex, cardId })),
-        onCardReserved: store === undefined ? undefined : (card) => {
-          store.reserveReplyCardDelivery({ turnId: input.turnId, ...card });
-        },
-        onCardVisible: store === undefined ? undefined : (card) => {
-          store.saveReplyCardDelivery({ turnId: input.turnId, ...card });
-        },
-        claimSequence: store === undefined ? undefined : (cardId) => store.claimReplyCardSequence(input.turnId, cardId),
-        processDisplayMode: input.threadId === undefined ? "compact" : store?.findThreadModelPreference(input.threadId)?.processDisplayMode ?? "compact",
-      });
-      streams.set(input.turnId, stream);
-      const process = pendingProcess.get(input.turnId);
-      if (process !== undefined) {
-        await stream.updateProcess({ summary: process.summary });
-        for (const stageLabel of process.stages) await stream.updateProcess({ stage: stageLabel });
-      }
-      const stage = store?.findOutboundIntent(`desktop-stage:${input.turnId}`)?.result as { label?: unknown } | null;
-      if (typeof stage?.label === "string") {
-        await stream.setStatus("processing", { step: stage.label });
-        await stream.updateProcess({ stage: stage.label });
-      }
-      const notifyOwner = async (): Promise<void> => {
-        let mentionOpenId: string | undefined;
-        try {
-          if (notificationPolicy !== undefined && await notificationPolicy.shouldMentionOwner()) {
-            mentionOpenId = notificationPolicy.ownerOpenId;
+        const deliveries = store?.findReplyCardDeliveries(input.turnId) ?? [];
+        if (deliveries.some((card) => card.streamState === "completed" || card.streamState === "failed" || card.streamState === "interrupted")) {
+          // A delivered terminal turn stays closed across process restarts.
+          return { append: async () => undefined, finish: async () => undefined, terminate: async () => undefined };
+        }
+        const settings = lifecycle?.ensureTaskSettings(input.chatId);
+        if (settings !== undefined) {
+          if (hasKnownTaskSettingsCard(store, input.chatId)) {
+            // Existing cards are verified/refreshed in the background. Blocking
+            // every reply on message.get + card.patch adds two remote round trips.
+            void settings.catch(() => undefined);
+          } else {
+            // A new group must still receive and pin its settings card before
+            // the first Codex reply, preserving the user-visible ordering.
+            await settings;
           }
-        } catch {
-          // A lock-state or preference failure must never block reply delivery.
         }
-        if (mentionOpenId === undefined) return;
-        await ensureChatMuted(notificationPolicy, input.chatId);
-        const response = await client.im.v1.message.create({
-          data: {
-            receive_id: input.chatId,
-            msg_type: "text",
-            content: JSON.stringify({ text: `<at user_id="${mentionOpenId}">你</at>` }),
-            uuid: uuid(`${input.idempotencyKey}:terminal-notification`),
+        const transport = createRetryingReplyTransport({
+          request: async (request) => {
+            await ensureChatMuted(notificationPolicy, input.chatId);
+            return baseTransport.request(request);
           },
-          params: { receive_id_type: "chat_id" },
         });
-        messageId(response);
+        const existingCards = deliveries.map(({ cardId, messageId }) => ({ cardId, messageId }));
+        const stream = new ReplyStream({
+          transport,
+          chatId: input.chatId,
+          sourceMessageId: input.sourceMessageId,
+          initialState: input.initialState,
+          // Preserve the initial send's UUID when a queued placeholder is
+          // adopted, including a lost message.reply acknowledgement.
+          replyUuid: uuid(input.sourceMessageId !== null && store?.findOutboundIntent(`feishu-queued:${input.sourceMessageId}`)?.kind === "feishu-queued-card"
+            ? `feishu-queued:${input.sourceMessageId}` : input.idempotencyKey),
+          existingCards,
+          reservedCards: store?.findReservedReplyCards(input.turnId).map(({ chunkIndex, cardId }) => ({ chunkIndex, cardId })),
+          onCardReserved: store === undefined ? undefined : (card) => {
+            store.reserveReplyCardDelivery({ turnId: input.turnId, ...card });
+          },
+          onCardVisible: store === undefined ? undefined : (card) => {
+            store.saveReplyCardDelivery({ turnId: input.turnId, ...card });
+            if (input.initialState !== undefined) store.markReplyCardStreamState(input.turnId, input.initialState);
+          },
+          // A persisted counter survives normal restarts. The wall-clock floor
+          // also repairs cards whose remote sequence advanced after a local
+          // crash but before SQLite could record the mutation.
+          claimSequence: store === undefined
+            ? undefined
+            : (cardId) => store.claimReplyCardSequence(input.turnId, cardId, Math.floor(Date.now() / 1_000) + 1),
+          enqueueCardMutation,
+          processDisplayMode: input.threadId === undefined ? "compact" : store?.findThreadModelPreference(input.threadId)?.processDisplayMode ?? "compact",
+        });
+        streams.set(input.turnId, stream);
+        const process = pendingProcess.get(input.turnId);
+        if (process !== undefined) {
+          await stream.updateProcess({ summary: process.summary });
+          for (const stageLabel of process.stages) await stream.updateProcess({ stage: stageLabel });
+        }
+        const stage = store?.findOutboundIntent(`desktop-stage:${input.turnId}`)?.result as { label?: unknown; state?: "queued" | "waiting-result" | "processing" } | null;
+        if (typeof stage?.label === "string") {
+          await stream.setStatus(stage.state ?? input.initialState ?? "processing", { step: stage.label });
+          await stream.updateProcess({ stage: stage.label });
+        }
+        const notifyOwner = async (): Promise<void> => {
+          let mentionOpenId: string | undefined;
+          try {
+            if (notificationPolicy !== undefined && await notificationPolicy.shouldMentionOwner()) {
+              mentionOpenId = notificationPolicy.ownerOpenId;
+            }
+          } catch {
+            // A lock-state or preference failure must never block reply delivery.
+          }
+          if (mentionOpenId === undefined) return;
+          await ensureChatMuted(notificationPolicy, input.chatId);
+          const response = await client.im.v1.message.create({
+            data: {
+              receive_id: input.chatId,
+              msg_type: "text",
+              content: JSON.stringify({ text: `<at user_id="${mentionOpenId}">你</at>` }),
+              uuid: uuid(`${input.idempotencyKey}:terminal-notification`),
+            },
+            params: { receive_id_type: "chat_id" },
+          });
+          messageId(response);
+        };
+        let terminalDelivery: Promise<void> | undefined;
+        const end = (operation: () => Promise<void>): Promise<void> => {
+          terminalDelivery ??= Promise.resolve().then(operation).catch((error) => {
+            // Retire a failed writer so the existing outbound recovery path can
+            // retry it. Successfully persisted terminal cards reopen as no-ops.
+            replySessions.delete(input.turnId);
+            streams.delete(input.turnId);
+            throw error;
+          });
+          return terminalDelivery;
+        };
+        return {
+          append: (text) => {
+            if (terminalDelivery !== undefined) return Promise.resolve();
+            return stream.append(text);
+          },
+          updateProcess: (update) => stream.updateProcess(update),
+          setStopTurnId: (turnId) => stream.setStopTurnId(turnId),
+          terminate: (state, body, options) => end(async () => {
+            await stream.terminate(state, body, options);
+            await recordReplyFinished({ chatId: input.chatId, turnId: input.turnId, state });
+            if (options?.notify) await notifyOwner();
+          }),
+          finish: () => end(async () => {
+            await stream.finish();
+            await recordReplyFinished({ chatId: input.chatId, turnId: input.turnId, state: "completed" });
+            await notifyOwner();
+          }),
+        };
       };
-      return {
-        append: (text) => stream.append(text),
-        updateProcess: (update) => stream.updateProcess(update),
-        setStopTurnId: (turnId) => stream.setStopTurnId(turnId),
-        terminate: async (state, body, options) => {
-          await stream.terminate(state, body, options);
-          await recordReplyFinished({ chatId: input.chatId, turnId: input.turnId, state });
-          if (options?.notify) await notifyOwner();
-        },
-        finish: async () => {
-          await stream.finish();
-          await recordReplyFinished({ chatId: input.chatId, turnId: input.turnId, state: "completed" });
-          await notifyOwner();
-        },
-      };
+      // Reserve the owner before awaiting settings or card I/O. Concurrent
+      // hook, polling and stop callers all receive this same turn session.
+      const opening = open();
+      replySessions.set(input.turnId, opening);
+      try {
+        return await opening;
+      } catch (error) {
+        replySessions.delete(input.turnId);
+        throw error;
+      }
     },
     async updateStage(input) {
       store?.recordOutboundIntent({ idempotencyKey: `desktop-stage:${input.turnId}`, kind: "desktop-stage", payload: { label: input.label } });
-      store?.setOutboundIntentResult(`desktop-stage:${input.turnId}`, { label: input.label });
+      store?.setOutboundIntentResult(`desktop-stage:${input.turnId}`, { label: input.label, ...(input.state === undefined ? {} : { state: input.state }) });
       await streams.get(input.turnId)?.updateProcess({ stage: input.label });
-      await streams.get(input.turnId)?.setStatus("processing", { step: input.label });
+      await streams.get(input.turnId)?.setStatus(input.state ?? "processing", { step: input.label });
+      if (streams.has(input.turnId)) store?.markReplyCardStreamState(input.turnId, input.state ?? "processing");
     },
     async updateProcess(input) {
       if (!pendingProcess.has(input.turnId) && pendingProcess.size >= 100) {

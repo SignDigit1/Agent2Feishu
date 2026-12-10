@@ -104,7 +104,7 @@ describe("hook-event normalization", () => {
     });
     expect(first.envelope?.event).toBe("UserPromptSubmit");
     expect(first.envelope?.prompt).toBe("Fix lint");
-    expect(first.envelope?.turnId).toBe("turn-3");
+    expect(first.envelope?.turnId).toBe("conv-1:turn-3");
 
     const followup = await normalizeAntigravityHookInput({
       conversationId: "conv-1",
@@ -137,8 +137,8 @@ describe("hook-event normalization", () => {
       },
       { readLastAssistantMessage: async () => ({ text: "第二轮回复", stepIndex: 25 }) },
     );
-    expect(first.envelope?.turnId).toBe("step-12");
-    expect(second.envelope?.turnId).toBe("step-25");
+    expect(first.envelope?.turnId).toBe("conv-1:step-12");
+    expect(second.envelope?.turnId).toBe("conv-1:step-25");
     expect(first.envelope?.hookId).not.toBe(second.envelope?.hookId);
   });
 

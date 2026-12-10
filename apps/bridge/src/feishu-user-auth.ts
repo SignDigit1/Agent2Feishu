@@ -1,4 +1,5 @@
 import { KEYCHAIN_SERVICES, type CredentialStore } from "./credentials.js";
+import { feishuHttpInstance } from "@codex-feishu/feishu/network";
 
 const TOKEN_URL = "https://open.feishu.cn/open-apis/authen/v2/oauth/token";
 const MUTE_URL = "https://open.feishu.cn/open-apis/im/v1/chat_user_setting/batch_update";
@@ -149,22 +150,24 @@ function parseBundle(value: Uint8Array | null): UserOAuthBundle | null {
 
 async function defaultJsonRequest(url: string, options: JsonRequestOptions): Promise<unknown> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  timeout.unref?.();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  timer.unref();
   try {
-    const response = await fetch(url, {
+    const request = {
+      url,
       method: options.method ?? "POST",
       headers: options.headers,
-      body: JSON.stringify(options.body),
+      data: options.body,
+      timeout: REQUEST_TIMEOUT_MS,
       signal: controller.signal,
-    });
-    if (!response.ok) throw new FeishuUserApiError(response.status);
-    return await response.json();
+    };
+    return await feishuHttpInstance.request(request);
   } catch (error) {
-    if (error instanceof FeishuUserApiError) throw error;
-    throw new Error("Feishu user API request failed");
+    const status = (error as { response?: { status?: unknown } })?.response?.status;
+    if (typeof status === "number") throw new FeishuUserApiError(status);
+    throw new Error("Feishu user API request failed", { cause: error });
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timer);
   }
 }
 

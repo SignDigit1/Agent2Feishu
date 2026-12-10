@@ -167,6 +167,7 @@ export interface ReplyStreamOptions {
   onCardReserved?(input: { chunkIndex: number; cardId: string }): Promise<void> | void;
   onCardVisible?(input: { chunkIndex: number; cardId: string; messageId: string }): Promise<void> | void;
   claimSequence?(cardId: string): number;
+  enqueueCardMutation?(cardId: string, operation: () => Promise<void>): Promise<void>;
   processDisplayMode?: "off" | "compact" | "detailed";
 }
 
@@ -421,6 +422,7 @@ export class ReplyStream {
   readonly #onCardReserved: ReplyStreamOptions["onCardReserved"];
   readonly #onCardVisible: ReplyStreamOptions["onCardVisible"];
   readonly #claimSequence: ReplyStreamOptions["claimSequence"];
+  readonly #enqueueCardMutation: ReplyStreamOptions["enqueueCardMutation"];
   #footer: ReplyCardFooter;
   #state: ReplyState;
   #rawBody = "";
@@ -460,6 +462,7 @@ export class ReplyStream {
     this.#onCardReserved = options.onCardReserved;
     this.#onCardVisible = options.onCardVisible;
     this.#claimSequence = options.claimSequence;
+    this.#enqueueCardMutation = options.enqueueCardMutation;
     this.#cards = options.existingCards?.map((card) => ({ ...card })) ?? [];
     this.#footer = options.footer ?? {};
     this.#state = options.initialState ?? "processing";
@@ -495,8 +498,8 @@ export class ReplyStream {
   }
 
   async setStatus(state: ReplyState, footer?: Partial<ReplyCardFooter>): Promise<void> {
+    if (this.#finished) return;
     if (terminal(state)) return this.#finish(state, footer);
-    if (this.#finished) throw new Error("Reply stream is already finished");
     if (this.#processTimer !== undefined) {
       clearTimeout(this.#processTimer);
       this.#processTimer = undefined;
@@ -579,7 +582,7 @@ export class ReplyStream {
     this.#terminalPromise = this.#enqueue(async () => {
       await started;
       this.#state = state;
-      this.#footer = { ...this.#footer, ...footer };
+      this.#footer = { ...this.#footer, ...footer, step: footer?.step };
       if (this.#fallback) {
         await this.#sendPostFallback();
         return;
@@ -637,9 +640,12 @@ export class ReplyStream {
     const bytes = envelopeBytes(request.envelope);
     if (bytes > REPLY_TRANSPORT_BUDGET_BYTES) throw new ReplyTransportBudgetError(bytes);
     if (
-      request.operation === "card.update" ||
-      request.operation === "cardElement.content" ||
-      request.operation === "card.settings"
+      this.#enqueueCardMutation === undefined &&
+      (
+        request.operation === "card.update" ||
+        request.operation === "cardElement.content" ||
+        request.operation === "card.settings"
+      )
     ) {
       const now = Date.now();
       const delay = this.#lastMutationAt === undefined ? 0 : Math.max(0, this.#lastMutationAt + UPDATE_INTERVAL_MS - now);
@@ -647,6 +653,21 @@ export class ReplyStream {
       this.#lastMutationAt = Date.now();
     }
     return this.#transport.request(request);
+  }
+
+  async #mutateCard(
+    cardId: string,
+    request: (sequence: number) => ReplyTransportRequest,
+  ): Promise<void> {
+    const operation = async (): Promise<void> => {
+      const sequence = this.#nextSequence(cardId);
+      await this.#send(request(sequence));
+    };
+    if (this.#enqueueCardMutation === undefined) {
+      await operation();
+      return;
+    }
+    await this.#enqueueCardMutation(cardId, operation);
   }
 
   #cardChunks(body: string): string[] {
@@ -695,11 +716,11 @@ export class ReplyStream {
             stopTurnId: index === 0 ? this.#stopTurnId : undefined,
             process: index === 0 ? this.#process() : undefined,
           });
-          const sequence = this.#nextSequence(this.#cards[index]!.cardId);
-          await this.#send({
+          const cardId = this.#cards[index]!.cardId;
+          await this.#mutateCard(cardId, (sequence) => ({
             operation: "card.update",
-            envelope: updateEnvelope(this.#cards[index]!.cardId, card, sequence),
-          });
+            envelope: updateEnvelope(cardId, card, sequence),
+          }));
         }
         for (let index = this.#cards.length; index < chunks.length; index += 1) {
           const card = renderReplyCard({
@@ -719,11 +740,11 @@ export class ReplyStream {
       }
 
       for (let index = 0; index < chunks.length; index += 1) {
-        const sequence = this.#nextSequence(this.#cards[index]!.cardId);
-        await this.#send({
+        const cardId = this.#cards[index]!.cardId;
+        await this.#mutateCard(cardId, (sequence) => ({
           operation: "cardElement.content",
-          envelope: contentEnvelope(this.#cards[index]!.cardId, chunks[index]!, sequence),
-        });
+          envelope: contentEnvelope(cardId, chunks[index]!, sequence),
+        }));
       }
     } catch (error) {
       if (fallbackReason(error) === null) throw error;
@@ -746,11 +767,11 @@ export class ReplyStream {
         stopTurnId: index === 0 ? this.#stopTurnId : undefined,
         process: index === 0 ? this.#process() : undefined,
       });
-      const sequence = this.#nextSequence(this.#cards[index]!.cardId);
-      await this.#send({
+      const cardId = this.#cards[index]!.cardId;
+      await this.#mutateCard(cardId, (sequence) => ({
         operation: "card.update",
-        envelope: updateEnvelope(this.#cards[index]!.cardId, card, sequence),
-      });
+        envelope: updateEnvelope(cardId, card, sequence),
+      }));
     }
     for (let index = this.#cards.length; index < this.#chunks.length; index += 1) {
       const card = renderReplyCard({

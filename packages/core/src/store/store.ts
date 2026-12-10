@@ -243,6 +243,7 @@ export interface ThreadModelPreferenceInput {
   reasoningEffort?: string | null;
   serviceTier?: string | null;
   processDisplayMode?: ProcessDisplayMode;
+  inputMode?: "queue" | "steer";
   updatedAt?: number;
 }
 
@@ -252,6 +253,7 @@ export interface ThreadModelPreference {
   reasoningEffort: string | null;
   serviceTier: string | null;
   processDisplayMode: ProcessDisplayMode;
+  inputMode: "queue" | "steer";
   updatedAt: number;
 }
 
@@ -610,13 +612,23 @@ export class SyncStore {
   listActiveChatIds(): string[] {
     return this.#db
       .prepare<[], { chat_id: string }>(`
-        SELECT chat_id
+        SELECT chats.chat_id
         FROM chats
-        WHERE state = 'active'
-        ORDER BY id
+        INNER JOIN threads ON threads.thread_id = chats.thread_id
+        WHERE chats.state = 'active'
+        ORDER BY threads.last_observed_at DESC, chats.id DESC
       `)
       .all()
       .map((row) => row.chat_id);
+  }
+
+  listActiveChatActivity(): ReadonlyMap<string, number> {
+    const rows = this.#db.prepare<[], { chat_id: string; last_observed_at: number }>(`
+      SELECT chats.chat_id, threads.last_observed_at FROM chats
+      INNER JOIN threads ON threads.thread_id = chats.thread_id
+      WHERE chats.state = 'active'
+    `).all();
+    return new Map(rows.map((row) => [row.chat_id, row.last_observed_at]));
   }
 
   listActiveThreadChatMappings(): ThreadChatMapping[] {
@@ -2218,6 +2230,15 @@ export class SyncStore {
     `).run(issuedAt, messageId, ownerToken).changes === 1;
   }
 
+  finishPendingInputUiWithoutTurn(messageId: string, ownerToken: string, now = Date.now()): boolean {
+    // Steering adds input to an existing turn. Do not steal that turn's unique
+    // source-message/card binding or leave this input eligible for queue replay.
+    return this.#db.prepare<[number, string, string]>(`
+      UPDATE ui_input_deliveries SET state = 'completed', completed_at = ?
+      WHERE message_id = ? AND owner_token = ? AND state = 'ui_issuing'
+    `).run(now, messageId, ownerToken).changes === 1;
+  }
+
   markPendingInputUiNeedsConfirmation(messageId: string, ownerToken: string): boolean {
     return this.#db.prepare<[string, string]>(`
       UPDATE ui_input_deliveries SET state = 'needs_confirmation'
@@ -2225,14 +2246,15 @@ export class SyncStore {
     `).run(messageId, ownerToken).changes === 1;
   }
 
-  bindUiInputTurn(input: { threadId: string; turnId: string; prompt: string; now?: number }): UiInputTurnBinding | null {
+  bindUiInputTurn(input: { threadId: string; turnId: string; prompt: string; messageId?: string; now?: number }): UiInputTurnBinding | null {
     type Row = { message_id: string };
     const bind = this.#db.transaction((): UiInputTurnBinding | null => {
-      const row = this.#db.prepare<[string, string], Row>(`
+      const row = this.#db.prepare<[string, string, string | null, string | null], Row>(`
         SELECT message_id FROM ui_input_deliveries
         WHERE thread_id = ? AND prompt_fingerprint = ? AND state = 'ui_issued'
+          AND (? IS NULL OR message_id = ?)
         ORDER BY created_at ASC, message_id COLLATE BINARY ASC LIMIT 1
-      `).get(input.threadId, uiPromptFingerprint(input.prompt));
+      `).get(input.threadId, uiPromptFingerprint(input.prompt), input.messageId ?? null, input.messageId ?? null);
       if (row === undefined) return null;
       const intentKey = `feishu-turn:${row.message_id}`;
       const originPayload = { intentKey, threadId: input.threadId, messageId: row.message_id, delivery: "ui" };
@@ -2244,6 +2266,11 @@ export class SyncStore {
         UPDATE ui_input_deliveries SET state = 'completed', turn_id = ?, completed_at = ?
         WHERE message_id = ? AND state = 'ui_issued'
       `).run(input.turnId, input.now ?? Date.now(), row.message_id);
+      // The queued placeholder becomes the actual turn's card in the same
+      // transaction as its input binding, retaining the Feishu message/card IDs.
+      this.#db.prepare<[string, string]>(`
+        UPDATE reply_cards SET turn_id = ? WHERE turn_id = ?
+      `).run(input.turnId, `feishu:${row.message_id}`);
       return updated.changes === 1 ? { threadId: input.threadId, messageId: row.message_id, turnId: input.turnId, intentKey } : null;
     });
     return bind.immediate();
@@ -2344,7 +2371,7 @@ export class SyncStore {
       .prepare<[number], { turn_id: string }>(`
         SELECT DISTINCT turn_id
         FROM reply_cards
-        WHERE stream_state = 'processing'
+        WHERE stream_state IN ('processing', 'queued', 'waiting-result')
         ORDER BY id DESC
         LIMIT ?
       `)
@@ -2352,11 +2379,30 @@ export class SyncStore {
       .map((row) => row.turn_id);
   }
 
+  reconcileCompletedReplyCardStates(): number {
+    return this.#db.prepare(`
+      UPDATE reply_cards
+      SET stream_state = 'completed'
+      WHERE stream_state IN ('processing', 'queued', 'waiting-result')
+        AND EXISTS (
+          SELECT 1
+          FROM outbound_intents
+          WHERE outbound_intents.kind = 'desktop-reply'
+            AND outbound_intents.state = 'completed'
+            AND substr(
+              outbound_intents.idempotency_key,
+              -(length(reply_cards.turn_id) + 1)
+            ) = ':' || reply_cards.turn_id
+        )
+    `).run().changes;
+  }
+
   markReplyCardStreamState(turnId: string, streamState: ReplyState): number {
     if (turnId.length === 0) throw new TypeError("turnId must not be empty");
-    return this.#db.prepare<[ReplyState, string]>(`
+    return this.#db.prepare<[ReplyState, string, ReplyState]>(`
       UPDATE reply_cards SET stream_state = ? WHERE turn_id = ?
-    `).run(streamState, turnId).changes;
+        AND (? IN ('completed', 'failed', 'interrupted') OR stream_state NOT IN ('completed', 'failed', 'interrupted'))
+    `).run(streamState, turnId, streamState).changes;
   }
 
   findReservedReplyCards(turnId: string): Array<Omit<ReplyCardDelivery, "messageId">> {
@@ -2371,15 +2417,18 @@ export class SyncStore {
       .map((row) => ({ turnId: row.turn_id, chunkIndex: row.chunk_index, cardId: row.card_id }));
   }
 
-  claimReplyCardSequence(turnId: string, cardId: string): number {
+  claimReplyCardSequence(turnId: string, cardId: string, minimumSequence = 1): number {
+    if (!Number.isInteger(minimumSequence) || minimumSequence < 1 || minimumSequence > 2_147_483_647) {
+      throw new TypeError("minimumSequence must be a positive int32");
+    }
     const row = this.#db
-      .prepare<[string, string], { last_version: number }>(`
+      .prepare<[number, string, string], { last_version: number }>(`
         UPDATE reply_cards
-        SET last_version = last_version + 1
+        SET last_version = MAX(last_version + 1, ?)
         WHERE turn_id = ? AND card_id = ? AND last_version < 2147483647
         RETURNING last_version
       `)
-      .get(turnId, cardId);
+      .get(minimumSequence, turnId, cardId);
     if (row === undefined) throw new Error("Unable to allocate Feishu reply-card sequence");
     return row.last_version;
   }
@@ -2460,26 +2509,29 @@ export class SyncStore {
     if (input.reasoningEffort !== undefined && input.reasoningEffort !== null && input.reasoningEffort.trim() === "") throw new Error("Reasoning effort must be non-empty");
     if (input.serviceTier !== undefined && input.serviceTier !== null && input.serviceTier.trim() === "") throw new Error("Service tier must be non-empty");
     if (input.processDisplayMode !== undefined && !["off", "compact", "detailed"].includes(input.processDisplayMode)) throw new Error("Process display mode is invalid");
+    if (input.inputMode !== undefined && input.inputMode !== "queue" && input.inputMode !== "steer") throw new Error("Input mode is invalid");
     const updatedAt = input.updatedAt ?? Date.now();
     const reasoningEffort = input.reasoningEffort ?? null;
     const serviceTier = input.serviceTier ?? null;
     const processDisplayMode = input.processDisplayMode ?? this.findThreadModelPreference(input.threadId)?.processDisplayMode ?? "compact";
-    this.#db.prepare<[string, string, string | null, string | null, ProcessDisplayMode, number]>(`
-      INSERT INTO thread_preferences (thread_id, model, reasoning_effort, service_tier, process_display_mode, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+    const inputMode = input.inputMode ?? this.findThreadModelPreference(input.threadId)?.inputMode ?? "queue";
+    this.#db.prepare<[string, string, string | null, string | null, ProcessDisplayMode, string, number]>(`
+      INSERT INTO thread_preferences (thread_id, model, reasoning_effort, service_tier, process_display_mode, input_mode, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(thread_id) DO UPDATE SET
         model = excluded.model,
         reasoning_effort = excluded.reasoning_effort,
         service_tier = excluded.service_tier,
         process_display_mode = excluded.process_display_mode,
+        input_mode = excluded.input_mode,
         updated_at = excluded.updated_at
-    `).run(input.threadId, input.model, reasoningEffort, serviceTier, processDisplayMode, updatedAt);
-    return { threadId: input.threadId, model: input.model, reasoningEffort, serviceTier, processDisplayMode, updatedAt };
+    `).run(input.threadId, input.model, reasoningEffort, serviceTier, processDisplayMode, inputMode, updatedAt);
+    return { threadId: input.threadId, model: input.model, reasoningEffort, serviceTier, processDisplayMode, inputMode, updatedAt };
   }
 
   findThreadModelPreference(threadId: string): ThreadModelPreference | null {
-    const row = this.#db.prepare<[string], { thread_id: string; model: string; reasoning_effort: string | null; service_tier: string | null; process_display_mode: string; updated_at: number }>(`
-      SELECT thread_id, model, reasoning_effort, service_tier, process_display_mode, updated_at FROM thread_preferences WHERE thread_id = ?
+    const row = this.#db.prepare<[string], { thread_id: string; model: string; reasoning_effort: string | null; service_tier: string | null; process_display_mode: string; input_mode: "queue" | "steer"; updated_at: number }>(`
+      SELECT thread_id, model, reasoning_effort, service_tier, process_display_mode, input_mode, updated_at FROM thread_preferences WHERE thread_id = ?
     `).get(threadId);
     return row === undefined ? null : {
       threadId: row.thread_id,
@@ -2487,6 +2539,7 @@ export class SyncStore {
       reasoningEffort: row.reasoning_effort,
       serviceTier: row.service_tier,
       processDisplayMode: row.process_display_mode === "off" || row.process_display_mode === "detailed" ? row.process_display_mode : "compact",
+      inputMode: row.input_mode,
       updatedAt: row.updated_at,
     };
   }

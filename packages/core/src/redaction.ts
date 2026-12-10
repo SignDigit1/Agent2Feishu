@@ -32,6 +32,18 @@ function compactReference(value: string): string {
 }
 
 function renderResponseAnnotations(value: string): string {
+  value = value.replace(/^\s*<in-app-browser-context\b[^>]*>[\s\S]*?\n<\/?in-app-browser-context>\s*(?:## My request:\s*)?/u, "");
+  const questionReply = value.trim().match(/^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/u);
+  if (questionReply !== null) {
+    try {
+      const answers: unknown = JSON.parse(questionReply[1]!);
+      if (Array.isArray(answers) && answers.every((answer) => isRecord(answer) && typeof answer.question === "string" && typeof answer.answer === "string")) {
+        return answers.map((answer) => `↪ 引用\n│ ${compactReference(answer.question)}\n\n💬 输入\n${answer.answer}`).join("\n\n");
+      }
+    } catch {
+      // Preserve unrecognized input; only the known question-reply format is rendered.
+    }
+  }
   const leadingWhitespace = value.match(/^\s*/u)?.[0] ?? "";
   const input = value.slice(leadingWhitespace.length);
   if (!input.startsWith(responseAnnotationsHeader)) return value;

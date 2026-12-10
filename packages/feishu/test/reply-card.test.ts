@@ -10,6 +10,10 @@ const footer = {
 };
 
 describe("renderReplyCard", () => {
+  it("does not label queued or historically unfinished turns as running", () => {
+    expect(renderReplyCard({ state: "queued", body: "", footer: {} }).header.title.content).toBe("Codex 已排队");
+    expect(renderReplyCard({ state: "waiting-result", body: "", footer: {} }).header.title.content).toBe("Codex 等待结果");
+  });
   it("renders a secret-redacted process panel expanded while running and collapsed after completion", () => {
     const processing = renderReplyCard({
       state: "processing",

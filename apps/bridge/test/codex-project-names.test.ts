@@ -58,6 +58,44 @@ describe("Codex project names", () => {
     ]);
   });
 
+  it("falls back to the configured workspace root when Codex has no explicit task assignment", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "codex-project-name-"));
+    directories.push(root);
+    const statePath = path.join(root, "state.json");
+    await writeFile(statePath, JSON.stringify({
+      "local-projects": {
+        recorder: { name: "录音笔 app", rootPaths: ["/workspace/harness"] },
+      },
+    }));
+    const resolver = new CodexProjectNameResolver(statePath);
+    await resolver.refresh();
+
+    expect(resolver.nameForThread("unassigned", "/workspace/harness")).toBe("录音笔 app");
+    expect(resolver.nameForThread("unassigned", "/workspace/harness/packages/app")).toBe("录音笔 app");
+    expect(resolver.nameForThread("unassigned", "/workspace/other")).toBeNull();
+  });
+
+  it("prefers an explicit assignment and otherwise uses the most specific configured workspace root", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "codex-project-name-"));
+    directories.push(root);
+    const statePath = path.join(root, "state.json");
+    await writeFile(statePath, JSON.stringify({
+      "local-projects": {
+        parent: { name: "父工作空间", rootPaths: ["/workspace"] },
+        child: { name: "子工作空间", rootPaths: ["/workspace/harness"] },
+        assigned: { name: "显式分配", rootPaths: ["/elsewhere"] },
+      },
+      "thread-project-assignments": {
+        assigned: { projectKind: "local", projectId: "assigned" },
+      },
+    }));
+    const resolver = new CodexProjectNameResolver(statePath);
+    await resolver.refresh();
+
+    expect(resolver.nameForThread("unassigned", "/workspace/harness/app")).toBe("子工作空间");
+    expect(resolver.nameForThread("assigned", "/workspace/harness/app")).toBe("显式分配");
+  });
+
   it("keeps the last valid snapshot during an incomplete state-file update", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "codex-project-name-"));
     directories.push(root);

@@ -8,6 +8,7 @@
     "./cards/approval-card": "./src/cards/approval-card.ts",
     "./cards/stream-controller": "./src/cards/stream-controller.ts",
     "./channel": "./src/channel.ts",
+    "./network": "./src/network.ts",
     "./groups": "./src/groups.ts",
     "./project-avatar": "./src/project-avatar.ts",
     "./media": "./src/media.ts",

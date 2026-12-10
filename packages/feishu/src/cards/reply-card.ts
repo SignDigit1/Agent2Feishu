@@ -43,6 +43,8 @@ export interface ReplyCard {
 }
 
 const presentation: Record<ReplyState, { template: ReplyCard["header"]["template"]; title: string }> = {
+  queued: { template: "blue", title: "Codex 已排队" },
+  "waiting-result": { template: "blue", title: "Codex 等待结果" },
   processing: { template: "blue", title: "Codex 正在处理" },
   "waiting-approval": { template: "orange", title: "等待授权" },
   completed: { template: "green", title: "Codex 回复" },

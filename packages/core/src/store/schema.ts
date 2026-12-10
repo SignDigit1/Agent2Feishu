@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 23;
+export const SCHEMA_VERSION = 24;
 
 const SCHEMA_V1 = `
   CREATE TABLE threads (
@@ -582,6 +582,14 @@ export function migrateSchema(db: Database.Database): void {
         db.exec("ALTER TABLE thread_preferences ADD COLUMN process_display_mode TEXT NOT NULL DEFAULT 'compact'");
       }
       db.pragma("user_version = 23");
+    })();
+  }
+  if (version < 24) {
+    db.transaction(() => {
+      if (hasTable(db, "thread_preferences") && !hasColumn(db, "thread_preferences", "input_mode")) {
+        db.exec("ALTER TABLE thread_preferences ADD COLUMN input_mode TEXT NOT NULL DEFAULT 'queue' CHECK (input_mode IN ('queue', 'steer'))");
+      }
+      db.pragma("user_version = 24");
     })();
   }
 }

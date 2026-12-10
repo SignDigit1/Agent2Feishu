@@ -26,6 +26,13 @@ export interface AntigravityInboundAdapterOptions {
   defaultModel?: string;
   resolveTranscriptPath?: (conversationId: string) => string;
   /**
+   * Optional fallback lookup: when the currently bound desktop conversation was
+   * deleted by the user, returns previous conversation IDs from the same Feishu
+   * group (newest first) so the adapter can fall back to the original surviving
+   * conversation's project, title, group, and transcript context.
+   */
+  findFallbackConversations?: (deletedConversationId: string) => Promise<string[]> | string[];
+  /**
    * Called when an idle desktop conversation is woken by creating a chained
    * follow-up conversation in the same project and `conversationGroupId`.
    * The bridge uses this to re-bind the Feishu chat to the new active conversation.
@@ -94,6 +101,7 @@ export class AntigravityInboundAdapter {
   readonly #defaultCwd: string;
   readonly #defaultModel: string | undefined;
   readonly #resolveTranscriptPath: (conversationId: string) => string;
+  readonly #findFallbackConversations: AntigravityInboundAdapterOptions["findFallbackConversations"];
   readonly #onConversationChained: AntigravityInboundAdapterOptions["onConversationChained"];
   readonly #continueConversation: AntigravityInboundAdapterOptions["continueConversation"];
 
@@ -104,6 +112,7 @@ export class AntigravityInboundAdapter {
     this.#defaultModel = options.defaultModel;
     this.#resolveTranscriptPath =
       options.resolveTranscriptPath ?? ((id) => defaultAntigravityTranscriptPath(id, home));
+    this.#findFallbackConversations = options.findFallbackConversations;
     this.#onConversationChained = options.onConversationChained;
     this.#continueConversation = options.continueConversation;
   }
@@ -111,14 +120,26 @@ export class AntigravityInboundAdapter {
   async readThread(threadId: string): Promise<{
     thread: { id: string; cwd: string; status: { type: "idle" | "active" } };
   }> {
-    const conv = await this.#client.getConversation(threadId);
-    return {
-      thread: {
-        id: conv.id,
-        cwd: this.#defaultCwd,
-        status: { type: mapRunState(conv.state?.runState) },
-      },
-    };
+    try {
+      const conv = await this.#client.getConversation(threadId);
+      return {
+        thread: {
+          id: conv.id,
+          cwd: this.#defaultCwd,
+          status: { type: mapRunState(conv.state?.runState) },
+        },
+      };
+    } catch {
+      // If the user deleted the bound desktop conversation, treat it as idle so
+      // `startTurn` can transparently create a fresh desktop conversation for this Feishu group.
+      return {
+        thread: {
+          id: threadId,
+          cwd: this.#defaultCwd,
+          status: { type: "idle" },
+        },
+      };
+    }
   }
 
   async resumeThread(input: { threadId: string }): Promise<{
@@ -147,27 +168,39 @@ export class AntigravityInboundAdapter {
       return { turn: { id: result.turnId, status: "inProgress" } };
     }
 
-    const previous = await this.#client.getConversation(input.threadId);
-    const projectId = previous.metadata?.projectId;
-    const title = continuationTitle(previous);
-    const existingGroupId = previous.annotations?.conversationGroupId?.trim();
+    let previous = await this.#client.getConversation(input.threadId).catch(() => null);
+    let sourceConversationId = input.threadId;
+    if (previous === null && this.#findFallbackConversations) {
+      const candidates = await this.#findFallbackConversations(input.threadId);
+      for (const candidateId of candidates) {
+        const found = await this.#client.getConversation(candidateId).catch(() => null);
+        if (found !== null) {
+          previous = found;
+          sourceConversationId = found.id;
+          break;
+        }
+      }
+    }
+    const projectId = previous?.metadata?.projectId;
+    const title = previous ? continuationTitle(previous) : undefined;
+    const existingGroupId = previous?.annotations?.conversationGroupId?.trim();
     const conversationGroupId =
-      existingGroupId && existingGroupId.length > 0 ? existingGroupId : `feishu-chain-${previous.id}`;
+      existingGroupId && existingGroupId.length > 0 ? existingGroupId : `feishu-chain-${sourceConversationId}`;
 
-    const transcriptPath = this.#resolveTranscriptPath(previous.id);
-    const summary = await buildContinuationSummary(transcriptPath).catch(() => null);
-    const promptText = composeChainedPrompt(previous.id, summary, userPrompt);
+    const transcriptPath = this.#resolveTranscriptPath(sourceConversationId);
+    const summary = previous ? await buildContinuationSummary(transcriptPath).catch(() => null) : null;
+    const promptText = composeChainedPrompt(sourceConversationId, summary, userPrompt);
 
     const created = await this.#client.createConversation({
       ...(projectId ? { projectId } : {}),
       ...(title ? { title } : {}),
       ...(input.model ?? this.#defaultModel ? { model: input.model ?? this.#defaultModel } : {}),
-      tags: ["feishu-sync", `feishu-parent:${previous.id}`],
+      tags: ["feishu-sync", `feishu-parent:${input.threadId}`],
       prompt: [{ text: promptText }],
     });
 
-    // Keep both the previous and chained conversations grouped in the desktop sidebar.
-    if (!existingGroupId) {
+    // Keep both the previous (if still present) and chained conversations grouped in the desktop sidebar.
+    if (previous && !existingGroupId) {
       await this.#client
         .updateConversation({
           conversationId: previous.id,
@@ -186,7 +219,7 @@ export class AntigravityInboundAdapter {
       .catch(() => undefined);
 
     await this.#onConversationChained?.({
-      previousConversationId: previous.id,
+      previousConversationId: input.threadId,
       newConversationId: created.id,
       conversationGroupId,
       projectId: projectId ?? null,

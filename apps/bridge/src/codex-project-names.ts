@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 
 interface ProjectState {
   "local-projects"?: Record<string, { id?: unknown; name?: unknown; rootPaths?: unknown }>;
@@ -14,7 +15,7 @@ export interface CodexLocalProject {
 
 export interface ProjectNameResolver {
   refresh(): Promise<boolean>;
-  nameForThread(threadId: string): string | null;
+  nameForThread(threadId: string, cwd?: string | null): string | null;
   listProjects?(): readonly CodexLocalProject[];
 }
 
@@ -35,8 +36,21 @@ export class CodexProjectNameResolver implements ProjectNameResolver {
     return this.#refreshing;
   }
 
-  nameForThread(threadId: string): string | null {
-    return this.#namesByThread.get(threadId) ?? null;
+  nameForThread(threadId: string, cwd?: string | null): string | null {
+    const assigned = this.#namesByThread.get(threadId);
+    if (assigned !== undefined) return assigned;
+    const normalizedCwd = normalizedPath(cwd);
+    if (normalizedCwd === null) return null;
+    const matches = this.#projects.flatMap((project) => project.rootPaths.flatMap((rootPath) => {
+      const normalizedRoot = normalizedPath(rootPath);
+      if (normalizedRoot === null || (normalizedCwd !== normalizedRoot && !normalizedCwd.startsWith(`${normalizedRoot}${path.sep}`))) {
+        return [];
+      }
+      return [{ name: project.name, rootLength: normalizedRoot.length }];
+    }));
+    const longest = Math.max(-1, ...matches.map((match) => match.rootLength));
+    const names = [...new Set(matches.filter((match) => match.rootLength === longest).map((match) => match.name))];
+    return names.length === 1 ? names[0]! : null;
   }
 
   listProjects(): readonly CodexLocalProject[] {
@@ -91,6 +105,11 @@ export class CodexProjectNameResolver implements ProjectNameResolver {
       return false;
     }
   }
+}
+
+function normalizedPath(value: string | null | undefined): string | null {
+  const trimmed = value?.trim() ?? "";
+  return trimmed.length === 0 ? null : path.resolve(trimmed);
 }
 
 function sameProjects(left: readonly CodexLocalProject[], right: readonly CodexLocalProject[]): boolean {

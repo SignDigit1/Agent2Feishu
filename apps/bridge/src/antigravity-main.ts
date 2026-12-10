@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,6 +10,7 @@ import {
   type AntigravityEndpoint,
 } from "@codex-feishu/antigravity/conversation-service";
 import { AntigravityInboundAdapter } from "@codex-feishu/antigravity/inbound-adapter";
+import type { InboundFeishuMessage } from "@codex-feishu/core/contracts";
 import { SyncStore } from "@codex-feishu/core/store";
 import { FeishuChannelAdapter } from "@codex-feishu/feishu/channel";
 import { FeishuGroups, createOfficialFeishuGroupApi } from "@codex-feishu/feishu/groups";
@@ -26,6 +28,7 @@ import {
   AntigravityFileCredentialStore,
   antigravityLsEndpointPath,
   antigravityRuntimePaths,
+  findPreviousGroupConversations,
   readAntigravityBridgeConfig,
   rebindChainedConversationInStore,
   saveAntigravityOwnerOpenId,
@@ -136,6 +139,7 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
   const inboundAdapter = new AntigravityInboundAdapter({
     client,
     ...(options.defaultModel ? { defaultModel: options.defaultModel } : {}),
+    findFallbackConversations: (deletedId) => findPreviousGroupConversations(paths.databasePath, deletedId),
     onConversationChained: (event) => {
       rebindChainedConversationInStore(store, event);
     },
@@ -170,6 +174,164 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
     },
   });
 
+const EXPLICIT_CONTINUE_PREFIX = /^(?:\/续|\/continue)(?:\s+|$)/u;
+const MAX_PENDING_IDLE_CONTINUATIONS = 100;
+
+function parseExplicitContinueCommand(text: string): string | null {
+  const trimmed = text.trim();
+  const match = trimmed.match(EXPLICIT_CONTINUE_PREFIX);
+  if (!match) return null;
+  return trimmed.slice(match[0].length).trim();
+}
+
+function buildIdleContinuationCard(input: {
+  requestId: string;
+  previewText: string;
+  status?: "pending" | "started" | "cancelled";
+}): Record<string, unknown> {
+  const status = input.status ?? "pending";
+  const preview = input.previewText.trim().slice(0, 240);
+  const header =
+    status === "started"
+      ? { template: "green", title: { tag: "plain_text", content: "已创建接续会话并开始执行" } }
+      : status === "cancelled"
+        ? { template: "grey", title: { tag: "plain_text", content: "已取消新建接续会话" } }
+        : { template: "blue", title: { tag: "plain_text", content: "桌面会话已空闲" } };
+
+  const bodyLines =
+    status === "started"
+      ? `已带上下文在 Antigravity 桌面端新建接续会话，正在处理：\n> ${preview}`
+      : status === "cancelled"
+        ? `已取消本次续接：\n> ${preview}`
+        : `当前 Antigravity 桌面会话已空闲，默认不自动新建会话（避免侧边栏裂变）。\n\n待执行指令：\n> ${preview}`;
+
+  const elements: Array<Record<string, unknown>> = [
+    {
+      tag: "markdown",
+      content: bodyLines,
+    },
+  ];
+
+  if (status === "pending") {
+    elements.push({
+      tag: "column_set",
+      flex_mode: "none",
+      horizontal_spacing: "8px",
+      columns: [
+        {
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              text: { tag: "plain_text", content: "续接执行" },
+              type: "primary",
+              behaviors: [
+                {
+                  type: "callback",
+                  value: { action: "antigravity-continue", requestId: input.requestId },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              text: { tag: "plain_text", content: "取消" },
+              type: "default",
+              behaviors: [
+                {
+                  type: "callback",
+                  value: { action: "antigravity-cancel", requestId: input.requestId },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true, update_multi: true },
+    header,
+    body: { elements },
+  };
+}
+
+async function sendIdleContinuationCard(
+  client: Pick<Client, "im">,
+  chatId: string,
+  replyToMessageId: string,
+  requestId: string,
+  previewText: string,
+): Promise<void> {
+  const content = JSON.stringify(buildIdleContinuationCard({ requestId, previewText, status: "pending" }));
+  await client.im.v1.message
+    .reply({
+      path: { message_id: replyToMessageId },
+      data: {
+        msg_type: "interactive",
+        content,
+      },
+    })
+    .catch(async () => {
+      await client.im.v1.message
+        .create({
+          params: { receive_id_type: "chat_id" },
+          data: {
+            receive_id: chatId,
+            msg_type: "interactive",
+            content,
+          },
+        })
+        .catch(() => undefined);
+    });
+}
+
+function idlePendingIntentKey(requestId: string): string {
+  return `antigravity-idle-pending:${requestId}`;
+}
+
+interface FeishuCardActionResponse {
+  toast?: {
+    type: "info" | "success" | "warning" | "error";
+    content: string;
+  };
+  card?: {
+    type: "raw";
+    data: Record<string, unknown>;
+  };
+}
+
+function buildIdleCardActionResponse(input: {
+  requestId: string;
+  previewText: string;
+  status: "started" | "cancelled";
+  toastType: "info" | "success";
+  toastContent: string;
+}): FeishuCardActionResponse {
+  return {
+    toast: {
+      type: input.toastType,
+      content: input.toastContent,
+    },
+    card: {
+      type: "raw",
+      data: buildIdleContinuationCard({
+        requestId: input.requestId,
+        previewText: input.previewText,
+        status: input.status,
+      }),
+    },
+  };
+}
+
   channel = (options.createChannel ?? ((input) => new FeishuChannelAdapter(input)))({
     appId: options.credentials.appId,
     appSecret: options.credentials.appSecret,
@@ -180,12 +342,72 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
       message: async (message) => {
         if (isDesktopMirrorText(message.text)) return;
         const active = store.findActiveThreadByChatId(message.chatId);
-        if (active !== null && store.findProjectPolicy(active.projectKey) === null) {
+        if (active === null) return;
+        if (store.findProjectPolicy(active.projectKey) === null) {
           store.saveProjectPolicy({ projectKey: active.projectKey, accessMode: "workspace-write" });
+        }
+        const threadState = await inboundAdapter.readThread(active.threadId);
+        if (threadState.thread.status.type !== "active") {
+          const explicitPrompt = parseExplicitContinueCommand(message.text);
+          if (explicitPrompt !== null && explicitPrompt.length > 0) {
+            await inboundRunner.onMessage({ ...message, text: explicitPrompt });
+            return;
+          }
+          const requestId = randomUUID().slice(0, 12);
+          store.recordOutboundIntent({
+            idempotencyKey: idlePendingIntentKey(requestId),
+            kind: "antigravity-idle-pending",
+            payload: message,
+          });
+          await sendIdleContinuationCard(feishuClient, message.chatId, message.messageId, requestId, message.text);
+          return;
         }
         await inboundRunner.onMessage(message);
       },
-      cardAction: async () => undefined,
+      cardAction: async (cardAction) => {
+        if (cardAction.operatorOpenId !== options.ownerOpenId) return;
+        const value = cardAction.action as { action?: unknown; requestId?: unknown } | null;
+        if (!value || typeof value.requestId !== "string") return;
+        if (value.action !== "antigravity-continue" && value.action !== "antigravity-cancel") return;
+
+        const key = idlePendingIntentKey(value.requestId);
+        const intent = store.findOutboundIntent(key);
+        if (!intent || intent.state !== "pending") {
+          return buildIdleCardActionResponse({
+            requestId: value.requestId,
+            previewText: "该请求已处理或已过期，请重新发消息",
+            status: "cancelled",
+            toastType: "info",
+            toastContent: "该请求已处理或已过期",
+          });
+        }
+        const pending = intent.payload as InboundFeishuMessage;
+        store.completeOutboundIntent(key, { decision: value.action });
+
+        if (value.action === "antigravity-cancel") {
+          return buildIdleCardActionResponse({
+            requestId: value.requestId,
+            previewText: pending.text,
+            status: "cancelled",
+            toastType: "info",
+            toastContent: "已取消",
+          });
+        }
+
+        // Kick off chained desktop conversation asynchronously so Feishu receives
+        // the synchronous card replacement + toast well within the 3s callback SLA.
+        void inboundRunner.onMessage(pending).catch((error) => {
+          options.warn?.(`Idle card continuation failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+
+        return buildIdleCardActionResponse({
+          requestId: value.requestId,
+          previewText: pending.text,
+          status: "started",
+          toastType: "success",
+          toastContent: "正在新建接续会话…",
+        });
+      },
     },
   });
 
@@ -304,6 +526,14 @@ export async function runInstalledAntigravityBridgeDaemon(): Promise<void> {
 }
 
 const entryPoint = process.argv[1];
-if (entryPoint && pathToFileURL(entryPoint).href === import.meta.url) {
-  await runInstalledAntigravityBridgeDaemon();
+const isDirectExecution =
+  typeof entryPoint === "string" &&
+  (entryPoint.endsWith("bridge.cjs") ||
+    entryPoint.endsWith("antigravity-main.ts") ||
+    (typeof import.meta?.url === "string" && pathToFileURL(entryPoint).href === import.meta.url));
+if (isDirectExecution) {
+  void runInstalledAntigravityBridgeDaemon().catch((error) => {
+    console.error("[antigravity-feishu-sync] Fatal error:", error);
+    process.exitCode = 1;
+  });
 }

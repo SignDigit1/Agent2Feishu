@@ -3,7 +3,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   normalizeAntigravityHookInput,
@@ -167,6 +167,16 @@ describe("Antigravity Feishu Sync isolation & end-to-end flow", () => {
 
     const sentMessages: Array<{ receiveId: string; msgType: string; content: string }> = [];
     let onInboundMessage: ((msg: InboundFeishuMessage) => Promise<void>) | undefined;
+    let onCardAction:
+      | ((action: {
+          eventId: string;
+          chatId: string;
+          messageId: string;
+          operatorOpenId: string;
+          action: unknown;
+          createdAt: number;
+        }) => Promise<void>)
+      | undefined;
 
     const chatState: Record<string, unknown> = { name: "接口巡检", description: "", avatar: "" };
     const chatApi = {
@@ -244,6 +254,7 @@ describe("Antigravity Feishu Sync isolation & end-to-end flow", () => {
       createClient: () => fakeFeishuClient,
       createChannel: (input) => {
         onInboundMessage = input.handlers.message;
+        onCardAction = input.handlers.cardAction;
         return {
           connect: async () => undefined,
           close: async () => undefined,
@@ -285,11 +296,13 @@ describe("Antigravity Feishu Sync isolation & end-to-end flow", () => {
       // Outbound hook should have created a Feishu group and emitted the reply.
       expect(sentMessages.length).toBeGreaterThan(0);
 
-      // Now simulate an inbound Feishu follow-up while the desktop conversation is idle.
+      // Now simulate an inbound Feishu follow-up while the desktop conversation is idle:
+      // 1) Plain text sends an interactive continue/cancel card and does NOT auto-spawn a session.
       expect(onInboundMessage).toBeDefined();
+      expect(onCardAction).toBeDefined();
       await onInboundMessage!({
-        eventId: "evt-wake-1",
-        messageId: "om_user_wake_1",
+        eventId: "evt-idle-plain-1",
+        messageId: "om_user_plain_1",
         chatId: "oc_ag_chat_1",
         senderOpenId: "ou_owner_1",
         text: "再帮我顺便检查一下日志",
@@ -297,8 +310,37 @@ describe("Antigravity Feishu Sync isolation & end-to-end flow", () => {
         createdAt: Date.now(),
         attachments: [],
       });
+      expect(createdConversations).toHaveLength(0);
 
-      expect(createdConversations).toHaveLength(1);
+      const cardReply = sentMessages.find((m) => m.msgType === "interactive" && m.content.includes("antigravity-continue"));
+      expect(cardReply).toBeDefined();
+      const requestIdMatch = cardReply!.content.match(/"requestId":"([^"]+)"/);
+      expect(requestIdMatch?.[1]).toBeTruthy();
+
+      // 2) Clicking the "续接执行" button returns a synchronous Feishu card replacement + toast
+      //    and creates one chained desktop conversation.
+      const cardResponse = await onCardAction!({
+        eventId: "evt-card-click-1",
+        chatId: "oc_ag_chat_1",
+        messageId: "om_card_1",
+        operatorOpenId: "ou_owner_1",
+        action: { action: "antigravity-continue", requestId: requestIdMatch![1] },
+        createdAt: Date.now(),
+      });
+      expect(cardResponse).toMatchObject({
+        toast: { type: "success" },
+        card: {
+          type: "raw",
+          data: {
+            schema: "2.0",
+            header: { template: "green" },
+          },
+        },
+      });
+
+      await vi.waitFor(() => {
+        expect(createdConversations).toHaveLength(1);
+      });
       const promptItems = createdConversations[0]?.prompt as Array<{ text: string }>;
       expect(promptItems[0]?.text).toContain("再帮我顺便检查一下日志");
     } finally {

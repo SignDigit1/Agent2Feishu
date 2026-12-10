@@ -217,10 +217,12 @@ export function renderTaskSettingsCard(input: {
   currentEffort: string | null;
   currentServiceTier: string | null;
   currentProcessDisplayMode?: ProcessDisplayMode;
+  currentInputMode?: "queue" | "steer";
   models: TaskSettingsModelOption[];
   saved?: boolean;
 }): ApprovalCard {
   const processDisplayMode = input.currentProcessDisplayMode ?? "compact";
+  const inputMode = input.currentInputMode ?? "queue";
   const current = input.models.find((model) => model.model === input.currentModel);
   const currentLabel = current?.displayName ?? input.currentModel ?? "暂时无法读取";
   const effectiveEffort = current?.supportedReasoningEfforts.some((option) => option.reasoningEffort === input.currentEffort)
@@ -282,6 +284,18 @@ export function renderTaskSettingsCard(input: {
     ],
   });
   formElements.push({
+    tag: "select_static",
+    name: "inputMode",
+    width: "fill",
+    required: true,
+    placeholder: { tag: "plain_text", content: "选择飞书输入方式" },
+    initial_option: inputMode,
+    options: [
+      { text: { tag: "plain_text", content: "排队：作为下一轮输入" }, value: "queue" },
+      { text: { tag: "plain_text", content: "直接引导：补充到当前运行回合" }, value: "steer" },
+    ],
+  });
+  formElements.push({
     tag: "button",
     name: "save",
     form_action_type: "submit",
@@ -295,6 +309,7 @@ export function renderTaskSettingsCard(input: {
     config: { update_multi: true },
     header: { template: "blue", title: { tag: "plain_text", content: "任务设置" } },
     body: { elements: [
+      { tag: "markdown", content: `**飞书输入方式** · ${inputMode === "steer" ? "直接引导" : "排队"}\n直接引导需要运行中的当前回合；发送失败不会自动改为排队。` },
       { tag: "markdown", content: `${input.saved === true ? "✅ 设置已保存，从下一条飞书输入开始生效。\n\n" : ""}**模型** · ${currentLabel}\n\n**当前配置**\n模型：${currentLabel}\n推理强度：${effectiveEffort === null ? "无" : effortLabel(effectiveEffort)}\n推理速度：${effectiveServiceTier === null ? "标准" : current?.serviceTiers.find((tier) => tier.id === effectiveServiceTier)?.name ?? effectiveServiceTier}\n过程展示：${processDisplayMode === "off" ? "关闭" : processDisplayMode === "detailed" ? "详细" : "精简"}` },
       {
         tag: "select_static",
@@ -318,7 +333,7 @@ export function renderTaskSettingsCard(input: {
 export function renderNewTaskProjectCard(input: { requestRef: string; projects: NewTaskProjectOption[] }): ApprovalCard {
   const choices = [
     ...input.projects.map((project) => ({ label: project.label, projectRef: project.projectRef })),
-    { label: "不关联项目", projectRef: "recent" },
+    { label: "最近", projectRef: "recent" },
   ];
   return {
     schema: "2.0",

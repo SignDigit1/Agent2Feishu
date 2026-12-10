@@ -16,6 +16,10 @@ interface ModelEntry extends TaskSettingsModelOption {
 }
 
 interface TaskSettingsCodex {
+  readonly isSharedConnection?: boolean;
+  resumeThread?(input: { threadId: string; excludeTurns: true }): Promise<{
+    model: string; reasoningEffort: string | null; serviceTier: string | null;
+  }>;
   listModels(input: {
     cursor: string | null;
     limit: number;
@@ -173,11 +177,11 @@ export class TaskSettingsManager {
       : null;
     await this.#updateCard({
       messageId: input.messageId,
-      card: this.#card(models, selected.model, effort, serviceTier, preference?.processDisplayMode ?? "compact"),
+      card: this.#card(models, selected.model, effort, serviceTier, preference?.processDisplayMode ?? "compact", false, preference?.inputMode ?? "queue"),
     });
   }
 
-  async save(input: { chatId: string; messageId: string; model: string; effort: string | null; serviceTier: string | null; processDisplayMode: ProcessDisplayMode }): Promise<void> {
+  async save(input: { chatId: string; messageId: string; model: string; effort: string | null; serviceTier: string | null; processDisplayMode: ProcessDisplayMode; inputMode?: "queue" | "steer" }): Promise<void> {
     const mapping = this.#store.findActiveThreadByChatId(input.chatId);
     if (mapping === null) return;
     const models = await this.#models();
@@ -200,10 +204,11 @@ export class TaskSettingsManager {
       reasoningEffort: effort,
       serviceTier,
       processDisplayMode: input.processDisplayMode,
+      ...(input.inputMode === undefined ? {} : { inputMode: input.inputMode }),
     });
     await this.#updateCard({
       messageId: input.messageId,
-      card: this.#card(models, selected.model, effort, serviceTier, input.processDisplayMode, true),
+      card: this.#card(models, selected.model, effort, serviceTier, input.processDisplayMode, true, this.#store.findThreadModelPreference(mapping.threadId)?.inputMode ?? "queue"),
     });
   }
 
@@ -214,12 +219,14 @@ export class TaskSettingsManager {
     serviceTier: string | null,
     processDisplayMode: ProcessDisplayMode = "compact",
     saved = false,
+    inputMode: "queue" | "steer" = "queue",
   ): ApprovalCard {
     return renderTaskSettingsCard({
       currentModel: model,
       currentEffort: effort,
       currentServiceTier: serviceTier,
       currentProcessDisplayMode: processDisplayMode,
+      currentInputMode: inputMode,
       models,
       saved,
     });
@@ -267,7 +274,7 @@ export class TaskSettingsManager {
           try {
             await this.#updateCard({
               messageId: existingResult.messageId,
-              card: this.#card(models, current?.model ?? null, current?.reasoningEffort ?? null, current?.serviceTier ?? null, this.#store.findThreadModelPreference(mapping.threadId)?.processDisplayMode ?? "compact"),
+              card: this.#card(models, current?.model ?? null, current?.reasoningEffort ?? null, current?.serviceTier ?? null, this.#store.findThreadModelPreference(mapping.threadId)?.processDisplayMode ?? "compact", false, this.#store.findThreadModelPreference(mapping.threadId)?.inputMode ?? "queue"),
             });
           } catch (error) {
             this.#warn(`Unable to refresh the task settings card; reply delivery continues: ${errorMessage(error)}`);
@@ -287,7 +294,7 @@ export class TaskSettingsManager {
     const sent = await this.#sendPersistentCard({
       chatId,
       idempotencyKey: `task-settings:${existingResult?.messageId ?? "initial"}:${intentKey}`,
-      card: this.#card(models, current?.model ?? null, current?.reasoningEffort ?? null, current?.serviceTier ?? null, this.#store.findThreadModelPreference(mapping.threadId)?.processDisplayMode ?? "compact"),
+      card: this.#card(models, current?.model ?? null, current?.reasoningEffort ?? null, current?.serviceTier ?? null, this.#store.findThreadModelPreference(mapping.threadId)?.processDisplayMode ?? "compact", false, this.#store.findThreadModelPreference(mapping.threadId)?.inputMode ?? "queue"),
     });
     this.#store.setOutboundIntentResult(intentKey, { messageId: sent.messageId, pinned: false });
     await this.#tryPin(chatId, sent.messageId, intentKey);
@@ -297,6 +304,10 @@ export class TaskSettingsManager {
 
   async #currentSettings(threadId: string): Promise<CurrentTaskSettings | null> {
     try {
+      if (this.#codex.isSharedConnection && this.#codex.resumeThread !== undefined) {
+        const current = await this.#codex.resumeThread({ threadId, excludeTurns: true });
+        return { model: current.model, reasoningEffort: current.reasoningEffort, serviceTier: current.serviceTier };
+      }
       const response = await this.#codex.readThread(threadId, false);
       if (typeof response.thread.path !== "string" || response.thread.path === "") return null;
       return await readLatestTurnSettings(response.thread.path);
@@ -314,7 +325,7 @@ export class TaskSettingsManager {
     if (existing === null) return;
     await this.#updateCard({
       messageId: existing.messageId,
-      card: this.#card(await this.#models(), current.model, current.reasoningEffort, current.serviceTier, this.#store.findThreadModelPreference(threadId)?.processDisplayMode ?? "compact"),
+      card: this.#card(await this.#models(), current.model, current.reasoningEffort, current.serviceTier, this.#store.findThreadModelPreference(threadId)?.processDisplayMode ?? "compact", false, this.#store.findThreadModelPreference(threadId)?.inputMode ?? "queue"),
     });
   }
 

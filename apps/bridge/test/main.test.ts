@@ -94,7 +94,7 @@ describe("startProductionBridge", () => {
     });
     const firstMessage = { eventId: "evt-first", messageId: "om-first", chatId: "oc-manual", senderOpenId: "ou-owner", text: "实现登录页", mentionedBot: false, createdAt: 1, attachments: [] as const };
     await messageHandler?.(firstMessage);
-    expect(cardCreate).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledOnce());
     const card = JSON.parse(cardCreate.mock.calls[0]?.[0].data.data as string) as { body: { elements: Array<{ tag: string; behaviors?: Array<{ value: { action: string; requestRef: string; projectRef: string } }> }> } };
     const projectAction = card.body.elements.flatMap((element) => element.behaviors ?? []).find((behavior) => behavior.value.projectRef !== "recent")?.value;
     expect(projectAction).toBeDefined();
@@ -111,7 +111,7 @@ describe("startProductionBridge", () => {
     await bridge.close();
   });
 
-  it("wires the native UI delivery path for an existing desktop writer", async () => {
+  it("wires the default queue path for an existing desktop writer without reopening it", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-ui-delivery-"));
     directories.push(root);
     const databasePath = path.join(root, "sync.sqlite");
@@ -122,12 +122,18 @@ describe("startProductionBridge", () => {
     seed.close();
     let messageHandler: ((message: { eventId: string; messageId: string; chatId: string; senderOpenId: string; text: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
     let historyDeliver: typeof messageHandler;
-    const uiDelivery = { send: vi.fn(async () => ({ status: "sent" as const, turnId: "turn-ui" })) };
+    const wakeDesktopThread = vi.fn(async () => undefined);
+    let releaseQueue!: () => void;
+    const queueGate = new Promise<void>(resolve => { releaseQueue = resolve; });
     const appServer = {
       stop: vi.fn(),
       onNotification: vi.fn(() => vi.fn()),
       readThread: vi.fn(async () => ({ thread: { id: "thr-ui", cwd: "/repo", status: { type: "idle" } } })),
-      resumeThread: vi.fn(async () => { throw Object.assign(new Error("thread thr-ui already has an active writer"), { name: "JsonRpcError" }); }),
+      resumeThread: vi.fn(),
+      addToThreadQueue: vi.fn(async (input: { clientUserMessageId: string }) => {
+        await queueGate;
+        return { queuedSubmission: { id: "q-ui", clientUserMessageId: input.clientUserMessageId } };
+      }),
       startTurn: vi.fn(),
       interruptTurn: vi.fn(),
     };
@@ -153,18 +159,30 @@ describe("startProductionBridge", () => {
         orchestrator: { onNotification: vi.fn(async () => undefined), scheduleUiProcessing },
         close: async () => { await input.onClose?.(); },
       })) as never,
-      uiDelivery,
+      wakeDesktopThread,
     });
 
     await messageHandler?.({ eventId: "evt-mirror", messageId: "om-desktop-mirror", chatId: "oc-ui", senderOpenId: "ou-owner", text: "电脑原始输入", mentionedBot: false, createdAt: 1, attachments: [] });
     await historyDeliver?.({ eventId: "poll:om-desktop-mirror", messageId: "om-desktop-mirror", chatId: "oc-ui", senderOpenId: "ou-owner", text: "电脑原始输入", mentionedBot: false, createdAt: 1, attachments: [] });
     await messageHandler?.({ eventId: "evt-marked-mirror", messageId: "om-event-before-response", chatId: "oc-ui", senderOpenId: "ou-owner", text: markDesktopMirrorText("电脑原始输入"), mentionedBot: false, createdAt: 1, attachments: [] });
-    expect(uiDelivery.send).not.toHaveBeenCalled();
+    expect(appServer.addToThreadQueue).not.toHaveBeenCalled();
 
-    await messageHandler?.({ eventId: "evt-ui", messageId: "om-ui", chatId: "oc-ui", senderOpenId: "ou-owner", text: "继续处理", mentionedBot: true, createdAt: 2, attachments: [] });
-
-    expect(uiDelivery.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr-ui", text: "继续处理" }));
-    expect(scheduleUiProcessing).toHaveBeenCalledWith({ threadId: "thr-ui", turnId: "turn-ui", sourceMessageId: "om-ui" });
+    await messageHandler?.({ eventId: "evt-ui", messageId: "om-ui", chatId: "oc-ui", senderOpenId: "ou-owner", text: "继续处理", mentionedBot: false, createdAt: Date.now(), attachments: [] });
+    const receiptStore = SyncStore.open(databasePath);
+    expect(receiptStore.findOutboundIntent("feishu-receipt:om-ui")?.state).toBe("pending");
+    receiptStore.close();
+    expect(wakeDesktopThread).not.toHaveBeenCalled();
+    releaseQueue();
+    await vi.waitFor(() => expect(wakeDesktopThread).toHaveBeenCalledExactlyOnceWith("thr-ui"));
+    expect(appServer.addToThreadQueue).toHaveBeenCalledExactlyOnceWith({ threadId: "thr-ui", clientUserMessageId: "feishu:om-ui",
+      input: [{ type: "text", text: "继续处理", text_elements: [] }],
+    });
+    expect(appServer.resumeThread).not.toHaveBeenCalled();
+    expect(appServer.startTurn).not.toHaveBeenCalled();
+    expect(scheduleUiProcessing).not.toHaveBeenCalled(); // Wait for the actual desktop turn, not queue acknowledgement.
+    const peer = SyncStore.open(databasePath);
+    expect(peer.findOutboundIntent("desktop-queue-cutover:v1")?.state).toBe("completed");
+    peer.close();
     await bridge.close();
   });
 
@@ -309,12 +327,19 @@ describe("startProductionBridge", () => {
     await bridge.close();
   });
 
-  it.each(["completed", "failed"])("provides %s turns and their error details to the existing task observer", async (status) => {
+  it.each([
+    ["completed", "legacy"], ["failed", "legacy"], ["completed", "paginated"], ["failed", "paginated"],
+  ])("provides %s turns from %s history to the existing task observer", async (status, historyMode) => {
     const error = status === "failed" ? {
       codexErrorInfo: "misalignmentPolicyViolation", misalignment: { detailedExplanation: "审查说明" },
     } : null;
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-existing-task-reader-"));
     directories.push(root);
+    const completedAt = Math.floor(Date.now() / 1_000);
+    const userItems = [
+      { type: "userMessage", id: "user-first", clientId: null, content: [{ type: "text", text: "首条输入" }] },
+      { type: "userMessage", id: "user-steering", clientId: null, content: [{ type: "text", text: "补充输入" }] },
+    ];
     const appServer = {
       stop: vi.fn(),
       onNotification: vi.fn(() => vi.fn()),
@@ -328,15 +353,25 @@ describe("startProductionBridge", () => {
           source: "vscode",
           gitInfo: { sha: "abc", branch: "main", originUrl: "git@example/harness.git" },
           updatedAt: 2_001,
+          historyMode,
+          path: "/removed/legacy-rollout.jsonl",
           turns: [{
             id: "turn-new",
             status,
             error,
-            completedAt: 2_001,
+            completedAt,
             items: [{ type: "agentMessage", text: "New reply", phase: "final_answer" }],
           }],
         },
       })),
+      listTurns: vi.fn(async () => ({ data: [{
+        id: "turn-new", status, error, completedAt,
+        items: [{ type: "agentMessage", text: "New reply", phase: "final_answer" }],
+      }, {
+        id: "turn-historical", status: "completed", error: null, completedAt: completedAt - 7_200,
+        items: [{ type: "agentMessage", text: "历史结论不补发", phase: "final_answer" }],
+      }], nextCursor: null })),
+      listItems: vi.fn(async () => ({ data: userItems.map((item) => ({ turnId: "turn-new", item })), nextCursor: null })),
     };
     let observed: unknown;
     const bridge = await startProductionBridge({
@@ -355,7 +390,16 @@ describe("startProductionBridge", () => {
       }),
     });
 
-    expect(appServer.readThread).toHaveBeenCalledWith("thr-existing", true);
+    if (historyMode === "paginated") {
+      expect(appServer.readThread).toHaveBeenCalledWith("thr-existing", false);
+      expect(appServer.readThread).not.toHaveBeenCalledWith("thr-existing", true);
+      expect(appServer.listTurns).toHaveBeenCalledWith({ threadId: "thr-existing", cursor: null, limit: 20, sortDirection: "desc", itemsView: "summary" });
+      expect(appServer.listItems).toHaveBeenCalledWith({ threadId: "thr-existing", turnId: "turn-new", cursor: null, limit: 50, sortDirection: "asc" });
+      expect(observed).toMatchObject({ thread: { path: null } });
+    } else {
+      expect(appServer.readThread).toHaveBeenCalledWith("thr-existing", true);
+      expect(appServer.listTurns).not.toHaveBeenCalled();
+    }
     expect(observed).toEqual({ thread: expect.objectContaining({
       gitInfo: { sha: "abc", branch: "main", originUrl: "git@example/harness.git" },
       updatedAt: 2_001,
@@ -363,8 +407,8 @@ describe("startProductionBridge", () => {
         id: "turn-new",
         status,
         error,
-        completedAt: 2_001,
-        items: [{ type: "agentMessage", text: "New reply", phase: "final_answer" }],
+        completedAt,
+        items: [...(historyMode === "paginated" ? userItems : []), { type: "agentMessage", text: "New reply", phase: "final_answer" }],
       }],
     }) });
     await bridge.close();
@@ -691,6 +735,7 @@ describe("startProductionBridge", () => {
       return { code: 0, data: { message_id: "om-reply-1" } };
     });
     const client = {
+      request: vi.fn(async () => ({ code: 0, data: { items: [], has_more: false } })),
       im: { v1: {
         message: { create: vi.fn(async () => ({ code: 0, data: { message_id: "om-task-settings" } })), reply: messageReply },
         chatTopNotice: { putTopNotice: vi.fn(async () => ({ code: 0, data: {} })) },
@@ -743,6 +788,8 @@ describe("startProductionBridge", () => {
         notificationMode: "never",
         paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
         startAppServer: async () => appServer as never,
+        uiDelivery: { send: vi.fn() }, // Exercise the bridge-owned streaming lifecycle.
+        desktopApprovalIpc: { snapshot: async () => ({ ownerClientId: "test-owner", requests: [] }), respond: async () => undefined },
         probeCompatibility: async () => ({ mode: "full" }),
         createClient: (() => client) as never,
         createChannel: ((input: { handlers: { message(message: Parameters<NonNullable<typeof messageHandler>>[0]): Promise<void> } }) => {
@@ -759,7 +806,7 @@ describe("startProductionBridge", () => {
         warn,
       });
       await messageHandler?.({ eventId: "evt-1", messageId: "om-1", chatId: "oc-1", senderOpenId: "ou-owner", text: "run", mentionedBot: true, createdAt: 1, attachments: [] });
-
+      await vi.waitFor(() => expect(appServer.startTurn).toHaveBeenCalledOnce());
       notificationHandler?.({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-1", delta: "partial" } });
       await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledTimes(2));
       notificationHandler?.({ method: "turn/completed", params: { threadId: "thr-1", turn: { id: "turn-1" } } });
@@ -865,6 +912,8 @@ describe("startProductionBridge", () => {
         credentials: { appId: "app-id", appSecret: "app-secret" },
         paths: { applicationSupportDirectory: root, databasePath, runDirectory: root },
         startAppServer: async () => appServer as never,
+        uiDelivery: { send: vi.fn() }, // Exercise the bridge-owned streaming lifecycle.
+        desktopApprovalIpc: { snapshot: async () => ({ ownerClientId: "test-owner", requests: [] }), respond: async () => undefined },
         probeCompatibility: async () => ({ mode: "full" }),
         createClient: (() => client) as never,
         createChannel: ((input: { handlers: { message(message: Parameters<NonNullable<typeof messageHandler>>[0]): Promise<void> } }) => {
@@ -881,6 +930,7 @@ describe("startProductionBridge", () => {
         warn,
       });
       await messageHandler?.({ eventId: "evt-1", messageId: "om-1", chatId: "oc-1", senderOpenId: "ou-owner", text: "run", mentionedBot: true, createdAt: 1, attachments: [] });
+      await vi.waitFor(() => expect(appServer.startTurn).toHaveBeenCalledOnce());
       notificationHandler?.({ method: "item/agentMessage/delta", params: { threadId: "thr-1", turnId: "turn-1", delta: "partial" } });
       await vi.waitFor(() => expect(cardCreate).toHaveBeenCalledTimes(2));
 
@@ -1057,7 +1107,8 @@ describe("startProductionBridge", () => {
     directories.push(root);
     let messageHandler: ((message: { eventId: string; messageId: string; chatId: string; senderOpenId: string; text: string; mentionedBot: boolean; createdAt: number; attachments: [] }) => Promise<void>) | undefined;
     let botLeaveHandler: ((event: { chatId: string }) => Promise<void>) | undefined;
-    let cardActionHandler: ((action: { chatId: string; action: unknown }) => Promise<void>) | undefined;
+    let cardActionHandler: ((action: { chatId: string; updateToken?: string; action: unknown }) => Promise<void>) | undefined;
+    const interactionUpdate = vi.fn(async () => ({ code: 0, data: {} }));
     const channel = { connect: vi.fn(async () => undefined), close: vi.fn(async () => undefined) };
     const unsubscribe = vi.fn();
     let notificationHandler: ((notification: unknown) => void) | undefined;
@@ -1093,6 +1144,7 @@ describe("startProductionBridge", () => {
       startAppServer: async () => appServer as never,
       probeCompatibility: async () => ({ mode: "full" }),
       createClient: (() => ({
+        request: interactionUpdate,
         im: { v1: {
           message: {
             create: vi.fn(async () => ({ code: 0, data: { message_id: "om-task-settings" } })),
@@ -1126,7 +1178,7 @@ describe("startProductionBridge", () => {
     peerStore.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
     peerStore.saveProjectPolicy({ projectKey: "/repo", accessMode: "workspace-write" });
     peerStore.close();
-    await cardActionHandler?.({ chatId: "oc-1", action: { action: "stop", turnId: "turn-pc" } });
+    await cardActionHandler?.({ chatId: "oc-1", updateToken: "stop-interaction-token", action: { action: "stop", turnId: "turn-pc" } });
     expect(uiDelivery.interrupt).toHaveBeenCalledWith("thr-1", "turn-pc");
     expect(desktopNotification).toHaveBeenCalledWith({
       method: "turn/completed",
@@ -1135,7 +1187,15 @@ describe("startProductionBridge", () => {
         turn: { id: "turn-pc", status: "interrupted", error: null },
       },
     });
+    expect(interactionUpdate).toHaveBeenCalledWith({
+      method: "POST", url: "open-apis/interactive/v1/card/update",
+      data: { token: "stop-interaction-token", card: expect.objectContaining({
+        config: expect.objectContaining({ streaming_mode: false }),
+        header: { template: "red", title: { tag: "plain_text", content: "执行已中断" } },
+      }) },
+    });
     await messageHandler?.({ eventId: "evt-1", messageId: "om-1", chatId: "oc-1", senderOpenId: "ou-owner", text: "run", mentionedBot: true, createdAt: 1, attachments: [] });
+    await vi.waitFor(() => expect(appServer.startTurn).toHaveBeenCalledOnce());
     // Task 6 forwards normalizeCardAction(...).action.value verbatim.
     await cardActionHandler?.({ chatId: "oc-1", action: { action: "stop", turnId: "turn-1" } });
     await cardActionHandler?.({ chatId: "oc-1", action: { action: "stop", turnId: "old-turn" } });

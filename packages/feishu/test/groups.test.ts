@@ -118,7 +118,7 @@ describe("FeishuGroups", () => {
     await groups.ensureChatForFirstReply({ ...thread, project: null });
 
     expect(api.uploadChatAvatar).toHaveBeenCalledOnce();
-    expect(store.findChatProjectAvatar("oc-created")?.projectKey).toBe("project-name-v1:unassociated");
+    expect(store.findChatProjectAvatar("oc-created")?.projectKey).toBe("project-name-v2:recent");
   });
 
   it("reuses a locally known project avatar for another task in the same project", async () => {

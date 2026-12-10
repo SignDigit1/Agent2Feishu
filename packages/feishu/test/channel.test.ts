@@ -587,7 +587,9 @@ describe("FeishuChannelAdapter", () => {
     const transport = new RecordedTransport();
     const failure = new Error("card handler failed");
     let attempts = 0;
+    const connectionStatus = vi.fn();
     const adapter = createAdapterWithHandlers(transport, {
+      connectionStatus,
       cardAction() {
         attempts += 1;
         if (attempts === 1) throw failure;
@@ -604,10 +606,35 @@ describe("FeishuChannelAdapter", () => {
       },
     };
 
-    await expect(transport.emit("cardAction", payload)).rejects.toBe(failure);
+    await expect(transport.emit("cardAction", payload)).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(connectionStatus).toHaveBeenCalledWith({ type: "error", error: failure }));
     await expect(transport.emit("cardAction", payload)).resolves.toBeUndefined();
 
     expect(attempts).toBe(2);
+  });
+
+  it("acknowledges a stop click before the operation completes and drains it on close", async () => {
+    const transport = new RecordedTransport();
+    const gate = deferred();
+    const handled = vi.fn(async () => { await gate.promise; });
+    const adapter = createAdapterWithHandlers(transport, { cardAction: handled });
+    await adapter.connect();
+    await transport.emit("cardAction", {
+      schema: "2.0", header: { event_id: "evt-stop-ack", create_time: "1900000" },
+      event: {
+        operator: { open_id: "ou-owner" },
+        context: { open_message_id: "om-stop-ack", open_chat_id: "oc-mapped" },
+        token: "token-stop-ack", action: { tag: "button", value: { action: "stop", turnId: "turn-stop" } },
+      },
+    });
+    expect(handled).toHaveBeenCalledOnce();
+    let closed = false;
+    const closing = adapter.close().then(() => { closed = true; });
+    await Promise.resolve();
+    expect(closed).toBe(false);
+    gate.resolve();
+    await closing;
+    expect(closed).toBe(true);
   });
 
   it("releases a bot-leave event claim when the handler rejects", async () => {

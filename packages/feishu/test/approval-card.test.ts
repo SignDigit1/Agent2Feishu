@@ -107,7 +107,7 @@ describe("approval cards", () => {
       }),
     ]));
     expect(serialized).toContain("VoiceApp");
-    expect(serialized).toContain("不关联项目");
+    expect(serialized).toContain("最近");
     expect(serialized).toContain("manual-task-create");
     expect(serialized).not.toContain("/Users/alice/private/VoiceApp");
   });
@@ -125,6 +125,7 @@ describe("approval cards", () => {
       currentEffort: "high",
       currentServiceTier: "fast",
       currentProcessDisplayMode: "detailed",
+      currentInputMode: "steer",
       models: [
         { model: "gpt-smart", displayName: "Smart", isDefault: true, supportedReasoningEfforts: [], defaultReasoningEffort: "medium", serviceTiers: [], defaultServiceTier: null },
         {
@@ -151,6 +152,9 @@ describe("approval cards", () => {
     expect(serialized).toContain("推理速度：快速");
     expect(serialized).toContain("过程展示：详细");
     expect(serialized).toContain('"name":"processDisplayMode"');
+    expect(serialized).toContain('"name":"inputMode"');
+    expect(serialized).toContain('"initial_option":"steer"');
+    expect(serialized).toContain("不会自动改为排队");
     expect(serialized).toContain("select_static");
     expect(serialized).toContain("task-model-preview");
     expect(serialized).toContain("推理强度");

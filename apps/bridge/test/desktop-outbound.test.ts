@@ -146,6 +146,358 @@ afterEach(() => {
 });
 
 describe("DesktopOutboundOrchestrator", () => {
+  it.each(["interrupted", "failed"] as const)("closes a queued %s snapshot only with a real completion timestamp", async status => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-queue", chatId: "oc-queue", projectKey: "/repo", cwd: "/repo" });
+    store.enqueueInput({ threadId: "thr-queue", messageId: "om-queue", createdAt: 1, text: "queue", attachments: [] });
+    store.claimPendingInputForUi({ threadId: "thr-queue", messageId: "om-queue", ownerToken: "owner", now: 2 });
+    store.markPendingInputUiIssued("om-queue", "owner", 3);
+    const turn = { id: "turn-queue", status, startedAt: 2_001, completedAt: 2_002,
+      items: [{ type: "userMessage" as const, clientId: "feishu:om-queue", content: [{ type: "text" as const, text: "queue" }] }] };
+    const thread = { id: "thr-queue", cwd: "/repo", name: "Queue", preview: "Queue", source: "vscode", updatedAt: 2_002, turns: [turn] };
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({ store,
+      threadReader: { listThreads: vi.fn(async () => [thread]), readThread: vi.fn(async () => thread) },
+      compatibility: { mode: "full" }, sender: feishu,
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn() }, now: () => 2_000_000,
+    });
+    await orchestrator.reconcileExistingTaskReplies();
+    await orchestrator.reconcileExistingTaskReplies();
+    expect(feishu.terminals).toEqual([expect.objectContaining({ state: status })]);
+    expect(feishu.requests).toEqual([]);
+    expect(store.findOutboundIntent(`desktop-terminal:thr-queue:turn-queue:${status}`)?.state).toBe("completed");
+  });
+
+  it.each(["notification", "paginated", "rollout"] as const)("closes an identified queue input through %s without mirroring it back", async mode => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-queue", chatId: "oc-queue", projectKey: "/repo", cwd: "/repo" });
+    for (const messageId of ["om-same-text", "om-queue"]) {
+      store.enqueueInput({ threadId: "thr-queue", messageId, createdAt: 1, text: "引用与当前输入", attachments: [] });
+      store.claimPendingInputForUi({ threadId: "thr-queue", messageId, ownerToken: "queue-owner", now: 2 });
+      store.markPendingInputUiIssued(messageId, "queue-owner", 3);
+    }
+    const turn = {
+      id: "turn-queue", status: "inProgress" as "inProgress" | "completed", startedAt: 2_001, completedAt: null as number | null,
+      items: [{ type: "userMessage" as const, id: "user-queue", clientId: "feishu:om-queue",
+        content: [{ type: "text" as const, text: "引用与当前输入" }] }] as import("../src/orchestrator.js").DesktopTurn["items"],
+    };
+    const thread = { id: "thr-queue", cwd: "/repo", name: "Queue task", preview: "Queue task", source: "vscode", updatedAt: 2_001,
+      turns: [turn], path: undefined as string | undefined };
+    if (mode === "rollout") {
+      const directory = mkdtempSync(join(tmpdir(), "codex-feishu-queued-rollout-"));
+      temporaryDirectories.push(directory);
+      thread.path = join(directory, "rollout.jsonl");
+      writeFileSync(thread.path, [
+        JSON.stringify({ type: "event_msg", payload: { type: "task_complete", turn_id: "older-failure", error: { message: "prior failure" } } }),
+        JSON.stringify({ type: "turn_context", payload: { turn_id: turn.id } }),
+        JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", client_id: "feishu:om-queue",
+          content: [{ type: "input_text", text: "引用与当前输入" }] } }), "",
+      ].join("\n"));
+    }
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({ store,
+      threadReader: { listThreads: vi.fn(async () => [thread]), readThread: vi.fn(async () => thread) },
+      compatibility: { mode: "full" }, sender: feishu,
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn() }, now: () => 2_000_000,
+    });
+    const observe = async () => {
+      if (mode === "notification") await orchestrator.onNotification({ method: turn.status === "inProgress" ? "turn/started" : "turn/completed", params: { threadId: thread.id, turn } });
+      else await orchestrator.reconcileExistingTaskReplies();
+    };
+    await observe();
+    await observe();
+    expect(store.findOutboundIntent("feishu-origin:turn-queue")).toMatchObject({ payload: { messageId: "om-queue" } });
+    expect(feishu.requests).toEqual([]);
+    expect(feishu.stages).toEqual([{ chatId: "oc-queue", turnId: "turn-queue", label: "正在处理" }]);
+    expect(feishu.replyTargets).toEqual([{ chatId: "oc-queue", sourceMessageId: "om-queue" }]);
+    turn.status = "completed";
+    turn.completedAt = 2_002;
+    turn.items.push({ type: "agentMessage", phase: "final_answer", text: "队列任务处理完成" });
+    thread.updatedAt = 2_002;
+    if (thread.path) appendFileSync(thread.path, JSON.stringify({ type: "event_msg", payload: { type: "task_complete", turn_id: turn.id, last_agent_message: "队列任务处理完成" } }) + "\n");
+    await observe();
+    await observe();
+    expect(feishu.requests).toEqual([]);
+    expect(feishu.replies).toEqual([{ turnId: turn.id, text: "队列任务处理完成" }]);
+    expect(feishu.replyTargets).toEqual([{ chatId: "oc-queue", sourceMessageId: "om-queue" }, { chatId: "oc-queue", sourceMessageId: "om-queue" }]);
+    expect(store.findOutboundIntent("desktop-reply:thr-queue:turn-queue")?.state).toBe("completed");
+    // The earlier identical text belongs to a different message, not this turn.
+    expect(store.bindUiInputTurn({ threadId: "thr-queue", turnId: "turn-other", prompt: "引用与当前输入", messageId: "om-same-text" })).toMatchObject({ messageId: "om-same-text" });
+  });
+
+  it("finishes an already-completed queue turn discovered after a bridge restart", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-queue", chatId: "oc-queue", projectKey: "/repo", cwd: "/repo" });
+    store.enqueueInput({ threadId: "thr-queue", messageId: "om-queue", createdAt: 1, text: "旧进程已投递", attachments: [] });
+    store.claimPendingInputForUi({ threadId: "thr-queue", messageId: "om-queue", ownerToken: "old-owner", now: 2 });
+    store.markPendingInputUiIssued("om-queue", "old-owner", 3);
+    const thread = { id: "thr-queue", cwd: "/repo", name: "Queue", preview: "Queue", source: "vscode", updatedAt: 1_999,
+      turns: [{ id: "turn-queue", status: "completed" as const, startedAt: 1_998, completedAt: 1_999, items: [
+        { type: "userMessage" as const, clientId: "feishu:om-queue", content: [{ type: "text" as const, text: "旧进程已投递" }] },
+        { type: "agentMessage" as const, phase: "final_answer" as const, text: "重启前已完成的结论" },
+      ] }],
+    };
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({ store,
+      threadReader: { listThreads: vi.fn(async () => [thread]), readThread: vi.fn(async () => thread) },
+      compatibility: { mode: "full" }, sender: feishu,
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn() }, now: () => 2_000_000,
+    });
+    await orchestrator.reconcileExistingTaskReplies();
+    await orchestrator.reconcileExistingTaskReplies();
+    expect(feishu.requests).toEqual([]);
+    expect(feishu.replies).toEqual([{ turnId: "turn-queue", text: "重启前已完成的结论" }]);
+    expect(feishu.replyTargets).toEqual([{ chatId: "oc-queue", sourceMessageId: "om-queue" }]);
+    expect(store.findOutboundIntent("desktop-reply:thr-queue:turn-queue")?.state).toBe("completed");
+  });
+
+  it("syncs successive turns and quoted steering input separately without duplicates", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-paged", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const thread = {
+      id: "thr-paged", cwd: "/repo", name: "分页会话", preview: "分页会话", source: "vscode", path: null, updatedAt: 2_002,
+      turns: [{
+        id: "turn-first", status: "completed" as const, startedAt: 2_001, completedAt: 2_001,
+        items: [
+          { type: "userMessage" as const, id: "user-first", content: [{ type: "text" as const, text: "第一条输入" }] },
+          { type: "userMessage" as const, id: "user-quote", content: [{ type: "text" as const, text: '# Response annotations:\n<response-annotations>\n[{"text":"原文","annotation":"引用补充"}]\n</response-annotations>\n\n## My request:\n额外输入' }] },
+          { type: "agentMessage" as const, text: "第一轮结论", phase: "final_answer" as const },
+        ],
+      }, {
+        id: "turn-second", status: "completed" as const, startedAt: 2_002, completedAt: 2_002,
+        items: [
+          { type: "userMessage" as const, id: "user-second", content: [{ type: "text" as const, text: "第二条输入" }] },
+          { type: "agentMessage" as const, text: "第二轮结论", phase: "final_answer" as const },
+        ],
+      }],
+    };
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store, threadReader: { listThreads: vi.fn(async () => [thread]), readThread: vi.fn(async () => thread) },
+      compatibility: { mode: "full" }, groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn() },
+      sender: feishu, now: () => 2_000_000,
+    });
+    await orchestrator.reconcileExistingTaskReplies();
+    await orchestrator.reconcileExistingTaskReplies();
+    expect(feishu.requests.map(({ text }) => text)).toEqual([
+      "第一条输入", "↪ 引用\n│ 原文\n\n💬 输入\n引用补充\n\n💬 补充输入\n额外输入", "第二条输入",
+    ]);
+    expect(feishu.replies.map(({ text }) => text)).toEqual(["第一轮结论", "第二轮结论"]);
+  });
+  it("extracts the actual request instead of using a structured multiline preview as the group name", async () => {
+    const store = openStore();
+    const feishu = new FakeFeishu();
+    const ensureChatForFirstReply = vi.fn(async () => ({ chatId: "oc-1" }));
+    const reader: DesktopThreadReader = {
+      readThread: vi.fn(async () => ({
+        id: "thr-1",
+        cwd: "/repo",
+        name: null,
+        preview: "# Files mentioned by the user:\n\n## report.txt\n\n## My request:\n\n分析一下",
+        source: "vscode",
+      })),
+      listThreads: vi.fn(async () => []),
+    };
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: reader,
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply, reconcileChatName: vi.fn() },
+      sender: feishu,
+    });
+
+    await orchestrator.onHook(promptHook("thr-1", "分析一下"));
+
+    expect(ensureChatForFirstReply).toHaveBeenCalledWith(expect.objectContaining({ thread: "分析一下" }));
+  });
+
+  it("does not use a trailing JSON delimiter or field as the group name", async () => {
+    const store = openStore();
+    const ensureChatForFirstReply = vi.fn(async () => ({ chatId: "oc-1" }));
+    const reader: DesktopThreadReader = {
+      readThread: vi.fn(async () => ({
+        id: "thr-json",
+        cwd: "/repo",
+        name: null,
+        preview: [
+          "拉一个 worktree，排查 OCR 信息不显示问题",
+          "",
+          "数据如下",
+          "[",
+          "{",
+          '"insert": {',
+          '"image": "https://example.test/image.jpg"',
+          "}",
+          "]",
+        ].join("\n"),
+        source: "vscode",
+      })),
+      listThreads: vi.fn(async () => []),
+    };
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: reader,
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply, reconcileChatName: vi.fn() },
+      sender: new FakeFeishu(),
+    });
+
+    await orchestrator.onHook(promptHook("thr-json", "排查 OCR 信息不显示问题"));
+
+    expect(ensureChatForFirstReply).toHaveBeenCalledWith(expect.objectContaining({
+      thread: "拉一个 worktree，排查 OCR 信息不显示问题",
+    }));
+  });
+
+  it("applies Codex's explicit task-name event to an existing Feishu group", async () => {
+    const store = openStore();
+    store.bindThreadChat({
+      threadId: "thr-1",
+      chatId: "oc-1",
+      projectKey: "/repo",
+      cwd: "/repo",
+      expectedName: "# Files mentioned by the user:\n...",
+    });
+    const reconcileChatName = vi.fn(async () => "updated" as const);
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: vi.fn(), reconcileChatName },
+      sender: new FakeFeishu(),
+    });
+
+    await orchestrator.onNotification({
+      method: "thread/name/updated",
+      params: { threadId: "thr-1", threadName: "  检查   音频转写  " },
+    });
+
+    expect(reconcileChatName).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: "thr-1",
+      thread: "检查 音频转写",
+      archived: false,
+    }));
+  });
+
+  it("repairs only suspicious stored group names once at startup without listing every Codex task", async () => {
+    const store = openStore();
+    store.bindThreadChat({
+      threadId: "thr-weird",
+      chatId: "oc-weird",
+      projectKey: "/repo",
+      cwd: "/repo",
+      expectedName: "# Files mentioned by the user:\n...",
+    });
+    store.bindThreadChat({
+      threadId: "thr-normal",
+      chatId: "oc-normal",
+      projectKey: "/repo",
+      cwd: "/repo",
+      expectedName: "正常任务名",
+    });
+    const reader: DesktopThreadReader = {
+      readThread: vi.fn(async (threadId) => ({
+        id: threadId,
+        cwd: "/repo",
+        name: "修复后的任务名",
+        preview: "structured preview",
+        source: "vscode",
+      })),
+      listThreads: vi.fn(async () => []),
+    };
+    const reconcileChatName = vi.fn(async () => "updated" as const);
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: reader,
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: vi.fn(), reconcileChatName },
+      sender: new FakeFeishu(),
+    });
+
+    orchestrator.start();
+    await orchestrator.close();
+
+    expect(reader.readThread).toHaveBeenCalledOnce();
+    expect(reader.readThread).toHaveBeenCalledWith("thr-weird", false);
+    expect(reconcileChatName).toHaveBeenCalledWith(expect.objectContaining({ thread: "修复后的任务名" }));
+    expect(reader.listThreads).toHaveBeenCalledTimes(1);
+  });
+
+  it("repairs a group whose stored name is only a JSON delimiter", async () => {
+    const store = openStore();
+    store.bindThreadChat({
+      threadId: "thr-bracket",
+      chatId: "oc-bracket",
+      projectKey: "/repo",
+      cwd: "/repo",
+      expectedName: "]",
+    });
+    const reader: DesktopThreadReader = {
+      readThread: vi.fn(async () => ({
+        id: "thr-bracket",
+        cwd: "/repo",
+        name: "排查 OCR 信息不显示问题",
+        preview: "structured preview",
+        source: "vscode",
+      })),
+      listThreads: vi.fn(async () => []),
+    };
+    const reconcileChatName = vi.fn(async () => "updated" as const);
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: reader,
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: vi.fn(), reconcileChatName },
+      sender: new FakeFeishu(),
+    });
+
+    orchestrator.start();
+    await orchestrator.close();
+
+    expect(reader.readThread).toHaveBeenCalledWith("thr-bracket", false);
+    expect(reconcileChatName).toHaveBeenCalledWith(expect.objectContaining({
+      thread: "排查 OCR 信息不显示问题",
+    }));
+  });
+
+  it("replaces a stale generic placeholder with the final request line of an unnamed archived task", async () => {
+    const store = openStore();
+    store.bindThreadChat({
+      threadId: "thr-unnamed",
+      chatId: "oc-unnamed",
+      projectKey: "/repo",
+      cwd: "/repo",
+      expectedName: "Codex 任务",
+    });
+    const reader: DesktopThreadReader = {
+      readThread: vi.fn(async () => ({
+        id: "thr-unnamed",
+        cwd: "/repo",
+        name: null,
+        preview: "【产品名称】：录音卡\n【问题描述】：账号和设备信息\n抓用户日志查下问题",
+        source: "vscode",
+      })),
+      listThreads: vi.fn(async () => []),
+    };
+    const reconcileChatName = vi.fn(async () => "updated" as const);
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: reader,
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: vi.fn(), reconcileChatName },
+      sender: new FakeFeishu(),
+    });
+
+    orchestrator.start();
+    await orchestrator.close();
+
+    expect(reconcileChatName).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: "thr-unnamed",
+      thread: "抓用户日志查下问题",
+    }));
+    expect(JSON.stringify(reconcileChatName.mock.calls)).not.toContain("账号和设备信息");
+  });
+
   it("recovers a safety review from thread/read without a live completion event", async () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
@@ -256,6 +608,27 @@ describe("DesktopOutboundOrchestrator", () => {
 
     expect(feishu.terminals).toEqual([{ state: "interrupted", body: "任务已中断。" }]);
   });
+
+  it("does not recover a stopped turn from a stale running snapshot", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const thread = {
+      id: "thr-1", cwd: "/repo", name: "任务", preview: "任务", source: "vscode", updatedAt: 2_001,
+      turns: [{ id: "turn-1", status: "inProgress" as const, startedAt: 2_001, completedAt: null, items: [{ type: "userMessage" as const, content: [{ type: "text" as const, text: "测试" }] }] }],
+    };
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store, threadReader: { listThreads: vi.fn(async () => [thread]), readThread: vi.fn(async () => thread) },
+      compatibility: { mode: "full" }, groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn() },
+      sender: feishu, now: () => 2_000_000,
+    });
+    await orchestrator.onNotification(startedNotification("thr-1", "测试"));
+    await orchestrator.onNotification({ method: "turn/completed", params: { threadId: "thr-1", turn: { id: "turn-1", status: "interrupted", error: null } } });
+    const stageCount = feishu.stages.length;
+    await orchestrator.reconcileExistingTaskReplies();
+    expect(feishu.stages).toHaveLength(stageCount);
+    expect(feishu.terminals).toEqual([{ state: "interrupted", body: "任务已中断。" }]);
+  });
   it("reuses the existing processing card immediately after an IPC turn is bound", async () => {
     // Break caught: Feishu-origin processing cards are created without the
     // exact running turn id, so ReplyStream cannot render its stop action.
@@ -324,6 +697,40 @@ describe("DesktopOutboundOrchestrator", () => {
       params: { threadId: "thr-1", turn: { id: "turn-1", status: "completed" } },
     });
     expect(refreshProjectNames).toHaveBeenCalledTimes(2);
+  });
+
+  it("delivers a successful final reply directly from turn/completed", async () => {
+    // The completion event already carries the authoritative final item. Do
+    // not wait for Hook delivery or a later rollout scan before notifying.
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    const feishu = new FakeFeishu();
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: threadReader(),
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: feishu.createChat, reconcileChatName: vi.fn(async () => "unchanged") },
+      sender: feishu,
+    });
+
+    await orchestrator.onNotification(startedNotification("thr-1", "检查同步"));
+    await orchestrator.onNotification({
+      method: "turn/completed",
+      params: {
+        threadId: "thr-1",
+        turn: {
+          id: "turn-1",
+          status: "completed",
+          items: [
+            { type: "agentMessage", text: "中间说明", phase: "commentary" },
+            { type: "agentMessage", text: "最终结果", phase: "final_answer" },
+          ],
+        },
+      },
+    });
+
+    expect(feishu.replies).toEqual([{ turnId: "turn-1", text: "最终结果" }]);
+    expect(store.findOutboundIntent("desktop-reply:thr-1:turn-1")?.state).toBe("completed");
   });
 
   it("removes the desktop client's trailing line break without changing intentional internal lines", async () => {
@@ -517,7 +924,7 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(summary).toHaveBeenCalledWith(expect.objectContaining({ project: null, thread: "未分组任务" }));
   });
 
-  it("uses the workspace name when Codex identifies the task as a Git project", async () => {
+  it("does not treat a Git checkout as a saved Codex project assignment", async () => {
     const store = openStore();
     const feishu = new FakeFeishu();
     const summary = vi.fn(async (value) => {
@@ -545,7 +952,7 @@ describe("DesktopOutboundOrchestrator", () => {
 
     await orchestrator.onHook(stopHook("thr-harness", "完成", "turn-harness"));
 
-    expect(summary).toHaveBeenCalledWith(expect.objectContaining({ project: "harness", thread: "修复蓝牙" }));
+    expect(summary).toHaveBeenCalledWith(expect.objectContaining({ project: null, thread: "修复蓝牙" }));
   });
 
   it("syncs a new reply from an existing task without backfilling its earlier reply", async () => {
@@ -1259,7 +1666,7 @@ describe("DesktopOutboundOrchestrator", () => {
     expect(feishu.replyCount()).toBe(1);
   });
 
-  it("reconciles only the latest completed turn and does not replay earlier history", async () => {
+  it("syncs every newly completed turn and continues after an earlier delivery fails", async () => {
     const store = openStore();
     store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
     const finished: string[] = [];
@@ -1309,8 +1716,8 @@ describe("DesktopOutboundOrchestrator", () => {
     await orchestrator.reconcileExistingTaskReplies();
 
     expect(finished).toEqual(["turn-good"]);
-    expect(sender.createReplyStream).toHaveBeenCalledTimes(1);
-    expect(warn).not.toHaveBeenCalled();
+    expect(sender.createReplyStream).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("invalid image key"));
   });
 
   it("creates one group on the first desktop prompt and reuses it for the final reply", async () => {
@@ -1735,6 +2142,63 @@ describe("DesktopOutboundOrchestrator", () => {
 
     expect(reconcileProjectAppearance).toHaveBeenCalledWith(expect.objectContaining({ project: "自定义蓝牙项目" }));
     expect(reconcileProjectAppearance.mock.invocationCallOrder[0]).toBeLessThan(reconcileChatName.mock.invocationCallOrder[0]!);
+  });
+
+  it("repairs a mapped task that still has the Recent avatar after Codex assigns a workspace", async () => {
+    const store = openStore();
+    store.bindThreadChat({
+      threadId: "thr-1",
+      chatId: "oc-1",
+      projectKey: "/repo",
+      cwd: "/repo",
+      expectedName: "修复录音环 OTA 弹窗",
+    });
+    store.setChatProjectAvatar({ chatId: "oc-1", projectKey: "project-name-v2:recent", imageKey: "img-recent" });
+    const reader: DesktopThreadReader = {
+      readThread: vi.fn(async () => { throw new Error("not used"); }),
+      listThreads: vi.fn(async () => []),
+    };
+    const reconcileProjectAppearance = vi.fn(async () => "updated" as const);
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: reader,
+      compatibility: { mode: "full" },
+      groups: { ensureChatForFirstReply: vi.fn(), reconcileProjectAppearance, reconcileChatName: vi.fn() },
+      sender: new FakeFeishu(),
+      projectNameForThread: () => "录音笔 app",
+    });
+
+    orchestrator.start();
+    await orchestrator.close();
+
+    expect(reconcileProjectAppearance).toHaveBeenCalledOnce();
+    expect(reconcileProjectAppearance).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: "thr-1",
+      project: "录音笔 app",
+    }));
+    expect(reader.readThread).not.toHaveBeenCalled();
+    expect(reader.listThreads).toHaveBeenCalledTimes(1);
+  });
+
+  it("repairs mapped project appearances when a task event observes changed Codex assignments", async () => {
+    const store = openStore();
+    store.bindThreadChat({ threadId: "thr-1", chatId: "oc-1", projectKey: "/repo", cwd: "/repo" });
+    store.setChatProjectAvatar({ chatId: "oc-1", projectKey: "project-name-v2:recent", imageKey: "img-recent" });
+    const reconcileProjectAppearance = vi.fn(async () => "updated" as const);
+    const orchestrator = new DesktopOutboundOrchestrator({
+      store,
+      threadReader: null,
+      compatibility: { mode: "outbound-only" },
+      groups: { ensureChatForFirstReply: vi.fn(), reconcileProjectAppearance, reconcileChatName: vi.fn() },
+      sender: new FakeFeishu(),
+      refreshProjectNames: vi.fn(async () => true),
+      projectNameForThread: () => "录音笔 app",
+    });
+
+    await orchestrator.onNotification({ method: "turn/completed", params: { threadId: "thr-1" } });
+    await orchestrator.close();
+
+    expect(reconcileProjectAppearance).toHaveBeenCalledWith(expect.objectContaining({ project: "录音笔 app" }));
   });
 
   it("does not launch a full rename scan at startup and still awaits reply recovery when closed", async () => {

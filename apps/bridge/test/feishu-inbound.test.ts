@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { InboundRunner, type InboundCodexFacade } from "../src/inbound-runner.js";
 import { DesktopOutboundOrchestrator } from "../src/orchestrator.js";
+import { FeishuMessageInbox } from "../src/feishu-message-inbox.js";
+import { CodexDesktopQueueDelivery } from "../src/codex-desktop-queue.js";
 
 const stores: SyncStore[] = [];
 
@@ -83,6 +85,92 @@ afterEach(() => {
 });
 
 describe("InboundRunner", () => {
+  it.each(["steered", "rejected"] as const)("settles %s input without stealing the turn binding or replaying it", async status => {
+    const store = openStore();
+    const send = vi.fn(async () => status === "steered" ? { status, turnId: "turn-current" } : { status, reason: "no_active_shared_turn" });
+    const runner = new InboundRunner({ store, codex: new FakeCodex(), compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn() }, uiDelivery: { usesThreadQueue: true, send },
+    });
+    const incoming = { ...message("om-steer", "补充输入"), attachments: [] };
+    await runner.onMessage(incoming);
+    await runner.recoverQueuedInputs(); await runner.onMessage(incoming);
+    expect(send).toHaveBeenCalledOnce();
+    expect(store.claimNextInput("thr-1")).toBeNull();
+    expect(store.bindUiInputTurn({ threadId: "thr-1", turnId: "turn-current", prompt: "补充输入" })).toBeNull();
+  });
+  it("routes desktop text through the real queue adapter once, without acquiring the desktop writer", async () => {
+    const store = openStore();
+    const codex = new FakeCodex();
+    const read = vi.spyOn(codex, "readThread").mockRejectedValue(new Error("must not read/resume the desktop writer"));
+    const addToThreadQueue = vi.fn(async (params: { clientUserMessageId: string }) => ({
+      queuedSubmission: { id: "q-1", clientUserMessageId: params.clientUserMessageId },
+    }));
+    const wakeThread = vi.fn(async () => undefined);
+    const uiDelivery = new CodexDesktopQueueDelivery({ codex: { addToThreadQueue } as never, wakeThread });
+    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn() }, uiDelivery });
+    const incoming = { ...message("om-official-queue", "引用与补充\n输入"), attachments: [] };
+    await expect(runner.onMessage(incoming)).resolves.toMatchObject({ accepted: true, state: "queued", threadId: "thr-1" });
+    await expect(runner.onMessage(incoming)).resolves.toMatchObject({ accepted: false, reason: "duplicate" });
+    await runner.recoverQueuedInputs();
+    expect(addToThreadQueue).toHaveBeenCalledExactlyOnceWith({ threadId: "thr-1", clientUserMessageId: "feishu:om-official-queue",
+      input: [{ type: "text", text: "引用与补充\n输入", text_elements: [] }],
+    });
+    expect(wakeThread).toHaveBeenCalledExactlyOnceWith("thr-1");
+    expect(read).not.toHaveBeenCalled();
+    expect(codex.calls).toEqual([]);
+  });
+
+  it("keeps pre-cutover inputs for confirmation and still delivers newer input", async () => {
+    const store = openStore();
+    const codex = new FakeCodex();
+    const send = vi.fn(async () => ({ status: "accepted" as const }));
+    store.enqueueInput({ threadId: "thr-1", messageId: "om-old", createdAt: 50, text: "do not replay", attachments: [] });
+    store.enqueueInput({ threadId: "thr-1", messageId: "om-newer", createdAt: 110, text: "new input", attachments: [] });
+    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" }, sender: { createReplyStream: vi.fn() },
+      uiDelivery: { usesThreadQueue: true, send }, desktopInputNotBefore: 100,
+    });
+    await runner.recoverQueuedInputs();
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: "new input" }));
+    const oldReceipt = { ...message("om-old-receipt", "old receipt must not run"), createdAt: 60, attachments: [] };
+    await expect(runner.onMessage(oldReceipt)).resolves.toMatchObject({ accepted: false, reason: "needs_confirmation" });
+    expect(store.findOutboundIntent("feishu-turn:om-old-receipt")?.state).toBe("needs_confirmation");
+    expect(store.claimNextInput("thr-1")).toBeNull();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("does not requeue an uncertain official queue write after recovery", async () => {
+    const store = openStore();
+    const send = vi.fn(async () => ({ status: "ambiguous" as const }));
+    const runner = new InboundRunner({ store, codex: new FakeCodex(), compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn() }, uiDelivery: { usesThreadQueue: true, send },
+    });
+    const incoming = { ...message("om-uncertain-queue", "only once"), attachments: [] };
+    await runner.onMessage(incoming);
+    await runner.recoverQueuedInputs();
+    await runner.onMessage(incoming);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("does not reissue an ambiguous Codex start when its acknowledged receipt is recovered", async () => {
+    vi.useFakeTimers();
+    const store = openStore();
+    const codex = new FakeCodex();
+    codex.startTurn.mockRejectedValueOnce(Object.assign(new Error("EOF"), { code: "ECONNRESET" }));
+    const runner = new InboundRunner({ store, codex, compatibility: { mode: "full" },
+      sender: { createReplyStream: vi.fn(async () => ({ append: async () => undefined, finish: async () => undefined })) } });
+    const inbox = new FeishuMessageInbox({ store, deliver: async input => { await runner.onMessage(input); }, warn: vi.fn() });
+    try {
+      inbox.start();
+      inbox.accept(message("om-uncertain-receipt", "work"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.findOutboundIntent("feishu-turn:om-uncertain-receipt")?.state).toBe("needs_confirmation");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(store.findOutboundIntent("feishu-receipt:om-uncertain-receipt")?.state).toBe("completed");
+      expect(store.findOutboundIntent("feishu-turn:om-uncertain-receipt")?.state).toBe("needs_confirmation");
+      expect(codex.startTurn).toHaveBeenCalledOnce();
+    } finally { await inbox.close(); vi.useRealTimers(); }
+  });
+
   it("does not finish a safety-paused turn as success", async () => {
     const store = openStore();
     const codex = new FakeCodex();

@@ -96,9 +96,10 @@ final class BotProfilesWindowController: NSWindowController {
         box.borderWidth = 1
         box.borderColor = .separatorColor
         box.fillColor = .controlBackgroundColor
-        box.contentViewMargins = NSSize(width: 14, height: 12)
+        box.contentViewMargins = .zero
         box.translatesAutoresizingMaskIntoConstraints = false
         box.widthAnchor.constraint(equalToConstant: 572).isActive = true
+        box.setContentHuggingPriority(.required, for: .vertical)
 
         let title = NSTextField(labelWithString: "[\(profile.kind.badgeLabel)] \(profile.kind.displayName)")
         title.font = .systemFont(ofSize: 14, weight: .semibold)
@@ -113,9 +114,17 @@ final class BotProfilesWindowController: NSWindowController {
 
         let topRow = NSStackView(views: [title, status])
         topRow.orientation = .horizontal
+        topRow.alignment = .centerY
         topRow.spacing = 10
 
-        let appIdText = profile.appId ?? "未填写（Keychain 或 config.json）"
+        let appIdText: String
+        if let appId = profile.appId, !appId.isEmpty {
+            appIdText = appId
+        } else if profile.kind == .codex, case .running = profile.state {
+            appIdText = "Keychain 已配置"
+        } else {
+            appIdText = "未配置"
+        }
         let prefixText = profile.chatNamePrefix.isEmpty ? "无前缀" : profile.chatNamePrefix
         let detail = NSTextField(labelWithString: "App ID：\(appIdText)   ·   群名前缀：\(prefixText)")
         detail.font = .systemFont(ofSize: 12)
@@ -142,7 +151,18 @@ final class BotProfilesWindowController: NSWindowController {
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 8
-        box.contentView = content
+        content.translatesAutoresizingMaskIntoConstraints = false
+        content.setContentHuggingPriority(.required, for: .vertical)
+
+        if let container = box.contentView {
+            container.addSubview(content)
+            NSLayoutConstraint.activate([
+                content.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+                content.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+                content.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+                content.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+            ])
+        }
         return box
     }
 
@@ -155,13 +175,13 @@ final class BotProfilesWindowController: NSWindowController {
         presentAntigravityConfigEditor()
     }
 
-    private func presentAntigravityConfigEditor() {
-        let current = snapshots.first { $0.kind == .antigravity }
-        let appIdField = NSTextField(string: current?.appId ?? "")
+    func presentAntigravityConfigEditor() {
+        let current = snapshots.first { $0.kind == .antigravity } ?? store.load(kind: .antigravity)
+        let appIdField = NSTextField(string: current.appId ?? "")
         let appSecretField = NSSecureTextField()
         appSecretField.placeholderString = "留空则保留已有 App Secret"
-        let prefixField = NSTextField(string: current?.chatNamePrefix ?? AgentKind.antigravity.defaultChatPrefix)
-        let modelField = NSTextField(string: current?.defaultModel ?? "flash")
+        let prefixField = NSTextField(string: current.chatNamePrefix)
+        let modelField = NSTextField(string: current.defaultModel ?? "flash")
 
         let grid = NSGridView(views: [
             [NSTextField(labelWithString: "App ID"), appIdField],

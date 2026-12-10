@@ -68,6 +68,19 @@ async function harness() {
 }
 
 describe("TaskSettingsManager", () => {
+  it("reads current settings from the joined shared service rather than old rollout settings", async () => {
+    const state = await harness();
+    const resumeThread = vi.fn(async () => ({ model: "gpt-smart", reasoningEffort: "medium", serviceTier: "standard" }));
+    const readThread = vi.fn(async () => ({ thread: { id: "thr-1", path: null } }));
+    const manager = new TaskSettingsManager({ store: state.store,
+      codex: { isSharedConnection: true, resumeThread, readThread, listModels: state.listModels },
+      sendPersistentCard: state.sendPersistentCard, messageExists: state.messageExists, pinCard: state.pinCard, updateCard: state.updateCard,
+    });
+    await manager.ensureForReply({ chatId: "oc-1" });
+    expect(resumeThread).toHaveBeenCalledWith({ threadId: "thr-1", excludeTurns: true });
+    expect(JSON.stringify(state.sendPersistentCard.mock.calls[0]?.[0].card)).toContain("模型：Smart");
+    await manager.close(); await state.manager.close(); state.store.close();
+  });
   it("opens a dynamic model picker for the mapped task", async () => {
     const { store, listModels, readThread, sendPersistentCard, updateCard, manager } = await harness();
     await manager.open({ chatId: "oc-1", eventId: "evt-open" });
@@ -100,9 +113,10 @@ describe("TaskSettingsManager", () => {
     expect(updateCard).toHaveBeenCalledWith(expect.objectContaining({ messageId: "om-settings" }));
     expect(JSON.stringify(updateCard.mock.calls[0]?.[0].card)).toContain("模型** · Fast");
 
-    await manager.save({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast", effort: "high", serviceTier: "fast", processDisplayMode: "detailed" });
-    expect(store.findThreadModelPreference("thr-1")).toMatchObject({ model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", processDisplayMode: "detailed" });
+    await manager.save({ chatId: "oc-1", messageId: "om-settings", model: "gpt-fast", effort: "high", serviceTier: "fast", processDisplayMode: "detailed", inputMode: "steer" });
+    expect(store.findThreadModelPreference("thr-1")).toMatchObject({ model: "gpt-fast", reasoningEffort: "high", serviceTier: "fast", processDisplayMode: "detailed", inputMode: "steer" });
     expect(JSON.stringify(updateCard.mock.calls[1]?.[0].card)).toContain("设置已保存");
+    expect(JSON.stringify(updateCard.mock.calls[1]?.[0].card)).toContain("直接引导");
     store.close();
   });
 

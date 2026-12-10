@@ -3,6 +3,12 @@ import { describe, expect, it } from "vitest";
 import { redactForFeishu, redactSecretsForFeishu } from "../src/redaction.js";
 
 describe("redactForFeishu", () => {
+  it("renders an asynchronous question reply as a quote and answer", () => {
+    expect(redactForFeishu('<send_user_message_question_reply>\n[{"questionItemId":"internal-id","question":"导出哪种格式？","answer":"PNG 图片"}]\n</send_user_message_question_reply>')).toBe("↪ 引用\n│ 导出哪种格式？\n\n💬 输入\nPNG 图片");
+  });
+  it.each(["</in-app-browser-context>", "<in-app-browser-context>"])("omits ambient browser metadata ending in %s", (closing) => {
+    expect(redactForFeishu(`\n<in-app-browser-context source="ambient-ui-state">\nInternal browser state\n${closing}\n\n## My request:\n设置宽度`)).toBe("设置宽度");
+  });
   it("can redact only secrets while preserving diagnostic paths and logs", () => {
     expect(redactSecretsForFeishu("[ERROR] /Users/alice/work/a.ts\napi_key=sk-live\nAuthorization: Bearer abc123")).toBe(
       "[ERROR] /Users/alice/work/a.ts\napi_key=[REDACTED]\nAuthorization: [REDACTED]",

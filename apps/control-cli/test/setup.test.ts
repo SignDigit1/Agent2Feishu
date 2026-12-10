@@ -405,6 +405,27 @@ describe("secure setup and robot replacement", () => {
     await expect(readInstalledBridgeStatus({ paths, connect: async () => false })).resolves.toEqual({ state: "bridge_unavailable" });
   });
 
+  it("reports a live local socket as Feishu-disconnected when inbound health is stale", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-control-health-"));
+    const paths = localPaths(root);
+    const stale = {
+      version: 1 as const,
+      processStartedAt: 1,
+      updatedAt: 1,
+      websocketState: "connected" as const,
+      activeChatCount: 1,
+      lastHistoryAttemptAt: 1,
+      lastHistorySuccessAt: 1,
+      lastInboundMessageAt: null,
+    };
+
+    await expect(readInstalledBridgeStatus({
+      paths,
+      connect: async () => true,
+      readInboundHealth: async () => stale,
+    })).resolves.toEqual({ state: "feishu_disconnected" });
+  });
+
   it("lists active projects and sends a permission card for the selected task", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "codex-feishu-projects-"));
     const paths = localPaths(root);

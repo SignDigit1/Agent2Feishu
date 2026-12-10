@@ -9,6 +9,7 @@
     "./antigravity-runtime": "./src/antigravity-runtime.ts",
     "./notification-policy": "./src/notification-policy.ts",
     "./feishu-user-auth": "./src/feishu-user-auth.ts",
+    "./feishu-inbound-health": "./src/feishu-inbound-health.ts",
     "./feishu-outbound": "./src/feishu-outbound.ts",
     "./inbound-runner": "./src/inbound-runner.ts",
     "./approvals": "./src/approvals.ts",

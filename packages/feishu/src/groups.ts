@@ -6,6 +6,8 @@ import type { Client } from "@larksuiteoapi/node-sdk";
 
 import { projectAvatarIdentity, projectAvatarPng, type AgentAvatarBadge } from "./project-avatar.js";
 
+export { projectAvatarIdentity } from "./project-avatar.js";
+
 const CREATE_RECONCILIATION_WINDOW_MS = 60_000;
 const CREATE_ATTEMPT_LEASE_MS = 15_000;
 const CREATE_ATTEMPT_HEARTBEAT_MS = 5_000;

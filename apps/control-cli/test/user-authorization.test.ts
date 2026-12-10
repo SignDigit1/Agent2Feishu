@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { Agent, get } from "node:http";
+import { createServer } from "node:net";
 
 import { KEYCHAIN_SERVICES, type CredentialStore } from "@codex-feishu/bridge/credentials";
-import { runInstalledUserAuthorization } from "../src/main.js";
+import { receiveLoopbackAuthorizationCode, runInstalledUserAuthorization } from "../src/main.js";
 
 class MemoryCredentials implements CredentialStore {
   readonly values = new Map<string, Uint8Array>([
@@ -16,6 +18,32 @@ class MemoryCredentials implements CredentialStore {
 }
 
 describe("installed Feishu user authorization", () => {
+  it("returns the code without waiting for a browser keep-alive connection", async () => {
+    const reservation = createServer();
+    await new Promise<void>((resolve) => reservation.listen(0, "127.0.0.1", resolve));
+    const address = reservation.address() as { port: number };
+    await new Promise<void>((resolve) => reservation.close(() => resolve()));
+    const redirectUri = `http://127.0.0.1:${address.port}/oauth/callback`;
+    const agent = new Agent({ keepAlive: true });
+    let responseFinished!: Promise<void>;
+    try {
+      const code = await receiveLoopbackAuthorizationCode({
+        authorizationUrl: "https://accounts.feishu.cn/authorize", redirectUri, state: "test-state",
+      }, async () => {
+        responseFinished = new Promise<void>((resolve, reject) => {
+          get(`${redirectUri}?state=test-state&code=test-code`, { agent }, (response) => {
+            expect(response.headers.connection).toBe("close");
+            response.resume();
+            response.on("end", resolve);
+          }).on("error", reject);
+        });
+      });
+      expect(code).toBe("test-code");
+      await responseFinished;
+    } finally {
+      agent.destroy();
+    }
+  });
   it("opens the scoped authorization flow, stores the token in Keychain, and restarts", async () => {
     const keychain = new MemoryCredentials();
     const restart = vi.fn(async () => undefined);

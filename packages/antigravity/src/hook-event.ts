@@ -83,12 +83,16 @@ export async function normalizeAntigravityHookInput(
     if (parsed.invocationNum !== undefined && parsed.invocationNum > 0) {
       return { hookEventName: parsed.hookEventName, envelope: null, transcriptPath };
     }
+    // Never echo internal Feishu-originated continuation prompts back into the Feishu group.
+    if (parsed.lastUserInput?.trimStart().startsWith("[飞书续接桌面会话 ")) {
+      return { hookEventName: parsed.hookEventName, envelope: null, transcriptPath };
+    }
     return {
       hookEventName: parsed.hookEventName,
       transcriptPath,
       envelope: {
         sessionId: parsed.conversationId,
-        turnId: parsed.initialNumSteps !== undefined ? `turn-${parsed.initialNumSteps}` : null,
+        turnId: parsed.initialNumSteps !== undefined ? `${parsed.conversationId}:turn-${parsed.initialNumSteps}` : null,
         event: "UserPromptSubmit",
         cwd,
         model: parsed.modelName ?? null,
@@ -168,8 +172,8 @@ export async function normalizeAntigravityHookInput(
 
   const stopTurnKey =
     lastStepIndex !== null
-      ? `step-${lastStepIndex}`
-      : `stop-${parsed.executionNum ?? 0}-${timestamp}`;
+      ? `${parsed.conversationId}:step-${lastStepIndex}`
+      : `${parsed.conversationId}:stop-${parsed.executionNum ?? 0}-${timestamp}`;
 
   return {
     hookEventName: "Stop",
@@ -182,7 +186,7 @@ export async function normalizeAntigravityHookInput(
       model: parsed.modelName ?? null,
       prompt: parsed.lastUserInput ?? null,
       toolName: null,
-      hookId: `stop-${parsed.conversationId}-${stopTurnKey}`,
+      hookId: `stop-${stopTurnKey}`,
       hookTimestamp: timestamp,
       lastAssistantMessage,
       stopHookActive: parsed.continuationActive,

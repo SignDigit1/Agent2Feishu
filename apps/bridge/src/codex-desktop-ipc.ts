@@ -25,6 +25,8 @@ export interface DesktopIpcDeliveryRequest {
 
 export type DesktopIpcDeliveryResult =
   | { status: "sent"; turnId: string }
+  | { status: "steered"; turnId: string }
+  | { status: "rejected"; reason: string }
   | { status: "accepted" }
   | { status: "retryable" }
   | { status: "ambiguous" };

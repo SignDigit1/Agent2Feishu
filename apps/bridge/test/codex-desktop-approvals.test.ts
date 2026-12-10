@@ -1,9 +1,15 @@
+import { chmod, mkdtemp, rm } from "node:fs/promises";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import {
   APPROVAL_FOLLOW_SETTLE_MS,
   APPROVAL_SNAPSHOT_TIMEOUT_MS,
   APPROVAL_DISCOVERY_BATCH_SIZE,
+  APPROVAL_SNAPSHOT_RECOVERY_LIMIT,
   CodexDesktopApprovalIpc,
   CodexDesktopApprovalResponder,
   CodexDesktopApprovalWatcher,
@@ -11,8 +17,123 @@ import {
   MAX_SNAPSHOT_FRAME_BYTES,
   type DesktopApprovalIpc,
 } from "../src/codex-desktop-approvals.js";
+import { DesktopIpcFrameDecoder } from "../src/codex-desktop-ipc-framing.js";
+
+function desktopFrame(message: unknown): Buffer {
+  const body = Buffer.from(JSON.stringify(message));
+  const frame = Buffer.allocUnsafe(body.length + 4);
+  frame.writeUInt32LE(body.length, 0);
+  body.copy(frame, 4);
+  return frame;
+}
 
 describe("Codex desktop approval IPC", () => {
+  it("delivers a later approval from the desktop patch stream without polling history", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "codex-approval-stream-"));
+    await chmod(directory, 0o700);
+    const socketPath = path.join(directory, "router.sock");
+    const approval = {
+      id: 29,
+      method: "item/commandExecution/requestApproval" as const,
+      params: { threadId: "thr-1", turnId: "turn-1", itemId: "item-2", startedAtMs: 2, command: "pnpm test" },
+    };
+    let historyLoads = 0;
+    let resolveApproval: ((value: { ownerClientId: string; request: typeof approval }) => void) | undefined;
+    const receivedApproval = new Promise<{ ownerClientId: string; request: typeof approval }>((resolve) => { resolveApproval = resolve; });
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      let sentStream = false;
+      const decoder = new DesktopIpcFrameDecoder(1_048_576, (rawMessage) => {
+        if (typeof rawMessage !== "object" || rawMessage === null || Array.isArray(rawMessage)) return;
+        const message = rawMessage as Record<string, unknown>;
+        if (message.type === "request" && message.method === "initialize") {
+          socket.write(desktopFrame({
+            type: "response",
+            requestId: message.requestId,
+            resultType: "success",
+            result: { clientId: "approval-follower" },
+          }));
+          return;
+        }
+        if (message.type === "request" && message.method === "thread-owner-discovery") {
+          socket.write(desktopFrame({
+            type: "response",
+            requestId: message.requestId,
+            resultType: "success",
+            handledByClientId: "desktop-owner",
+            result: {},
+          }));
+          return;
+        }
+        if (message.type === "request" && message.method === "thread-follower-load-complete-history") {
+          historyLoads += 1;
+          return;
+        }
+        if (message.type !== "broadcast" || message.method !== "thread-stream-following-changed" || sentStream) return;
+        sentStream = true;
+        socket.write(desktopFrame({
+          type: "broadcast",
+          method: "thread-stream-state-changed",
+          sourceClientId: "desktop-owner",
+          version: 1,
+          params: {
+            conversationId: "thr-1",
+            hostId: "local",
+            change: { type: "snapshot", revision: 7, conversationState: { id: "thr-1", requests: [] } },
+          },
+        }));
+        socket.write(desktopFrame({
+          type: "broadcast",
+          method: "thread-stream-state-changed",
+          sourceClientId: "desktop-owner",
+          version: 1,
+          params: {
+            conversationId: "thr-1",
+            hostId: "local",
+            change: {
+              type: "patches",
+              baseRevision: 7,
+              revision: 8,
+              patches: [{ op: "add", path: ["requests", 0], value: approval }],
+              acceptedTextChanges: [],
+            },
+          },
+        }));
+      });
+      socket.on("data", (chunk) => decoder.push(Buffer.from(chunk)));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, resolve);
+    });
+    const ipc = new CodexDesktopApprovalIpc({ socketPath });
+    const watcher = new CodexDesktopApprovalWatcher({
+      listMappings: () => [{ threadId: "thr-1" }],
+      ipc,
+      intervalMs: 60_000,
+      onRequest: async (ownerClientId, request) => {
+        resolveApproval?.({ ownerClientId, request: request as typeof approval });
+      },
+      onResolved: async () => undefined,
+    });
+    try {
+      await watcher.start();
+      const captured = await Promise.race([
+        receivedApproval,
+        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("approval patch timed out")), 4_000)),
+      ]);
+      expect(captured).toEqual({ ownerClientId: "desktop-owner", request: approval });
+      expect(historyLoads).toBe(0);
+    } finally {
+      await watcher.close();
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("requests complete history after following a desktop task", () => {
     const messages = buildDesktopApprovalSnapshotMessages("follower-client", "local", ["thr-1"]);
 
@@ -40,6 +161,8 @@ describe("Codex desktop approval IPC", () => {
     // desktop snapshot and the old 64 MiB limit rejected it before parsing.
     expect(MAX_SNAPSHOT_FRAME_BYTES).toBeGreaterThan(69_725_943);
     expect(MAX_SNAPSHOT_FRAME_BYTES).toBe(256 * 1_048_576);
+    expect(APPROVAL_SNAPSHOT_RECOVERY_LIMIT).toBeGreaterThanOrEqual(10);
+    expect(APPROVAL_SNAPSHOT_RECOVERY_LIMIT).toBeLessThan(APPROVAL_DISCOVERY_BATCH_SIZE);
   });
 
   it("uses the snapshot source as the authoritative desktop owner", async () => {

@@ -61,6 +61,7 @@ type InboundStore = Pick<
   | "claimNextPendingInputForUi"
   | "resetPendingInputFromUi"
   | "markPendingInputUiIssued"
+  | "finishPendingInputUiWithoutTurn"
   | "markPendingInputUiNeedsConfirmation"
   | "renewOutboundIntentAttempt"
   | "resetOutboundIntentAttempt"
@@ -88,7 +89,9 @@ export interface InboundRunnerOptions {
   heartbeatMs?: number;
   /** Only production after acquiring the Hook IPC singleton may revoke a live lease. */
   recoveryAuthority?: boolean;
-  uiDelivery?: { send(input: {
+  /** One-time transport cutover; older commands require manual confirmation. */
+  desktopInputNotBefore?: number;
+  uiDelivery?: { usesThreadQueue?: boolean; send(input: {
     threadId: string;
     text: string;
     cwd: string;
@@ -101,13 +104,13 @@ export interface InboundRunnerOptions {
     model?: string;
     effort?: string;
     serviceTier?: string;
-  }): Promise<{ status: "sent"; turnId: string } | { status: "accepted" } | { status: "retryable" } | { status: "ambiguous" }> };
+  }): Promise<{ status: "sent" | "steered"; turnId: string } | { status: "rejected"; reason: string } | { status: "accepted" } | { status: "retryable" } | { status: "ambiguous" }> };
   onUiTurnBound?(input: { threadId: string; turnId: string; sourceMessageId: string }): void;
 }
 
 export type InboundMessageResult =
-  | { accepted: true; state: "started" | "queued"; threadId: string; turnId?: string }
-  | { accepted: false; reason: "duplicate" | "outbound_only" | "unmapped_or_inactive" | "needs_confirmation" | "missing_policy" | "missing_cwd" };
+  | { accepted: true; state: "started" | "queued" | "steered"; threadId: string; turnId?: string }
+  | { accepted: false; reason: "duplicate" | "outbound_only" | "unmapped_or_inactive" | "needs_confirmation" | "missing_policy" | "missing_cwd" | "control_rejected" };
 
 export interface InboundMessageOptions {
   /** The task was created on this connection and has no rollout to resume yet. */
@@ -247,6 +250,7 @@ export class InboundRunner {
   readonly #media: InboundMediaFacade | undefined;
   readonly #notice: (notice: InboundRunnerNotice) => void;
   readonly #uiDelivery: InboundRunnerOptions["uiDelivery"];
+  readonly #desktopInputNotBefore: number;
   readonly #onUiTurnBound: NonNullable<InboundRunnerOptions["onUiTurnBound"]>;
   readonly #now: () => number;
   readonly #leaseMs: number;
@@ -268,6 +272,7 @@ export class InboundRunner {
     this.#media = options.media;
     this.#notice = options.notice ?? (() => undefined);
     this.#uiDelivery = options.uiDelivery;
+    this.#desktopInputNotBefore = options.desktopInputNotBefore ?? 0;
     this.#onUiTurnBound = options.onUiTurnBound ?? (() => undefined);
     this.#now = options.now ?? (() => Date.now());
     this.#leaseMs = options.leaseMs ?? 30_000;
@@ -313,7 +318,7 @@ export class InboundRunner {
   }
 
   async recoverQueuedInputs(): Promise<void> {
-    this.#store.discardPendingInputsBefore(this.#now() - 12 * 60 * 60 * 1_000);
+    if (!this.#uiDelivery?.usesThreadQueue) this.#store.discardPendingInputsBefore(this.#now() - 12 * 60 * 60 * 1_000);
     for (const threadId of this.#store.listPendingInputThreadIds()) {
       await this.#serialize(threadId, async () => this.#deliverNextQueuedInput(threadId));
     }
@@ -418,7 +423,11 @@ export class InboundRunner {
     if (mapping?.state !== "active" || typeof mapping.cwd !== "string" || mapping.cwd.length === 0) return;
     const policy = this.#store.findProjectPolicy(mapping.projectKey);
     if (policy === null) return;
-    const claimed = this.#store.claimNextPendingInputForUi({ threadId, ownerToken: this.#ownerToken, now: this.#now() });
+    let claimed = this.#store.claimNextPendingInputForUi({ threadId, ownerToken: this.#ownerToken, now: this.#now() });
+    while (claimed !== null && claimed.createdAt < this.#desktopInputNotBefore) {
+      this.#store.markPendingInputUiNeedsConfirmation(claimed.messageId, this.#ownerToken);
+      claimed = this.#store.claimNextPendingInputForUi({ threadId, ownerToken: this.#ownerToken, now: this.#now() });
+    }
     if (claimed === null) return;
     const taskPreference = this.#store.findThreadModelPreference(threadId);
     const result = await this.#uiDelivery.send({
@@ -441,6 +450,10 @@ export class InboundRunner {
         if (binding === null) this.#store.markPendingInputUiNeedsConfirmation(claimed.messageId, this.#ownerToken);
         else this.#onUiTurnBound({ threadId, turnId: result.turnId, sourceMessageId: claimed.messageId });
       }
+      return;
+    }
+    if (result.status === "steered" || result.status === "rejected") {
+      this.#store.finishPendingInputUiWithoutTurn(claimed.messageId, this.#ownerToken, this.#now());
       return;
     }
     if (result.status === "retryable") {
@@ -516,6 +529,10 @@ export class InboundRunner {
     intentKey = claim.intent.idempotencyKey;
     if (claim.intent.state === "needs_confirmation") return { accepted: false, reason: "needs_confirmation" };
     if (!claim.acquired || !claim.isNew) return { accepted: false, reason: "duplicate" };
+    if (message.createdAt < this.#desktopInputNotBefore) {
+      this.#needsConfirmation(intentKey, mapping, intent);
+      return { accepted: false, reason: "needs_confirmation" };
+    }
     this.#startHeartbeat(intentKey);
     const attachmentTurnId = intent.clientUserMessageId;
     let downloadedAttachments: LocalAttachment[] | undefined;
@@ -526,6 +543,9 @@ export class InboundRunner {
       await this.#cleanupDownloaded(attachmentTurnId, attachmentsToClean);
     };
     try {
+      if (this.#uiDelivery?.usesThreadQueue && message.attachments.length === 0 && options.freshThreadId !== mapping.threadId) {
+        return await this.#queueClaimThenUi(intentKey, intent, mapping, message);
+      }
       let observed: Awaited<ReturnType<InboundCodexFacade["readThread"]>>;
       try {
         observed = await this.#codex.readThread(mapping.threadId);
@@ -708,6 +728,12 @@ export class InboundRunner {
         }
       }
       return queued;
+    }
+    if (result.status === "steered" || result.status === "rejected") {
+      this.#store.finishPendingInputUiWithoutTurn(message.messageId, this.#ownerToken, this.#now());
+      return result.status === "steered"
+        ? { accepted: true, state: "steered", threadId: mapping.threadId, turnId: result.turnId }
+        : { accepted: false, reason: "control_rejected" };
     }
     if (result.status === "retryable") {
       this.#store.resetPendingInputFromUi(message.messageId, this.#ownerToken);

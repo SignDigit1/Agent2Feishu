@@ -115,6 +115,14 @@ export async function runAntigravityUserOAuth(options: {
 }
 
 const entryPoint = process.argv[1];
-if (entryPoint && pathToFileURL(entryPoint).href === import.meta.url) {
-  await runAntigravityUserOAuth();
+const isDirectExecution =
+  typeof entryPoint === "string" &&
+  (entryPoint.endsWith("oauth.cjs") ||
+    entryPoint.endsWith("antigravity-oauth.ts") ||
+    (typeof import.meta?.url === "string" && pathToFileURL(entryPoint).href === import.meta.url));
+if (isDirectExecution) {
+  void runAntigravityUserOAuth().catch((error) => {
+    console.error("[agent2feishu-oauth] Fatal error:", error);
+    process.exitCode = 1;
+  });
 }

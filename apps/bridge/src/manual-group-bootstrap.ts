@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { basename, normalize } from "node:path";
+import { normalize } from "node:path";
 
 import type { InboundFeishuMessage } from "@codex-feishu/core/contracts";
 import type { OutboundIntent, SyncStore } from "@codex-feishu/core/store";
@@ -61,7 +61,7 @@ export interface ManualGroupBootstrapOptions {
   codex: BootstrapCodex;
   inbound: Pick<InboundRunner, "onMessage">;
   sendCard(input: { chatId: string; card: ApprovalCard; idempotencyKey: string }): Promise<void>;
-  projectNames?: Pick<ProjectNameResolver, "refresh" | "nameForThread" | "listProjects">;
+  projectNames?: Pick<ProjectNameResolver, "refresh" | "listProjects">;
   now?(): number;
 }
 
@@ -194,53 +194,19 @@ export class ManualGroupBootstrap {
       projectKeys.set(normalizedCwd(mapping.cwd), mapping.projectKey);
     }
     const configuredProjects = this.#projectNames?.listProjects?.() ?? [];
-    if (configuredProjects.length > 0) {
-      return configuredProjects.map((project) => {
-        const cwd = normalizedCwd(project.rootPaths[0]!);
-        const projectKey = projectKeys.get(cwd) ?? `manual-project:${createHash("sha256").update(cwd).digest("hex")}`;
-        return {
-          projectRef: projectRef(projectKey, cwd),
-          projectKey,
-          cwd,
-          label: project.name,
-        };
-      });
-    }
-    const seen = new Set<string>();
-    const projects: ProjectChoice[] = [];
-    for (const archived of [false, true]) {
-      let cursor: string | null = null;
-      const cursors = new Set<string>();
-      do {
-        const response = await this.#codex.listThreads({
-          archived,
-          cursor,
-          limit: 100,
-          sortKey: "updated_at",
-          sortDirection: "desc",
-          sourceKinds: ["vscode"],
-          useStateDbOnly: true,
-        });
-        for (const thread of response.data) {
-          if (typeof thread.cwd !== "string" || thread.cwd.trim() === "") continue;
-          const cwd = normalizedCwd(thread.cwd);
-          if (seen.has(cwd)) continue;
-          seen.add(cwd);
-          const projectKey = projectKeys.get(cwd) ?? `manual-project:${createHash("sha256").update(cwd).digest("hex")}`;
-          projects.push({
-            projectRef: projectRef(projectKey, cwd),
-            projectKey,
-            cwd,
-            label: this.#projectNames?.nameForThread(thread.id) ?? (basename(cwd) || "未命名项目"),
-          });
-        }
-        const nextCursor = response.nextCursor ?? null;
-        if (nextCursor === null || cursors.has(nextCursor)) break;
-        cursors.add(nextCursor);
-        cursor = nextCursor;
-      } while (true);
-    }
-    return projects;
+    // Only Codex workspaces explicitly configured by the user belong in this
+    // picker. Historical task cwd/Git directories are implementation details,
+    // not projects, and previously produced a long list of misleading names.
+    return configuredProjects.map((project) => {
+      const cwd = normalizedCwd(project.rootPaths[0]!);
+      const projectKey = projectKeys.get(cwd) ?? `manual-project:${createHash("sha256").update(cwd).digest("hex")}`;
+      return {
+        projectRef: projectRef(projectKey, cwd),
+        projectKey,
+        cwd,
+        label: project.name,
+      };
+    });
   }
 }
 

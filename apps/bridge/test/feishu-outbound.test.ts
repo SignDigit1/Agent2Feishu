@@ -13,6 +13,79 @@ import {
 import { UserAuthorizationRequiredError } from "../src/feishu-user-auth.js";
 
 describe("official desktop outbound sender", () => {
+  it("keeps an interrupted card terminal after an older stream timer and stage recovery", async () => {
+    const store = SyncStore.open(":memory:");
+    const update = vi.fn(async () => ({ code: 0, data: {} }));
+    const client = {
+      im: { v1: { message: {
+        create: vi.fn(async () => ({ code: 0, data: { message_id: "om-stop" } })),
+        reply: vi.fn(async () => ({ code: 0, data: { message_id: "om-stop" } })),
+      } } },
+      cardkit: { v1: {
+        card: { create: vi.fn(async () => ({ code: 0, data: { card_id: "card-stop" } })), update },
+        cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) },
+      } },
+    } as never;
+    const input = { threadId: "thr-stop", chatId: "oc-stop", turnId: "turn-stop", sourceMessageId: "om-request", idempotencyKey: "reply-stop" };
+    const sender = createOfficialDesktopOutboundSender(client, store);
+    const old = await sender.createReplyStream(input);
+    await sender.updateStage!({ chatId: input.chatId, turnId: input.turnId, label: "正在处理" });
+    const stopped = await sender.createReplyStream(input);
+    expect(stopped).toBe(old);
+    await stopped.terminate!("interrupted", "任务已中断。");
+    const terminalUpdates = update.mock.calls.length;
+    expect(store.findReplyCardDeliveries(input.turnId)[0]?.streamState).toBe("interrupted");
+
+    // Delayed events and a conflicting completion target the same closed owner.
+    await old.updateProcess!({ stage: "正在处理" });
+    await old.append("迟到的结论");
+    await old.finish();
+    const recovered = createOfficialDesktopOutboundSender(client, store);
+    await recovered.createReplyStream(input);
+    await new Promise((resolve) => setTimeout(resolve, 650));
+
+    expect(update).toHaveBeenCalledTimes(terminalUpdates);
+    expect(JSON.parse(update.mock.calls.at(-1)![0].data.card.data)).toMatchObject({ config: { streaming_mode: false } });
+    expect(update.mock.calls.at(-1)![0].data.card.data).toContain("任务已中断");
+    expect(update.mock.calls.at(-1)![0].data.card.data).not.toContain("当前步骤");
+    expect(update.mock.calls.at(-1)![0].data.card.data).not.toContain("停止任务");
+    expect(update.mock.calls.at(-1)![0].data.card.data).not.toContain("迟到的结论");
+    store.close();
+  });
+
+  it("shares one owner while opening a turn concurrently", async () => {
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const ensureTaskSettings = vi.fn(() => waiting);
+    const sender = createOfficialDesktopOutboundSender({ im: {}, cardkit: {} } as never, undefined, undefined, { ensureTaskSettings });
+    const input = { chatId: "oc-1", turnId: "turn-concurrent", sourceMessageId: "om-1", idempotencyKey: "reply-concurrent" };
+    const first = sender.createReplyStream(input);
+    const second = sender.createReplyStream(input);
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a).toBe(b);
+    expect(ensureTaskSettings).toHaveBeenCalledOnce();
+  });
+
+  it("lets outbound recovery replace a failed writer without creating a second message", async () => {
+    const store = SyncStore.open(":memory:");
+    const update = vi.fn().mockResolvedValueOnce({ code: 300317, msg: "sequence failed" }).mockResolvedValue({ code: 0, data: {} });
+    const reply = vi.fn(async () => ({ code: 0, data: { message_id: "om-recovery" } }));
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { reply } } },
+      cardkit: { v1: { card: { create: vi.fn(async () => ({ code: 0, data: { card_id: "card-recovery" } })), update } } },
+    } as never, store);
+    const input = { chatId: "oc-1", turnId: "turn-recovery", sourceMessageId: "om-1", idempotencyKey: "reply-recovery" };
+    const first = await sender.createReplyStream(input);
+    await first.append("结论");
+    await expect(first.finish()).rejects.toThrow("sequence failed");
+    const recovered = await sender.createReplyStream(input);
+    await recovered.append("结论");
+    await recovered.finish();
+    expect(reply).toHaveBeenCalledOnce();
+    expect(store.findReplyCardDeliveries(input.turnId)[0]?.streamState).toBe("completed");
+    store.close();
+  });
   it.each([true, false])("uses the existing reminder policy for safety review: %s", async (mention) => {
     const create = vi.fn(async () => ({ code: 0, data: { message_id: "om-notification" } }));
     const update = vi.fn(async () => ({ code: 0, data: {} }));
@@ -399,6 +472,58 @@ describe("official desktop outbound sender", () => {
     store.close();
   });
 
+  it("finishes a long-running turn on its original card without sending its conclusion again", async () => {
+    const store = SyncStore.open(":memory:");
+    store.recordOutboundIntent({
+      idempotencyKey: "desktop-processing:thr-long:turn-long",
+      kind: "desktop-processing",
+      payload: {},
+      createdAt: Date.now() - 61_000,
+    });
+    const messageCreate = vi.fn(async () => ({ code: 0, data: { message_id: "om-terminal" } }));
+    const reply = vi.fn(async () => ({ code: 0, data: { message_id: "om-processing" } }));
+    const cardCreate = vi.fn()
+      .mockResolvedValueOnce({ code: 0, data: { card_id: "card-processing" } })
+      .mockResolvedValueOnce({ code: 0, data: { card_id: "card-terminal" } });
+    const cardUpdate = vi.fn(async () => ({ code: 0, data: {} }));
+    const sender = createOfficialDesktopOutboundSender({
+      im: { v1: { message: { create: messageCreate, reply } } },
+      cardkit: { v1: {
+        card: { create: cardCreate, update: cardUpdate, settings: vi.fn(async () => ({ code: 0, data: {} })) },
+        cardElement: { content: vi.fn(async () => ({ code: 0, data: {} })) },
+      } },
+    } as never, store);
+
+    const processing = await sender.createReplyStream({
+      threadId: "thr-long",
+      chatId: "oc-1",
+      turnId: "turn-long",
+      sourceMessageId: "om-request",
+      idempotencyKey: "desktop-reply:thr-long:turn-long",
+    });
+    await processing.updateProcess?.({ stage: "正在处理" });
+    await processing.setStopTurnId?.("turn-long");
+    await sender.updateStage?.({ chatId: "oc-1", turnId: "turn-long", label: "正在处理" });
+
+    const final = await sender.createReplyStream({
+      threadId: "thr-long",
+      chatId: "oc-1",
+      turnId: "turn-long",
+      sourceMessageId: "om-request",
+      idempotencyKey: "desktop-reply:thr-long:turn-long",
+    });
+    await final.append("长任务结论");
+    await final.finish();
+
+    expect(reply).toHaveBeenCalledOnce();
+    expect(messageCreate).not.toHaveBeenCalled();
+    expect(cardCreate).toHaveBeenCalledOnce();
+    expect(cardUpdate.mock.calls.some((call) =>
+      call[0].path.card_id === "card-processing" && call[0].data.card.data.includes("长任务结论"),
+    )).toBe(true);
+    store.close();
+  });
+
   it("continues a persisted card sequence after the bridge restarts", async () => {
     // Break caught: a restarted bridge begins an existing card at sequence 1,
     // so Feishu rejects the final reply after a processing update already used it.
@@ -449,6 +574,81 @@ describe("official desktop outbound sender", () => {
 
     expect(processingSequence).toBeGreaterThan(0);
     expect(acceptedSequence).toBeGreaterThan(processingSequence);
+    store.close();
+  });
+
+  it("serializes mutations from independent streams that share one persisted card", async () => {
+    const store = SyncStore.open(":memory:");
+    let acceptedSequence = 0;
+    let concurrentMutations = 0;
+    let blockedMutations = 0;
+    let releaseFirstMutation!: () => void;
+    let firstMutationEntered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => { firstMutationEntered = resolve; });
+    const firstReleased = new Promise<void>((resolve) => { releaseFirstMutation = resolve; });
+    let blockMutations = false;
+    const mutate = vi.fn(async (input: { data: { sequence: number } }) => {
+      concurrentMutations += 1;
+      try {
+        if (concurrentMutations > 1 || input.data.sequence <= acceptedSequence) {
+          return { code: 300317, msg: "sequence number compare failed" };
+        }
+        if (blockMutations && blockedMutations++ === 0) {
+          firstMutationEntered();
+          await firstReleased;
+        }
+        acceptedSequence = input.data.sequence;
+        return { code: 0, data: {} };
+      } finally {
+        concurrentMutations -= 1;
+      }
+    });
+    const client = {
+      im: { v1: { message: {
+        create: vi.fn(async () => ({ code: 0, data: { message_id: "om-request" } })),
+        reply: vi.fn(async () => ({ code: 0, data: { message_id: "om-card" } })),
+      } } },
+      cardkit: { v1: {
+        card: {
+          create: vi.fn(async () => ({ code: 0, data: { card_id: "card-shared" } })),
+          update: mutate,
+          settings: mutate,
+        },
+        cardElement: { content: mutate },
+      } },
+    } as never;
+    const sender = createOfficialDesktopOutboundSender(client, store);
+    await sender.createReplyStream({
+      chatId: "oc-1",
+      turnId: "turn-shared",
+      sourceMessageId: "om-request",
+      idempotencyKey: "reply-shared",
+    });
+    await sender.updateStage?.({ chatId: "oc-1", turnId: "turn-shared", label: "正在处理" });
+
+    const first = await sender.createReplyStream({
+      chatId: "oc-1",
+      turnId: "turn-shared",
+      sourceMessageId: "om-request",
+      idempotencyKey: "reply-shared",
+    });
+    const second = await sender.createReplyStream({
+      chatId: "oc-1",
+      turnId: "turn-shared",
+      sourceMessageId: "om-request",
+      idempotencyKey: "reply-shared",
+    });
+    blockMutations = true;
+    await first.append("第一路更新");
+    const firstUpdate = first.finish();
+    await firstEntered;
+    await second.append("第二路更新");
+    const secondUpdate = second.finish();
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    expect(concurrentMutations).toBe(1);
+    releaseFirstMutation();
+    await expect(Promise.all([firstUpdate, secondUpdate])).resolves.toBeDefined();
+    expect(concurrentMutations).toBe(0);
     store.close();
   });
 

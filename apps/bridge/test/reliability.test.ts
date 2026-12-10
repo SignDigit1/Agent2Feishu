@@ -12,9 +12,20 @@ import {
   recoverInterruptedOperation,
   renderDoctorReport,
 } from "../src/diagnostics.js";
-import { startInstalledBridge, startProductionBridge } from "../src/main.js";
+import { resolveInstalledCodexCommand, startInstalledBridge, startProductionBridge } from "../src/main.js";
 
 describe("bridge reliability", () => {
+  it("finds Codex in the current ChatGPT app bundle before the legacy location", () => {
+    const current = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+    const visited: string[] = [];
+
+    expect(resolveInstalledCodexCommand(undefined, (candidate) => {
+      visited.push(candidate);
+      return candidate === current;
+    })).toBe(current);
+    expect(visited).toEqual([current]);
+  });
+
   it("renders only whitelisted doctor fields and hashes every identifier", () => {
     // Break caught: leaking credentials, absolute paths, prompts, replies, or raw IDs in diagnostics.
     const output = renderDoctorReport({

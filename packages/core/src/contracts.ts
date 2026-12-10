@@ -1,6 +1,6 @@
 export type AccessMode = "read-only" | "workspace-write" | "full-access";
 
-export type ReplyState = "processing" | "waiting-approval" | "completed" | "failed" | "interrupted";
+export type ReplyState = "queued" | "waiting-result" | "processing" | "waiting-approval" | "completed" | "failed" | "interrupted";
 
 export interface HookEnvelope {
   sessionId: string;
@@ -32,4 +32,6 @@ export interface InboundFeishuMessage {
   mentionedBot: boolean;
   createdAt: number;
   attachments: InboundFeishuAttachment[];
+  /** Resolved after durable receipt so quotation lookup cannot delay acknowledgement. */
+  parentMessageId?: string;
 }

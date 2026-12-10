@@ -2,10 +2,18 @@ import type { InboundFeishuAttachment, InboundFeishuMessage } from "@codex-feish
 import { prependQuotedFeishuMessage } from "@codex-feishu/feishu/channel";
 import { admitMessage, type ActiveChatMappingLookup } from "@codex-feishu/feishu/policy";
 import type { Client } from "@larksuiteoapi/node-sdk";
+import type { FeishuHistoryHealthUpdate } from "./feishu-inbound-health.js";
 
 const DEFAULT_INTERVAL_MS = 5_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_CONCURRENT_CHATS = 8;
+// Eight actual requests/second, including pagination, reserves more than half
+// of Feishu's 1000/minute history quota for other clients and operations.
+const DEFAULT_MAX_CHATS_PER_POLL = 40;
+const MAX_REQUESTS_PER_SECOND = 8;
+const RECENT_CHATS_PER_POLL = 4;
+const WARM_CHAT_INTERVAL_MS = 60_000;
+const IDLE_CHAT_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_STARTUP_LOOKBACK_MS = 15 * 60_000;
 const HISTORY_OVERLAP_MS = 60_000;
 const SEEN_RETENTION_MS = 2 * HISTORY_OVERLAP_MS;
@@ -57,6 +65,7 @@ export interface FeishuHistoryPollerOptions {
   botOpenId: string;
   mappingLookup: ActiveChatMappingLookup;
   listActiveChatIds(): string[];
+  listChatActivity?(): ReadonlyMap<string, number>;
   listMessages(input: FeishuHistoryQuery): Promise<FeishuHistoryPage>;
   resolveQuotedMessage?(messageId: string): Promise<string | null>;
   onMessage(message: InboundFeishuMessage): Promise<void> | void;
@@ -64,9 +73,11 @@ export interface FeishuHistoryPollerOptions {
   intervalMs?: number;
   requestTimeoutMs?: number;
   maxConcurrentChats?: number;
+  maxChatsPerPoll?: number;
   startupLookbackMs?: number;
   timers?: FeishuHistoryTimers;
   warn?(message: string): void;
+  onHealth?(update: FeishuHistoryHealthUpdate): void;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -231,6 +242,7 @@ function inboundMessage(
     mentionedBot: (item.mentions ?? []).some((mention) => mention.id === botOpenId),
     createdAt,
     attachments: payload.attachments,
+    ...(typeof item.parent_id === "string" && item.parent_id.length > 0 ? { parentMessageId: item.parent_id } : {}),
   };
 }
 
@@ -241,10 +253,16 @@ export class FeishuHistoryPoller {
   readonly #startedAt: number;
   readonly #watermarks = new Map<string, number>();
   readonly #seen = new Map<string, number>();
-  readonly #inFlightChats = new Map<string, Promise<void>>();
+  readonly #inFlightChats = new Map<string, symbol>();
   #interval: ReturnType<typeof setInterval> | undefined;
   #polling: Promise<void> | undefined;
   #accepting = true;
+  readonly #nextPollAt = new Map<string, number>();
+  readonly #lastAttemptAt = new Map<string, number>();
+  readonly #observedActivity = new Map<string, number>();
+  readonly #requestStarts: number[] = [];
+  #lastSuccessfulPollAt = 0;
+  #historyUnavailableWarned = false;
 
   constructor(options: FeishuHistoryPollerOptions) {
     this.#options = options;
@@ -255,6 +273,7 @@ export class FeishuHistoryPoller {
 
   async start(): Promise<void> {
     if (this.#interval !== undefined) return this.flush();
+    void this.flush().catch(() => undefined);
     this.#interval = this.#timers.setInterval(() => {
       void this.flush().catch(() => undefined);
     }, this.#options.intervalMs ?? DEFAULT_INTERVAL_MS);
@@ -284,36 +303,88 @@ export class FeishuHistoryPoller {
       if (createdAt < now - SEEN_RETENTION_MS) this.#seen.delete(messageId);
     }
     const activeChatIds = this.#options.listActiveChatIds();
+    const activity = this.#options.listChatActivity?.();
     const active = new Set(activeChatIds);
     for (const chatId of this.#watermarks.keys()) {
       if (!active.has(chatId)) this.#watermarks.delete(chatId);
     }
+    for (const chatId of this.#lastAttemptAt.keys()) {
+      if (!active.has(chatId)) {
+        this.#lastAttemptAt.delete(chatId);
+        this.#nextPollAt.delete(chatId);
+        this.#observedActivity.delete(chatId);
+      }
+    }
+    const intervalFor = (chatId: string): number => {
+      const lastActivity = activity?.get(chatId);
+      if (lastActivity === undefined || now - lastActivity <= 60 * 60_000) return DEFAULT_INTERVAL_MS;
+      return now - lastActivity <= 24 * 60 * 60_000 ? WARM_CHAT_INTERVAL_MS : IDLE_CHAT_INTERVAL_MS;
+    };
+    const due = activeChatIds.filter((chatId) => {
+      const lastActivity = activity?.get(chatId);
+      if (lastActivity !== undefined && lastActivity > (this.#observedActivity.get(chatId) ?? -1)) {
+        this.#observedActivity.set(chatId, lastActivity);
+        this.#nextPollAt.delete(chatId);
+      }
+      return (this.#nextPollAt.get(chatId) ?? 0) <= now;
+    });
+    // The existing health monitor requires a successful history probe within
+    // 90 seconds. Keep one low-cost probe/minute when every group is idle.
+    if (due.length === 0 && activeChatIds.length > 0 && now - this.#lastSuccessfulPollAt >= WARM_CHAT_INTERVAL_MS) {
+      due.push([...activeChatIds].sort((a, b) => (this.#lastAttemptAt.get(a) ?? -1) - (this.#lastAttemptAt.get(b) ?? -1))[0]!);
+    }
+    const maxChatsPerPoll = Math.max(1, this.#options.maxChatsPerPoll ?? DEFAULT_MAX_CHATS_PER_POLL);
+    const recent = due.filter((chatId) => intervalFor(chatId) === DEFAULT_INTERVAL_MS)
+      .slice(0, Math.min(RECENT_CHATS_PER_POLL, maxChatsPerPoll));
+    const priority = new Set(recent);
+    const rolling = due.filter((chatId) => !priority.has(chatId))
+      .sort((left, right) => (this.#lastAttemptAt.get(left) ?? -1) - (this.#lastAttemptAt.get(right) ?? -1))
+      .slice(0, maxChatsPerPoll - recent.length);
+    const chatsToPoll = [...recent, ...rolling];
     const results: boolean[] = [];
+    let successfulChatCount = 0;
+    let failedChatCount = 0;
     let nextChat = 0;
     const workerCount = Math.min(
-      activeChatIds.length,
+      chatsToPoll.length,
       Math.max(1, this.#options.maxConcurrentChats ?? DEFAULT_MAX_CONCURRENT_CHATS),
     );
     await Promise.all(Array.from({ length: workerCount }, async () => {
       for (;;) {
-        const chatId = activeChatIds[nextChat];
+        const chatId = chatsToPoll[nextChat];
         nextChat += 1;
         if (chatId === undefined) return;
-        results.push(await this.#pollChatWithDeadline(chatId, now));
+        const succeeded = await this.#pollChatWithDeadline(chatId, now);
+        if (succeeded) {
+          this.#nextPollAt.set(chatId, now + intervalFor(chatId));
+          this.#lastSuccessfulPollAt = now;
+        }
+        results.push(succeeded);
+        if (succeeded) successfulChatCount += 1;
+        else failedChatCount += 1;
+        this.#options.onHealth?.({
+          checkedAt: this.#now(),
+          activeChatCount: activeChatIds.length,
+          successfulChatCount,
+          failedChatCount,
+        });
       }
     }));
-    if (results.some((succeeded) => !succeeded)) {
+    if (activeChatIds.length === 0) {
+      this.#options.onHealth?.({ checkedAt: this.#now(), activeChatCount: 0, successfulChatCount: 0, failedChatCount: 0 });
+    }
+    if (successfulChatCount > 0) this.#historyUnavailableWarned = false;
+    if (results.length > 0 && successfulChatCount === 0 && !this.#historyUnavailableWarned) {
+      this.#historyUnavailableWarned = true;
       this.#options.warn?.("Feishu message history polling failed; WebSocket delivery remains active");
     }
   }
 
   async #pollChatWithDeadline(chatId: string, now: number): Promise<boolean> {
     if (this.#inFlightChats.has(chatId)) return false;
-    const poll = this.#pollChat(chatId, now);
-    this.#inFlightChats.set(chatId, poll);
-    void poll.finally(() => {
-      if (this.#inFlightChats.get(chatId) === poll) this.#inFlightChats.delete(chatId);
-    }).catch(() => undefined);
+    const attempt = Symbol(chatId);
+    this.#inFlightChats.set(chatId, attempt);
+    const poll = this.#pollChat(chatId, now, attempt);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -328,24 +399,28 @@ export class FeishuHistoryPoller {
       return false;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (this.#inFlightChats.get(chatId) === attempt) this.#inFlightChats.delete(chatId);
     }
   }
 
-  async #pollChat(chatId: string, now: number): Promise<void> {
+  async #pollChat(chatId: string, now: number, attempt: symbol): Promise<void> {
     let watermark = this.#watermarks.get(chatId) ?? this.#startedAt;
     let pageToken: string | undefined;
     const visitedTokens = new Set<string>();
     for (let page = 0; page < MAX_PAGES_PER_CHAT; page += 1) {
+      if (!await this.#requestSlot(chatId, attempt)) return;
+      if (page === 0) this.#lastAttemptAt.set(chatId, now);
       const response = await this.#options.listMessages({
         chatId,
         startTimeSeconds: String(Math.floor(Math.max(this.#startedAt, watermark - HISTORY_OVERLAP_MS) / 1_000)),
         endTimeSeconds: String(Math.floor(now / 1_000)),
         ...(pageToken === undefined ? {} : { pageToken }),
       });
+      if (!this.#accepting || this.#inFlightChats.get(chatId) !== attempt) return;
       for (const item of response.items) {
         const createdAt = Number(item.create_time);
-        if (Number.isFinite(createdAt)) watermark = Math.max(watermark, createdAt);
         if (!this.#accepting || createdAt < this.#startedAt || createdAt > now) continue;
+        if (Number.isFinite(createdAt)) watermark = Math.max(watermark, createdAt);
         const message = inboundMessage(item, this.#options.botOpenId);
         if (message === null || this.#seen.has(message.messageId)) continue;
         const admission = admitMessage(message, {
@@ -371,6 +446,7 @@ export class FeishuHistoryPoller {
           }
         }
         await this.#options.onMessage(delivered);
+        if (!this.#accepting || this.#inFlightChats.get(chatId) !== attempt) return;
         this.#seen.set(message.messageId, message.createdAt);
       }
       if (!response.hasMore || response.pageToken === undefined || visitedTokens.has(response.pageToken)) break;
@@ -379,24 +455,54 @@ export class FeishuHistoryPoller {
     }
     this.#watermarks.set(chatId, watermark);
   }
+
+  async #requestSlot(chatId: string, attempt: symbol): Promise<boolean> {
+    while (this.#accepting && this.#inFlightChats.get(chatId) === attempt) {
+      // Rate accounting uses wall time, independently of the scheduler's
+      // activity clock. Every page passes here, not just each group's first.
+      const now = Date.now();
+      while (this.#requestStarts.length > 0 && this.#requestStarts[0]! <= now - 1_000) this.#requestStarts.shift();
+      if (this.#requestStarts.length < MAX_REQUESTS_PER_SECOND) {
+        this.#requestStarts.push(now);
+        return true;
+      }
+      await new Promise<void>(resolve => { const timer = setTimeout(resolve, this.#requestStarts[0]! + 1_000 - now); timer.unref?.(); });
+    }
+    return false;
+  }
 }
 
-export function createOfficialFeishuHistoryApi(client: Pick<Client, "im">): {
+export function createOfficialFeishuHistoryApi(
+  client: Pick<Client, "request"> | Pick<Client, "im">,
+  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+): {
   listMessages(input: FeishuHistoryQuery): Promise<FeishuHistoryPage>;
 } {
   return {
     async listMessages(input) {
-      const response = await client.im.v1.message.list({
-        params: {
+      const params = {
           container_id_type: "chat",
           container_id: input.chatId,
           start_time: input.startTimeSeconds,
           end_time: input.endTimeSeconds,
-          sort_type: "ByCreateTimeAsc",
+          sort_type: "ByCreateTimeAsc" as const,
           page_size: 50,
           ...(input.pageToken === undefined ? {} : { page_token: input.pageToken }),
-        },
-      });
+      };
+      const response = "request" in client
+        ? await client.request({
+            method: "GET",
+            url: "open-apis/im/v1/messages",
+            timeout: requestTimeoutMs,
+            params,
+          }) as {
+            code?: number;
+            data?: { items?: FeishuHistoryItem[]; has_more?: boolean; page_token?: string };
+          }
+        : await client.im.v1.message.list({ params }) as {
+        code?: number;
+        data?: { items?: FeishuHistoryItem[]; has_more?: boolean; page_token?: string };
+      };
       if (response.code !== undefined && response.code !== 0) {
         throw new Error(`Feishu message history list failed (${response.code})`);
       }
