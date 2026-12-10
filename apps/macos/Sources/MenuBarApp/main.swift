@@ -35,7 +35,9 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
         add("退出 Agent2Feishu", action: #selector(quit), to: menu)
 
         statusItem.menu = menu
-        statusItem.button?.title = "A2F"
+        statusItem.button?.image = makeMenuBarIcon()
+        statusItem.button?.title = ""
+        statusItem.button?.toolTip = "Agent2Feishu"
         refreshStatus()
         setupWindowController.presentIfNeeded()
         runFolderPermissionCheck(showSuccess: false)
@@ -311,6 +313,64 @@ final class MenuBarApplication: NSObject, NSApplicationDelegate {
                 await MainActor.run { self?.showMessage(title: "发送失败", text: "请确认桥接和飞书机器人连接正常。") }
             }
         }
+    }
+
+    private func makeMenuBarIcon() -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: true) { rect in
+            let s = min(rect.width, rect.height) / 24.0
+            func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+                NSPoint(x: rect.minX + x * s, y: rect.minY + y * s)
+            }
+            func rc(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSRect {
+                NSRect(x: rect.minX + x * s, y: rect.minY + y * s, width: w * s, height: h * s)
+            }
+
+            NSColor.labelColor.setFill()
+            NSColor.labelColor.setStroke()
+
+            // Antenna stem & tip
+            NSBezierPath(roundedRect: rc(11.1, 1.6, 1.8, 3.2), xRadius: 0.9 * s, yRadius: 0.9 * s).fill()
+            NSBezierPath(ovalIn: rc(10.5, 0.4, 3.0, 3.0)).fill()
+
+            // Side ears
+            NSBezierPath(roundedRect: rc(1.2, 10.4, 2.0, 5.2), xRadius: 1.0 * s, yRadius: 1.0 * s).fill()
+            NSBezierPath(roundedRect: rc(20.8, 10.4, 2.0, 5.2), xRadius: 1.0 * s, yRadius: 1.0 * s).fill()
+
+            // Bot frame
+            let framePath = NSBezierPath(roundedRect: rc(3.8, 5.0, 16.4, 16.0), xRadius: 4.2 * s, yRadius: 4.2 * s)
+            framePath.lineWidth = 2.0 * s
+            framePath.stroke()
+
+            // Feishu wing inside (3 petals)
+            let upperWing = NSBezierPath()
+            upperWing.move(to: pt(7.6, 8.6))
+            upperWing.line(to: pt(12.8, 8.6))
+            upperWing.curve(to: pt(11.5, 13.1), controlPoint1: pt(13.2, 9.9), controlPoint2: pt(13.0, 11.6))
+            upperWing.line(to: pt(9.7, 11.4))
+            upperWing.close()
+            upperWing.fill()
+
+            let middlePetal = NSBezierPath()
+            middlePetal.move(to: pt(11.1, 14.7))
+            middlePetal.curve(to: pt(16.7, 11.7), controlPoint1: pt(12.2, 12.4), controlPoint2: pt(14.3, 11.4))
+            middlePetal.curve(to: pt(11.1, 14.7), controlPoint1: pt(15.8, 14.2), controlPoint2: pt(13.8, 15.3))
+            middlePetal.close()
+            middlePetal.fill()
+
+            let lowerBody = NSBezierPath()
+            lowerBody.move(to: pt(6.4, 12.2))
+            lowerBody.curve(to: pt(14.8, 16.0), controlPoint1: pt(8.3, 14.5), controlPoint2: pt(11.2, 15.8))
+            lowerBody.curve(to: pt(7.0, 16.8), controlPoint1: pt(12.9, 17.9), controlPoint2: pt(9.5, 18.4))
+            lowerBody.curve(to: pt(6.4, 12.2), controlPoint1: pt(6.1, 15.7), controlPoint2: pt(6.0, 13.7))
+            lowerBody.close()
+            lowerBody.fill()
+
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Agent2Feishu"
+        return image
     }
 
     private func makeStatusDotImage(for state: BotRuntimeState) -> NSImage {
