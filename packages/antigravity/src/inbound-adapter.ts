@@ -55,13 +55,20 @@ export interface AntigravityInboundAdapterOptions {
   onRelayLifecycle?: (event: { type: "created" | "deleted"; relayConversationId: string }) => void;
   /**
    * Optional future extension point: once Antigravity exposes a native
-   * `SendMessage` / `ContinueConversation` RPC, provide it here to replace the
-   * temporary relay workaround directly.
+   * `SendMessage` / `ContinueConversation` RPC (or via Plugin Sidecar `agentapi send-message --as-user`),
+   * provide it here to deliver directly in-place.
    */
   continueConversation?: (input: {
     conversationId: string;
     promptText: string;
   }) => Promise<{ turnId: string }>;
+  /**
+   * When true (with `continueConversation` configured), `readThread` reports `"idle"`
+   * so `InboundRunner` always delivers via `agentapi send-message --as-user` directly
+   * into Antigravity's native user-message queue (even while a turn is running),
+   * ensuring every Feishu message appears as a visible desktop user bubble.
+   */
+  preferDirectDelivery?: boolean;
 }
 
 function mapRunState(runState: string | undefined): "idle" | "active" {
@@ -143,6 +150,7 @@ export class AntigravityInboundAdapter {
   readonly #onConversationChained: AntigravityInboundAdapterOptions["onConversationChained"];
   readonly #onRelayLifecycle: AntigravityInboundAdapterOptions["onRelayLifecycle"];
   readonly #continueConversation: AntigravityInboundAdapterOptions["continueConversation"];
+  readonly #preferDirectDelivery: boolean;
   readonly #pendingCleanupTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(options: AntigravityInboundAdapterOptions) {
@@ -159,6 +167,7 @@ export class AntigravityInboundAdapter {
     this.#onConversationChained = options.onConversationChained;
     this.#onRelayLifecycle = options.onRelayLifecycle;
     this.#continueConversation = options.continueConversation;
+    this.#preferDirectDelivery = Boolean(options.preferDirectDelivery && options.continueConversation);
   }
 
   close(): void {
@@ -177,7 +186,7 @@ export class AntigravityInboundAdapter {
         thread: {
           id: conv.id,
           cwd: this.#defaultCwd,
-          status: { type: mapRunState(conv.state?.runState) },
+          status: { type: this.#preferDirectDelivery ? "idle" : mapRunState(conv.state?.runState) },
         },
       };
     } catch {

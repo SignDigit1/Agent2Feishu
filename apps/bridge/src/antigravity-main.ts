@@ -171,6 +171,7 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
         conversationId,
         promptText,
       }),
+    preferDirectDelivery: true,
     findFallbackConversations: (deletedId) => findPreviousGroupConversations(paths.databasePath, deletedId),
     onConversationChained: (event) => {
       rebindChainedConversationInStore(store, event);
