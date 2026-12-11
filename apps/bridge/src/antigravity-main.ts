@@ -33,6 +33,7 @@ import {
   rebindChainedConversationInStore,
   saveAntigravityOwnerOpenId,
 } from "./antigravity-runtime.js";
+import { createOfficialFeishuQuotedMessageResolver } from "./feishu-history-poller.js";
 import { createOfficialDesktopOutboundSender, isDesktopMirrorText, markDesktopMirrorText } from "./feishu-outbound.js";
 import { FeishuUserAuth } from "./feishu-user-auth.js";
 import { InboundRunner } from "./inbound-runner.js";
@@ -206,12 +207,15 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
     },
   });
 
+  const resolveQuotedMessage = createOfficialFeishuQuotedMessageResolver(feishuClient);
+
   channel = (options.createChannel ?? ((input) => new FeishuChannelAdapter(input)))({
     appId: options.credentials.appId,
     appSecret: options.credentials.appSecret,
     ownerOpenId: options.ownerOpenId,
     botOpenId: options.botOpenId,
     mappingLookup: store,
+    resolveQuotedMessage,
     handlers: {
       message: async (message) => {
         if (isDesktopMirrorText(message.text)) return;
