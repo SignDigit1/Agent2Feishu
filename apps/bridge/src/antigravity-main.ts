@@ -232,10 +232,30 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
           text: message.text.trim(),
           expiresAt: Date.now() + 30_000,
         });
-        // When the bound desktop conversation is idle, `AntigravityInboundAdapter`
-        // delivers the message directly via the Antigravity-managed plugin sidecar
-        // (`agentapi send-message --as-user`), falling back to the `flash_lite` relay
-        // only if the sidecar socket is unavailable.
+        // Direct sidecar fast-path for text messages: Antigravity's native
+        // `agentapi send-message --as-user` queues concurrent user turns on its own
+        // without waiting for a prior `Stop` hook to clear `InboundRunner`'s
+        // single-turn SQLite lock.
+        if (message.attachments.length === 0 && message.text.trim().length > 0) {
+          const dedupKey = `ag-sidecar-msg:${message.messageId}`;
+          if (store.findOutboundIntent(dedupKey) !== null) return;
+          try {
+            const result = await sendMessageViaSidecar({
+              socketPath: sidecarSocketPath,
+              conversationId: active.threadId,
+              promptText: message.text.trim(),
+            });
+            store.recordOutboundIntent({
+              idempotencyKey: dedupKey,
+              kind: "antigravity-sidecar-inbound",
+              payload: { messageId: message.messageId, threadId: active.threadId, turnId: result.turnId },
+            });
+            store.completeOutboundIntent(dedupKey, result);
+            return;
+          } catch {
+            // Sidecar unavailable or conversation deleted; fall back to InboundRunner below.
+          }
+        }
         await inboundRunner.onMessage(message);
       },
     },
