@@ -142,6 +142,35 @@ describe("hook-event normalization", () => {
     expect(first.envelope?.hookId).not.toBe(second.envelope?.hookId);
   });
 
+  it("ignores internal relay conversations and suppresses echoed relayed prompts", async () => {
+    const relayPre = await normalizeAntigravityHookInput({
+      conversationId: "conv-relay-1",
+      hookEventName: "PreInvocation",
+      cwd: "/repo/app",
+      lastUserInput: "[FEISHU_RELAY_INTERNAL]\n转发消息给原会话",
+      invocationNum: 0,
+      initialNumSteps: 1,
+    });
+    const relayStop = await normalizeAntigravityHookInput({
+      conversationId: "conv-relay-1",
+      hookEventName: "Stop",
+      cwd: "/repo/app",
+      lastUserInput: "[FEISHU_RELAY_INTERNAL]\n转发消息给原会话",
+      executionNum: 0,
+    });
+    const relayedEcho = await normalizeAntigravityHookInput({
+      conversationId: "conv-orig-1",
+      hookEventName: "PreInvocation",
+      cwd: "/repo/app",
+      lastUserInput: "[来自飞书的用户消息] 顺便补一下单元测试",
+      invocationNum: 0,
+      initialNumSteps: 5,
+    });
+    expect(relayPre.envelope).toBeNull();
+    expect(relayStop.envelope).toBeNull();
+    expect(relayedEcho.envelope).toBeNull();
+  });
+
   it("renders strict protojson responses for Stop vs non-Stop hooks", () => {
     expect(renderAntigravityHookResponse("Stop", "继续执行单测")).toEqual({
       decision: "continue",
@@ -153,8 +182,8 @@ describe("hook-event normalization", () => {
   });
 });
 
-describe("ConversationService client & chained desktop wake-up", () => {
-  it("calls Connect HTTP+JSON endpoints and chains an idle conversation in the same project and group", async () => {
+describe("ConversationService client & in-place relay wake-up workaround", () => {
+  it("wakes an idle conversation in-place via a flash_lite relay and auto-deletes the relay", async () => {
     const dir = await makeTempDir();
     const transcriptPath = path.join(dir, "transcript.jsonl");
     await writeFile(
@@ -166,6 +195,7 @@ describe("ConversationService client & chained desktop wake-up", () => {
     );
 
     const calls: Array<{ method: string; body: Record<string, unknown>; csrf: string | undefined }> = [];
+    const deletedIds: string[] = [];
     const server = http.createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -189,8 +219,8 @@ describe("ConversationService client & chained desktop wake-up", () => {
         res.end(
           JSON.stringify({
             conversation: {
-              id: "conv-chained-2",
-              metadata: { projectId: body.projectId },
+              id: "conv-relay-2",
+              metadata: { projectId: "outside-of-project" },
               annotations: { title: body.title },
               state: { runState: "RUN_STATE_RUNNING" },
             },
@@ -198,13 +228,9 @@ describe("ConversationService client & chained desktop wake-up", () => {
         );
         return;
       }
-      if (method === "UpdateConversation") {
-        res.end(
-          JSON.stringify({
-            id: body.conversationId,
-            annotations: body.annotations,
-          }),
-        );
+      if (method === "DeleteConversation") {
+        deletedIds.push(String(body.conversationId));
+        res.end("{}");
         return;
       }
       res.statusCode = 404;
@@ -224,6 +250,8 @@ describe("ConversationService client & chained desktop wake-up", () => {
       const chainedEvents: ConversationChainedEvent[] = [];
       const adapter = new AntigravityInboundAdapter({
         client,
+        relayPollIntervalMs: 20,
+        relayCleanupTimeoutMs: 500,
         resolveTranscriptPath: () => transcriptPath,
         onConversationChained: (event) => {
           chainedEvents.push(event);
@@ -240,27 +268,23 @@ describe("ConversationService client & chained desktop wake-up", () => {
         cwd: "/repo/app",
       });
 
-      expect(started.turn.id).toContain("conv-chained-2");
-      expect(chainedEvents).toEqual([
-        {
-          previousConversationId: "conv-idle-1",
-          newConversationId: "conv-chained-2",
-          conversationGroupId: "feishu-chain-conv-idle-1",
-          projectId: "proj-1",
-          title: "飞书插件开发",
-        },
-      ]);
+      expect(started.turn.id).toContain("conv-relay-2");
+      // Original conversation is woken in-place, so no rebinding/chaining occurs.
+      expect(chainedEvents).toEqual([]);
 
       const createCall = calls.find((c) => c.method === "CreateConversation");
       expect(createCall?.csrf).toBe("csrf-secret");
-      expect(createCall?.body.projectId).toBe("proj-1");
+      expect(createCall?.body.model).toBe("flash_lite");
+      expect(createCall?.body.tags).toEqual(["antigravity-feishu-relay"]);
       const promptItems = createCall?.body.prompt as Array<{ text: string }>;
-      expect(promptItems[0]?.text).toContain("已完成架构分析");
+      expect(promptItems[0]?.text).toContain("[FEISHU_RELAY_INTERNAL]");
+      expect(promptItems[0]?.text).toContain("conv-idle-1");
       expect(promptItems[0]?.text).toContain("顺便补一下单元测试");
 
-      const updateCalls = calls.filter((c) => c.method === "UpdateConversation");
-      expect(updateCalls).toHaveLength(2);
-      expect(updateCalls.map((c) => c.body.conversationId)).toEqual(["conv-idle-1", "conv-chained-2"]);
+      // Wait briefly for automatic relay cleanup once relay returns to RUN_STATE_IDLE.
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(deletedIds).toEqual(["conv-relay-2"]);
+      adapter.close();
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

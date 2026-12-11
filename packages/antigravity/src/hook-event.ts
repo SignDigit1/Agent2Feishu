@@ -8,6 +8,11 @@ import {
 
 export type AntigravityHookEventName = "SessionStart" | "PreInvocation" | "PostToolUse" | "Stop";
 
+/** Marker prefix on internal relay conversations used to wake idle desktop sessions via `send_message`. */
+export const FEISHU_RELAY_PROMPT_PREFIX = "[FEISHU_RELAY_INTERNAL]";
+/** Marker prefix on relayed Feishu messages delivered into an existing desktop conversation. */
+export const FEISHU_RELAYED_MESSAGE_PREFIX = "[来自飞书的用户消息]";
+
 const antigravityHookEventSchema = z.enum(["SessionStart", "PreInvocation", "PostToolUse", "Stop"]);
 
 const rawAntigravityHookInputSchema = z.object({
@@ -77,14 +82,23 @@ export async function normalizeAntigravityHookInput(
   const cwd = resolveCwd(parsed);
   const transcriptPath = parsed.transcriptPath ?? null;
   const timestamp = options.nowMs ? options.nowMs() : Date.now();
+  const trimmedUserInput = parsed.lastUserInput?.trimStart() ?? "";
+
+  // Completely ignore internal relay conversations so they never create Feishu groups or emit messages.
+  if (trimmedUserInput.startsWith(FEISHU_RELAY_PROMPT_PREFIX)) {
+    return { hookEventName: parsed.hookEventName, envelope: null, transcriptPath };
+  }
 
   if (parsed.hookEventName === "PreInvocation") {
     // Only treat the first model invocation in a turn as UserPromptSubmit.
     if (parsed.invocationNum !== undefined && parsed.invocationNum > 0) {
       return { hookEventName: parsed.hookEventName, envelope: null, transcriptPath };
     }
-    // Never echo internal Feishu-originated continuation prompts back into the Feishu group.
-    if (parsed.lastUserInput?.trimStart().startsWith("[飞书续接桌面会话 ")) {
+    // Never echo internal Feishu-originated continuation or relayed prompts back into the Feishu group.
+    if (
+      trimmedUserInput.startsWith("[飞书续接桌面会话 ") ||
+      trimmedUserInput.startsWith(FEISHU_RELAYED_MESSAGE_PREFIX)
+    ) {
       return { hookEventName: parsed.hookEventName, envelope: null, transcriptPath };
     }
     return {

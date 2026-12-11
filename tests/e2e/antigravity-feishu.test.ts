@@ -113,6 +113,7 @@ describe("Antigravity Feishu Sync isolation & end-to-end flow", () => {
     );
 
     const createdConversations: Array<Record<string, unknown>> = [];
+    const deletedConversations: string[] = [];
     const lsServer = http.createServer(async (req, res) => {
       try {
         const chunks: Buffer[] = [];
@@ -153,6 +154,11 @@ describe("Antigravity Feishu Sync isolation & end-to-end flow", () => {
           res.end(JSON.stringify({ id: body.conversationId, annotations: body.annotations }));
           return;
         }
+        if (method === "DeleteConversation") {
+          deletedConversations.push(String(body.conversationId));
+          res.end("{}");
+          return;
+        }
         res.statusCode = 404;
         res.end("{}");
       } catch {
@@ -167,16 +173,6 @@ describe("Antigravity Feishu Sync isolation & end-to-end flow", () => {
 
     const sentMessages: Array<{ receiveId: string; msgType: string; content: string }> = [];
     let onInboundMessage: ((msg: InboundFeishuMessage) => Promise<void>) | undefined;
-    let onCardAction:
-      | ((action: {
-          eventId: string;
-          chatId: string;
-          messageId: string;
-          operatorOpenId: string;
-          action: unknown;
-          createdAt: number;
-        }) => Promise<void>)
-      | undefined;
 
     const chatState: Record<string, unknown> = { name: "接口巡检", description: "", avatar: "" };
     const chatApi = {
@@ -250,11 +246,12 @@ describe("Antigravity Feishu Sync isolation & end-to-end flow", () => {
       botOpenId: "ou_ag_bot_2",
       credentials: { appId: "cli_ag_bot_2", appSecret: "sec_ag_bot_2" },
       paths,
+      relayPollIntervalMs: 20,
+      relayCleanupTimeoutMs: 500,
       endpoint: { lsAddress: `127.0.0.1:${lsAddress.port}`, csrfToken: "csrf-e2e" },
       createClient: () => fakeFeishuClient,
       createChannel: (input) => {
         onInboundMessage = input.handlers.message;
-        onCardAction = input.handlers.cardAction;
         return {
           connect: async () => undefined,
           close: async () => undefined,
@@ -297,9 +294,9 @@ describe("Antigravity Feishu Sync isolation & end-to-end flow", () => {
       expect(sentMessages.length).toBeGreaterThan(0);
 
       // Now simulate an inbound Feishu follow-up while the desktop conversation is idle:
-      // 1) Plain text sends an interactive continue/cancel card and does NOT auto-spawn a session.
+      // Plain text directly triggers the flash_lite relay workaround to wake `conv-ag-1`
+      // in-place via `send_message`, then auto-deletes the temporary relay conversation.
       expect(onInboundMessage).toBeDefined();
-      expect(onCardAction).toBeDefined();
       await onInboundMessage!({
         eventId: "evt-idle-plain-1",
         messageId: "om_user_plain_1",
@@ -310,39 +307,18 @@ describe("Antigravity Feishu Sync isolation & end-to-end flow", () => {
         createdAt: Date.now(),
         attachments: [],
       });
-      expect(createdConversations).toHaveLength(0);
 
-      const cardReply = sentMessages.find((m) => m.msgType === "interactive" && m.content.includes("antigravity-continue"));
-      expect(cardReply).toBeDefined();
-      const requestIdMatch = cardReply!.content.match(/"requestId":"([^"]+)"/);
-      expect(requestIdMatch?.[1]).toBeTruthy();
-
-      // 2) Clicking the "续接执行" button returns a synchronous Feishu card replacement + toast
-      //    and creates one chained desktop conversation.
-      const cardResponse = await onCardAction!({
-        eventId: "evt-card-click-1",
-        chatId: "oc_ag_chat_1",
-        messageId: "om_card_1",
-        operatorOpenId: "ou_owner_1",
-        action: { action: "antigravity-continue", requestId: requestIdMatch![1] },
-        createdAt: Date.now(),
-      });
-      expect(cardResponse).toMatchObject({
-        toast: { type: "success" },
-        card: {
-          type: "raw",
-          data: {
-            schema: "2.0",
-            header: { template: "green" },
-          },
-        },
-      });
+      expect(createdConversations).toHaveLength(1);
+      expect(createdConversations[0]?.model).toBe("flash_lite");
+      expect(createdConversations[0]?.tags).toEqual(["antigravity-feishu-relay"]);
+      const promptItems = createdConversations[0]?.prompt as Array<{ text: string }>;
+      expect(promptItems[0]?.text).toContain("[FEISHU_RELAY_INTERNAL]");
+      expect(promptItems[0]?.text).toContain("conv-ag-1");
+      expect(promptItems[0]?.text).toContain("再帮我顺便检查一下日志");
 
       await vi.waitFor(() => {
-        expect(createdConversations).toHaveLength(1);
+        expect(deletedConversations).toEqual(["conv-woken-2"]);
       });
-      const promptItems = createdConversations[0]?.prompt as Array<{ text: string }>;
-      expect(promptItems[0]?.text).toContain("再帮我顺便检查一下日志");
     } finally {
       await running.close();
       lsServer.closeAllConnections();
