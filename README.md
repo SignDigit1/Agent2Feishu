@@ -12,8 +12,8 @@
 - **群组分类与项目视觉区分**：
   - 支持为不同 Agent 配置群名前缀（如 Antigravity 默认 `[AG]`），便于配合飞书侧边栏关键词规则自动分组。
   - 根据项目名称生成稳定配色头像，并在右下角叠加 Agent 角标（`AG` / `CX`）。
-- **Antigravity 空闲会话原地唤醒（当前妥协方案）**：
-  - 在空闲的 Antigravity 飞书群直接发送消息时，桥接会拉起一个极轻量的 `flash_lite` 临时中转会话，通过 `send_message` 将消息投递给原桌面会话触发原地唤醒（保留 100% 原始上下文），随后自动销毁中转会话，保持桌面侧边栏零残留。
+- **Antigravity 空闲会话原地唤醒（官方 Plugin Sidecar + `agentapi send-message`）**：
+  - 通过 Antigravity 官方托管的插件 Sidecar（`plugins/antigravity-feishu-sync/sidecars/feishu-agentapi/`），随 Antigravity 启动/重启自动拉起并同步最新端点；飞书空闲群发送消息时直接通过 `agentapi send-message` 原地唤醒原桌面会话（保留 100% 原始上下文、零中转会话、零额外 token 消耗）。
 - **统一 macOS 菜单栏控制端 (`A2F`)**：
   - 单个菜单栏图标集中管理多个 Agent 机器人，以绿/橙/灰圆点直观显示运行状态。
   - 支持顶层「默认提醒方式」与各 Agent 子菜单「跟随默认」或独立覆盖。

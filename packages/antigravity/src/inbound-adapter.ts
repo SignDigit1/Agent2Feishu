@@ -211,14 +211,6 @@ export class AntigravityInboundAdapter {
       throw Object.assign(new Error("Cannot start Antigravity turn with empty input"), { code: -32602 });
     }
 
-    if (this.#continueConversation) {
-      const result = await this.#continueConversation({
-        conversationId: input.threadId,
-        promptText: userPrompt,
-      });
-      return { turn: { id: result.turnId, status: "inProgress" } };
-    }
-
     let target = await this.#client.getConversation(input.threadId).catch(() => null);
     if (target === null && this.#findFallbackConversations) {
       const candidates = await this.#findFallbackConversations(input.threadId);
@@ -231,9 +223,6 @@ export class AntigravityInboundAdapter {
       }
     }
 
-    // Current compromise workaround: wake the surviving idle desktop conversation
-    // in-place via a short-lived `flash_lite` relay calling `send_message`, then
-    // auto-delete the relay once it finishes so the sidebar stays clean.
     if (target !== null) {
       if (target.id !== input.threadId) {
         const title = continuationTitle(target);
@@ -248,6 +237,22 @@ export class AntigravityInboundAdapter {
         });
       }
 
+      // Primary official path: send directly to the idle desktop conversation via
+      // the Antigravity-managed plugin sidecar (`agentapi send-message`).
+      if (this.#continueConversation) {
+        try {
+          const result = await this.#continueConversation({
+            conversationId: target.id,
+            promptText: userPrompt,
+          });
+          return { turn: { id: result.turnId, status: "inProgress" } };
+        } catch {
+          // Sidecar unavailable (e.g. not enabled yet); fall back to the relay workaround below.
+        }
+      }
+
+      // Fallback workaround: wake the surviving idle desktop conversation in-place
+      // via a short-lived `flash_lite` relay calling `send_message`, then auto-delete it.
       const projectId = target.metadata?.projectId;
       const relay = await this.#client.createConversation({
         ...(projectId && projectId !== "outside-of-project" ? { projectId } : {}),

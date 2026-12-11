@@ -52,6 +52,10 @@ export function antigravityLsEndpointPath(paths: BridgeRuntimePaths): string {
   return path.join(paths.runDirectory, "ls-endpoint.json");
 }
 
+export function antigravitySidecarSocketPath(paths: BridgeRuntimePaths): string {
+  return path.join(paths.runDirectory, "sidecar.sock");
+}
+
 export function antigravityConfigPath(paths: BridgeRuntimePaths): string {
   return path.join(paths.applicationSupportDirectory, "config.json");
 }

@@ -7,6 +7,7 @@
     "./conversation-service": "./src/conversation-service.ts",
     "./hook-event": "./src/hook-event.ts",
     "./inbound-adapter": "./src/inbound-adapter.ts",
+    "./sidecar-client": "./src/sidecar-client.ts",
     "./transcript": "./src/transcript.ts"
   },
   "scripts": {

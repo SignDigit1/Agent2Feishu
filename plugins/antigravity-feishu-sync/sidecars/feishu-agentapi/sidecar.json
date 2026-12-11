@@ -1,0 +1,7 @@
+{
+  "display_name": "Feishu Sync AgentAPI",
+  "description": "Official Antigravity sidecar for Agent2Feishu: keeps local endpoint synced across restarts and delivers Feishu messages directly to desktop conversations via agentapi send-message.",
+  "command": "/bin/sh",
+  "args": ["run-sidecar.sh"],
+  "restart_policy": "always"
+}

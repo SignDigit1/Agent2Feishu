@@ -8,7 +8,9 @@ import {
   readEndpointFile,
   type AntigravityEndpoint,
 } from "@codex-feishu/antigravity/conversation-service";
+import { FEISHU_RELAYED_MESSAGE_PREFIX } from "@codex-feishu/antigravity/hook-event";
 import { AntigravityInboundAdapter } from "@codex-feishu/antigravity/inbound-adapter";
+import { sendMessageViaSidecar } from "@codex-feishu/antigravity/sidecar-client";
 import { SyncStore } from "@codex-feishu/core/store";
 import { FeishuChannelAdapter } from "@codex-feishu/feishu/channel";
 import { FeishuGroups, createOfficialFeishuGroupApi } from "@codex-feishu/feishu/groups";
@@ -26,6 +28,7 @@ import {
   AntigravityFileCredentialStore,
   antigravityLsEndpointPath,
   antigravityRuntimePaths,
+  antigravitySidecarSocketPath,
   findPreviousGroupConversations,
   readAntigravityBridgeConfig,
   rebindChainedConversationInStore,
@@ -136,11 +139,18 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
       : {}),
   });
 
+  const sidecarSocketPath = antigravitySidecarSocketPath(paths);
   const inboundAdapter = new AntigravityInboundAdapter({
     client,
     ...(options.defaultModel ? { defaultModel: options.defaultModel } : {}),
     ...(options.relayPollIntervalMs !== undefined ? { relayPollIntervalMs: options.relayPollIntervalMs } : {}),
     ...(options.relayCleanupTimeoutMs !== undefined ? { relayCleanupTimeoutMs: options.relayCleanupTimeoutMs } : {}),
+    continueConversation: ({ conversationId, promptText }) =>
+      sendMessageViaSidecar({
+        socketPath: sidecarSocketPath,
+        conversationId,
+        promptText: `${FEISHU_RELAYED_MESSAGE_PREFIX} ${promptText}`,
+      }),
     findFallbackConversations: (deletedId) => findPreviousGroupConversations(paths.databasePath, deletedId),
     onConversationChained: (event) => {
       rebindChainedConversationInStore(store, event);
@@ -192,9 +202,9 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
           store.saveProjectPolicy({ projectKey: active.projectKey, accessMode: "workspace-write" });
         }
         // When the bound desktop conversation is idle, `AntigravityInboundAdapter`
-        // uses the current compromise workaround: a short-lived `flash_lite` relay
-        // forwards the message via `send_message` to wake the original conversation
-        // in-place, then deletes itself automatically.
+        // delivers the message directly via the Antigravity-managed plugin sidecar
+        // (`agentapi send-message`), falling back to the `flash_lite` relay only if
+        // the sidecar socket is unavailable.
         await inboundRunner.onMessage(message);
       },
     },

@@ -1,5 +1,6 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -11,6 +12,7 @@ import {
   renderAntigravityHookResponse,
 } from "../src/hook-event.js";
 import { AntigravityInboundAdapter, type ConversationChainedEvent } from "../src/inbound-adapter.js";
+import { sendMessageViaSidecar } from "../src/sidecar-client.js";
 import {
   buildContinuationSummary,
   extractLastAssistantMessage,
@@ -288,6 +290,64 @@ describe("ConversationService client & in-place relay wake-up workaround", () =>
       adapter.close();
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("delivers directly via sidecar.sock (agentapi send-message) without creating any relay conversation", async () => {
+    const dir = await makeTempDir();
+    const socketPath = path.join(dir, "sidecar.sock");
+    const received: Array<{ type: string; conversationId: string; prompt: string }> = [];
+
+    const sidecarServer = net.createServer((socket) => {
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const idx = buf.indexOf("\n");
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx)) as { type: string; conversationId: string; prompt: string };
+        received.push(req);
+        socket.end(`${JSON.stringify({ ok: true, stdout: "sent" })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => sidecarServer.listen(socketPath, resolve));
+
+    let createCalled = false;
+    try {
+      const adapter = new AntigravityInboundAdapter({
+        client: {
+          getConversation: async (id) => ({
+            id,
+            metadata: { projectId: "proj-1" },
+            state: { runState: "RUN_STATE_IDLE" },
+          }),
+          createConversation: async () => {
+            createCalled = true;
+            throw new Error("should not create relay when sidecar succeeds");
+          },
+          updateConversation: async (input) => ({ id: input.conversationId }),
+        },
+        continueConversation: ({ conversationId, promptText }) =>
+          sendMessageViaSidecar({ socketPath, conversationId, promptText }),
+      });
+
+      const started = await adapter.startTurn({
+        threadId: "conv-orig-1",
+        clientUserMessageId: "feishu:msg-sidecar-1",
+        input: [{ type: "text", text: "直接通过 sidecar 唤醒" }],
+        cwd: "/repo/app",
+      });
+
+      expect(started.turn.id).toContain("ag-sidecar-conv-orig-1");
+      expect(createCalled).toBe(false);
+      expect(received).toEqual([
+        {
+          type: "send-message",
+          conversationId: "conv-orig-1",
+          prompt: "直接通过 sidecar 唤醒",
+        },
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => sidecarServer.close(() => resolve()));
     }
   });
 });
