@@ -58,7 +58,7 @@ async function handleRequest(rawLine) {
     try {
       const { stdout, stderr } = await execFileAsync(
         "agentapi",
-        ["send-message", conversationId, prompt],
+        ["send-message", "--as-user", conversationId, prompt],
         { timeout: SEND_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
       );
       return { ok: true, stdout: stdout.trim(), stderr: stderr.trim() };

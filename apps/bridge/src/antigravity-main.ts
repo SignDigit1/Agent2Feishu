@@ -8,7 +8,6 @@ import {
   readEndpointFile,
   type AntigravityEndpoint,
 } from "@codex-feishu/antigravity/conversation-service";
-import { FEISHU_RELAYED_MESSAGE_PREFIX } from "@codex-feishu/antigravity/hook-event";
 import { AntigravityInboundAdapter } from "@codex-feishu/antigravity/inbound-adapter";
 import { sendMessageViaSidecar } from "@codex-feishu/antigravity/sidecar-client";
 import { SyncStore } from "@codex-feishu/core/store";
@@ -125,6 +124,22 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
     warn: options.warn,
   });
 
+  // Track recent Feishu inbound texts so `--as-user` desktop bubbles don't echo back into Feishu.
+  const recentFeishuInbounds: Array<{ chatId: string; text: string; expiresAt: number }> = [];
+  const consumeRecentFeishuInbound = (chatId: string, text: string): boolean => {
+    const now = Date.now();
+    const normalized = text.trim();
+    for (let i = recentFeishuInbounds.length - 1; i >= 0; i -= 1) {
+      if (recentFeishuInbounds[i]!.expiresAt <= now) {
+        recentFeishuInbounds.splice(i, 1);
+      }
+    }
+    const idx = recentFeishuInbounds.findIndex((item) => item.chatId === chatId && item.text === normalized);
+    if (idx === -1) return false;
+    recentFeishuInbounds.splice(idx, 1);
+    return true;
+  };
+
   const notificationMode = options.notificationMode ?? "always";
   const sender = createOfficialDesktopOutboundSender(feishuClient, store, {
     ownerOpenId: options.ownerOpenId,
@@ -132,8 +147,12 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
     ...(hasUserAuth && userAuth
       ? {
           ensureChatMuted: (chatId: string) => userAuth.muteChat(chatId),
-          sendDesktopRequestAsUser: (input: { chatId: string; text: string; uuid: string }) =>
-            userAuth.sendTextMessage(input.chatId, markDesktopMirrorText(input.text), input.uuid),
+          sendDesktopRequestAsUser: async (input: { chatId: string; text: string; uuid: string }) => {
+            if (consumeRecentFeishuInbound(input.chatId, input.text)) {
+              return { messageId: `feishu-inbound-dedup-${input.uuid}` };
+            }
+            return userAuth.sendTextMessage(input.chatId, markDesktopMirrorText(input.text), input.uuid);
+          },
           onMuteError: () => options.warn?.("Unable to mute the Feishu task chat; message delivery continues"),
         }
       : {}),
@@ -149,7 +168,7 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
       sendMessageViaSidecar({
         socketPath: sidecarSocketPath,
         conversationId,
-        promptText: `${FEISHU_RELAYED_MESSAGE_PREFIX} ${promptText}`,
+        promptText,
       }),
     findFallbackConversations: (deletedId) => findPreviousGroupConversations(paths.databasePath, deletedId),
     onConversationChained: (event) => {
@@ -201,10 +220,17 @@ export async function startAntigravityBridge(options: AntigravityBridgeOptions):
         if (store.findProjectPolicy(active.projectKey) === null) {
           store.saveProjectPolicy({ projectKey: active.projectKey, accessMode: "workspace-write" });
         }
+        // Record this Feishu message briefly so the `--as-user` desktop bubble
+        // doesn't echo a duplicate request back into the same Feishu group.
+        recentFeishuInbounds.push({
+          chatId: message.chatId,
+          text: message.text.trim(),
+          expiresAt: Date.now() + 30_000,
+        });
         // When the bound desktop conversation is idle, `AntigravityInboundAdapter`
         // delivers the message directly via the Antigravity-managed plugin sidecar
-        // (`agentapi send-message`), falling back to the `flash_lite` relay only if
-        // the sidecar socket is unavailable.
+        // (`agentapi send-message --as-user`), falling back to the `flash_lite` relay
+        // only if the sidecar socket is unavailable.
         await inboundRunner.onMessage(message);
       },
     },
