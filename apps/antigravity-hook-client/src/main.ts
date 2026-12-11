@@ -123,7 +123,7 @@ export async function main(): Promise<void> {
     const input = JSON.parse(await readStdin(MAX_IPC_LINE_BYTES)) as unknown;
     const normalized = await normalizeAntigravityHookInput(input);
     if (normalized.envelope === null) {
-      process.stdout.write("{}");
+      process.stdout.write(JSON.stringify(renderAntigravityHookResponse(normalized.hookEventName, null)));
       return;
     }
 

@@ -14,6 +14,18 @@
         "timeout": 2
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "^(ask_question|write_file|edit_file)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/hook.sh",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "*",

@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import type { HookEnvelope } from "@codex-feishu/core/contracts";
 import { z } from "zod";
 
@@ -6,14 +8,14 @@ import {
   type ExtractedAssistantMessage,
 } from "./transcript.js";
 
-export type AntigravityHookEventName = "SessionStart" | "PreInvocation" | "PostToolUse" | "Stop";
+export type AntigravityHookEventName = "SessionStart" | "PreInvocation" | "PreToolUse" | "PostToolUse" | "Stop";
 
 /** Marker prefix on internal relay conversations used to wake idle desktop sessions via `send_message`. */
 export const FEISHU_RELAY_PROMPT_PREFIX = "[FEISHU_RELAY_INTERNAL]";
 /** Marker prefix on relayed Feishu messages delivered into an existing desktop conversation. */
 export const FEISHU_RELAYED_MESSAGE_PREFIX = "[来自飞书的用户消息]";
 
-const antigravityHookEventSchema = z.enum(["SessionStart", "PreInvocation", "PostToolUse", "Stop"]);
+const antigravityHookEventSchema = z.enum(["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"]);
 
 const rawAntigravityHookInputSchema = z.object({
   conversationId: z.string().min(1),
@@ -45,11 +47,13 @@ export type RawAntigravityHookInput = z.infer<typeof rawAntigravityHookInputSche
 
 /**
  * Antigravity hooks use strict protojson parsing on stdout:
+ * - `PreToolUse` returns `{ decision: "allow" }`
  * - `Stop` returns `{}` or `{ decision: "continue", reason: "..." }`
  * - `SessionStart`, `PreInvocation`, `PostToolUse` return `{}`
  */
 export type AntigravityHookResponse =
   | Record<string, never>
+  | { decision: "allow" }
   | { decision: "continue"; reason: string };
 
 export interface NormalizedAntigravityHook {
@@ -62,6 +66,55 @@ function resolveCwd(parsed: RawAntigravityHookInput): string {
   if (parsed.cwd && parsed.cwd.trim().length > 0) return parsed.cwd;
   const firstWorkspace = parsed.workspacePaths.find((candidate) => candidate.trim().length > 0);
   return firstWorkspace ?? process.cwd();
+}
+
+function formatPreToolUseNotification(toolCall: RawAntigravityHookInput["toolCall"]): string | null {
+  if (!toolCall) return null;
+  const args = toolCall.args ?? {};
+
+  if (toolCall.name === "ask_question") {
+    const rawQuestions = Array.isArray(args.questions) ? args.questions : [];
+    const lines: string[] = ["⏸️ **Antigravity 正在等待你的选择**（请回到桌面端点击选项）"];
+    rawQuestions.forEach((item, index) => {
+      if (!item || typeof item !== "object") return;
+      const q = item as { question?: unknown; options?: unknown };
+      const title = typeof q.question === "string" ? q.question.trim() : "";
+      if (title.length > 0) {
+        lines.push("", `${index + 1}. ${title}`);
+      }
+      if (Array.isArray(q.options)) {
+        for (const opt of q.options) {
+          if (typeof opt === "string" && opt.trim().length > 0) {
+            lines.push(`   - ${opt.trim()}`);
+          }
+        }
+      }
+    });
+    return lines.join("\n");
+  }
+
+  if (toolCall.name === "write_file" || toolCall.name === "edit_file") {
+    const meta = args.ArtifactMetadata;
+    if (!meta || typeof meta !== "object" || (meta as { RequestFeedback?: unknown }).RequestFeedback !== true) {
+      return null;
+    }
+    const filePath = typeof args.Path === "string" ? args.Path : "";
+    const fileName = filePath ? path.basename(filePath) : "计划文档";
+    const summary = typeof (meta as { Summary?: unknown }).Summary === "string"
+      ? (meta as { Summary: string }).Summary.trim()
+      : "";
+    const lines = [
+      "⏸️ **Antigravity 已生成计划书等待确认**（请回到桌面端审阅并点击 Proceed）",
+      "",
+      `- 文件：\`${fileName}\``,
+    ];
+    if (summary.length > 0) {
+      lines.push(`- 摘要：${summary.slice(0, 300)}`);
+    }
+    return lines.join("\n");
+  }
+
+  return null;
 }
 
 /**
@@ -135,6 +188,32 @@ export async function normalizeAntigravityHookInput(
         hookId: `session-start-${parsed.conversationId}`,
         hookTimestamp: timestamp,
         lastAssistantMessage: null,
+        stopHookActive: false,
+      },
+    };
+  }
+
+  if (parsed.hookEventName === "PreToolUse") {
+    const notice = formatPreToolUseNotification(parsed.toolCall);
+    if (notice === null) {
+      return { hookEventName: "PreToolUse", envelope: null, transcriptPath };
+    }
+    const callKey = parsed.toolCall?.id ?? (parsed.stepIdx !== undefined ? `step-${parsed.stepIdx}` : String(timestamp));
+    const notifyTurnKey = `${parsed.conversationId}:wait-${callKey}`;
+    return {
+      hookEventName: "PreToolUse",
+      transcriptPath,
+      envelope: {
+        sessionId: parsed.conversationId,
+        turnId: notifyTurnKey,
+        event: "Stop",
+        cwd,
+        model: parsed.modelName ?? null,
+        prompt: parsed.lastUserInput ?? null,
+        toolName: parsed.toolCall?.name ?? null,
+        hookId: `pretool-notify-${notifyTurnKey}`,
+        hookTimestamp: timestamp,
+        lastAssistantMessage: notice,
         stopHookActive: false,
       },
     };
@@ -216,6 +295,9 @@ export function renderAntigravityHookResponse(
   hookEventName: AntigravityHookEventName,
   continuationPrompt: string | null,
 ): AntigravityHookResponse {
+  if (hookEventName === "PreToolUse") {
+    return { decision: "allow" };
+  }
   if (hookEventName !== "Stop" || continuationPrompt === null || continuationPrompt.trim().length === 0) {
     return {};
   }

@@ -173,6 +173,61 @@ describe("hook-event normalization", () => {
     expect(relayedEcho.envelope).toBeNull();
   });
 
+  it("emits non-blocking Feishu notifications for ask_question and RequestFeedback plans on PreToolUse", async () => {
+    const ask = await normalizeAntigravityHookInput({
+      conversationId: "conv-1",
+      hookEventName: "PreToolUse",
+      cwd: "/repo/app",
+      stepIdx: 9,
+      toolCall: {
+        id: "call_ask_1",
+        name: "ask_question",
+        args: {
+          questions: [
+            {
+              question: "选择部署方式",
+              options: ["(Recommended) 方案 A", "方案 B"],
+            },
+          ],
+        },
+      },
+    });
+    expect(ask.envelope?.event).toBe("Stop");
+    expect(ask.envelope?.turnId).toBe("conv-1:wait-call_ask_1");
+    expect(ask.envelope?.lastAssistantMessage).toContain("Antigravity 正在等待你的选择");
+    expect(ask.envelope?.lastAssistantMessage).toContain("选择部署方式");
+    expect(ask.envelope?.lastAssistantMessage).toContain("(Recommended) 方案 A");
+    expect(renderAntigravityHookResponse("PreToolUse", "ignored")).toEqual({ decision: "allow" });
+
+    const plan = await normalizeAntigravityHookInput({
+      conversationId: "conv-1",
+      hookEventName: "PreToolUse",
+      cwd: "/repo/app",
+      toolCall: {
+        id: "call_plan_1",
+        name: "write_file",
+        args: {
+          Path: "/tmp/implementation_plan.md",
+          ArtifactMetadata: { RequestFeedback: true, Summary: "重构认证模块", UserFacing: true },
+        },
+      },
+    });
+    expect(plan.envelope?.lastAssistantMessage).toContain("implementation_plan.md");
+    expect(plan.envelope?.lastAssistantMessage).toContain("重构认证模块");
+
+    const normalWrite = await normalizeAntigravityHookInput({
+      conversationId: "conv-1",
+      hookEventName: "PreToolUse",
+      cwd: "/repo/app",
+      toolCall: {
+        id: "call_normal_1",
+        name: "write_file",
+        args: { Path: "/repo/app/index.ts" },
+      },
+    });
+    expect(normalWrite.envelope).toBeNull();
+  });
+
   it("renders strict protojson responses for Stop vs non-Stop hooks", () => {
     expect(renderAntigravityHookResponse("Stop", "继续执行单测")).toEqual({
       decision: "continue",
