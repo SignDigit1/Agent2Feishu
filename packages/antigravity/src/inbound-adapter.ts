@@ -100,7 +100,7 @@ function continuationTitle(previous: AntigravityConversation): string | undefine
 export function composeRelayPrompt(targetConversationId: string, userPrompt: string): string {
   return [
     FEISHU_RELAY_PROMPT_PREFIX,
-    `请立刻调用 send_message 工具，将下方飞书用户消息转发给原会话，不要调用其他任何工具，发送完成后直接回复 DONE。`,
+    `请立刻调用 send_message 工具，将下方飞书用户消息转发给原会话。不要修改会话标题，不要调用其他任何工具，发送完成后直接回复 DONE。`,
     `Recipient: ${targetConversationId}`,
     `Message:`,
     `${FEISHU_RELAYED_MESSAGE_PREFIX} ${userPrompt}`,
@@ -248,7 +248,9 @@ export class AntigravityInboundAdapter {
         });
       }
 
+      const projectId = target.metadata?.projectId;
       const relay = await this.#client.createConversation({
+        ...(projectId && projectId !== "outside-of-project" ? { projectId } : {}),
         title: "Feishu Relay",
         model: this.#relayModel,
         tags: ["antigravity-feishu-relay"],

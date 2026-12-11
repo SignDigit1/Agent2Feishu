@@ -274,6 +274,7 @@ describe("ConversationService client & in-place relay wake-up workaround", () =>
 
       const createCall = calls.find((c) => c.method === "CreateConversation");
       expect(createCall?.csrf).toBe("csrf-secret");
+      expect(createCall?.body.projectId).toBe("proj-1");
       expect(createCall?.body.model).toBe("flash_lite");
       expect(createCall?.body.tags).toEqual(["antigravity-feishu-relay"]);
       const promptItems = createCall?.body.prompt as Array<{ text: string }>;
